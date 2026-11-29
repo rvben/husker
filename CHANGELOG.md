@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.4.60](https://github.com/rvben/husker/compare/v0.4.59...v0.4.60) - 2026-11-29
+
+### Added
+
+- **pools**: verify workload readiness and recover interrupted checkouts ([70d87cb](https://github.com/rvben/husker/commit/70d87cbabf8b2ac5a271c68933c1a952b51c62b9))
+
 ## [0.4.59](https://github.com/rvben/husker/compare/v0.4.58...v0.4.59) - 2026-11-29
 
 ### Added
