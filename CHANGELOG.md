@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.4.59](https://github.com/rvben/husker/compare/v0.4.58...v0.4.59) - 2026-11-29
+
+### Added
+
+- **vmm**: support live directory mounts for Linux guests on Apple VZ ([49e61e0](https://github.com/rvben/husker/commit/49e61e0780b8648e938ca123a1504bea06e0b75b))
+- **cli**: stream stdin to exec and job commands ([4325f3d](https://github.com/rvben/husker/commit/4325f3dcd7e89ab379c3376a2b576ae108f353f0))
+
+### Fixed
+
+- **deps**: update url to address RUSTSEC-2026-0592 ([caa558f](https://github.com/rvben/husker/commit/caa558f4704c2f0dfc80e4e2bc415fc3fb894234))
+
 ## [0.4.58](https://github.com/rvben/husker/compare/v0.4.57...v0.4.58) - 2026-11-18
 
 ### Performance
