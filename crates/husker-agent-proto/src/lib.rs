@@ -45,6 +45,10 @@ pub enum AgentRequest {
 
     /// Execute a command and return stdout/stderr as bounded chunks while it runs.
     ExecStream(ExecRequest),
+    /// After ExecStarted, stdin is a sequence of big-endian u32 lengths and
+    /// raw bytes. ExecStarted permits one frame, then ExecStdinReady permits
+    /// each subsequent frame. A zero length closes child stdin.
+    ExecStreamWithStdin(ExecRequest),
 
     /// Read a file from the guest filesystem.
     ReadFile(ReadFileRequest),
@@ -127,6 +131,8 @@ pub enum AgentResponse {
 
     /// A streamed command was spawned successfully.
     ExecStarted,
+    /// The guest consumed a stdin chunk and can accept the next.
+    ExecStdinReady,
 
     /// One binary-safe stdout chunk from a streamed command.
     ExecStdout(ExecStreamData),
@@ -504,7 +510,11 @@ pub const AGENT_VSOCK_PORT: u32 = 52;
 /// v6 added [`GuestPowerAction`] to `Shutdown` and `ShuttingDown`. A v5 agent
 /// ignores the requested action and answers without one, which decodes as
 /// `Flush`, so a host needs no version check to stay correct against it.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
+pub const MIN_PROTOCOL_VERSION_FOR_EXEC_STDIN: u32 = 8;
+pub const EXEC_STDIN_CHUNK_BYTES: usize = 16 * 1024;
+/// Per-stream limit for buffered command output.
+pub const MAX_EXEC_STREAM_BYTES: usize = 4 * 1024 * 1024;
 /// Durable specification-checked replay uses a distinct request variant.
 pub const MIN_PROTOCOL_VERSION_FOR_SESSION_REPLAY: u32 = 7;
 
@@ -814,7 +824,8 @@ mod tests {
             }
             other => panic!("expected GuestInfo, got {other:?}"),
         }
-        assert_eq!(PROTOCOL_VERSION, 7);
+        assert_eq!(PROTOCOL_VERSION, 8);
+        assert_eq!(MIN_PROTOCOL_VERSION_FOR_EXEC_STDIN, 8);
         assert_eq!(MIN_PROTOCOL_VERSION_FOR_EXEC_STREAM, 4);
     }
 

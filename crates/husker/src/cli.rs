@@ -380,6 +380,10 @@ pub(crate) enum Commands {
 
     /// Execute a command in a VM and exit with its exit code
     Exec {
+        /// Stream standard input to the guest command
+        #[arg(short = 'i', long = "stdin")]
+        stdin: bool,
+
         /// VM name
         name: String,
 
@@ -415,6 +419,10 @@ pub(crate) enum Commands {
 
     /// Boot a VM, run one command, destroy the VM, exit with its exit code
     Job {
+        /// Stream standard input to the guest command
+        #[arg(short = 'i', long = "stdin")]
+        stdin: bool,
+
         /// Rootfs: a path, a catalog image name, or an OCI ref like
         /// `python:3.12-alpine` (auto-imported). Defaults to default_rootfs.
         rootfs: Option<PathBuf>,

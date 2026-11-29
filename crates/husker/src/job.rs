@@ -157,6 +157,7 @@ fn parse_unmatched_manifest(bytes: &[u8], pattern_count: usize) -> Vec<usize> {
 /// the caller's parsed CLI state; acquisition, execution, interruption, and
 /// cleanup policy stay behind this module's interface.
 pub(crate) struct JobRequest<'a> {
+    pub stdin: bool,
     pub daemon: &'a DaemonClient,
     pub output: OutputFormat,
     pub name: &'a str,
@@ -398,7 +399,7 @@ async fn execute_created_job(req: &JobRequest<'_>) -> Result<JobOutcome> {
     };
     let (exec, streamed) = if output == OutputFormat::Text {
         match daemon
-            .exec_stream(name, &exec_request, render_job_exec_event)
+            .exec_stream(name, &exec_request, req.stdin, render_job_exec_event)
             .await?
         {
             Some(exit_code) => (
@@ -412,7 +413,10 @@ async fn execute_created_job(req: &JobRequest<'_>) -> Result<JobOutcome> {
             None => (daemon.exec(name, &exec_request).await?, false),
         }
     } else {
-        (daemon.exec(name, &exec_request).await?, false)
+        (
+            daemon.exec_json(name, &exec_request, req.stdin).await?,
+            false,
+        )
     };
 
     // 3.5 Pull requested results back to the host (--out / --write-back).
@@ -942,6 +946,7 @@ mod tests {
         secret_env: &'a HashMap<String, String>,
     ) -> JobRequest<'a> {
         JobRequest {
+            stdin: false,
             daemon,
             output: OutputFormat::Json,
             name: "job-x",

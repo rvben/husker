@@ -28,8 +28,8 @@ use std::sync::OnceLock;
 use anyhow::Result;
 use husker_agent_proto::{
     AgentErrorCode, AgentRequest, AgentResponse, ErrorResponse, ExecRequest, ExecResponse,
-    ExecStreamData, ExecStreamExit, GuestInfoResponse, GuestPowerAction, OCI_CONFIG_PATH,
-    OciRuntimeConfig, ProtocolError, ReadFileResponse, ReconfigureNetworkRequest,
+    ExecStreamData, ExecStreamExit, GuestInfoResponse, GuestPowerAction, MAX_EXEC_STREAM_BYTES,
+    OCI_CONFIG_PATH, OciRuntimeConfig, ProtocolError, ReadFileResponse, ReconfigureNetworkRequest,
     ReconfigureNetworkResponse, ShellDataResponse, ShellExitResponse, ShellStartRequest,
     WriteFileResponse, base64_decode, base64_encode, read_message, write_message,
 };
@@ -178,7 +178,10 @@ where
             }
             AgentRequest::ExecStream(req) => {
                 // Streaming exec owns the connection until the command exits.
-                return handle_exec_stream(&mut stream, req, limits).await;
+                return handle_exec_stream(&mut stream, req, limits, false).await;
+            }
+            AgentRequest::ExecStreamWithStdin(req) => {
+                return handle_exec_stream(&mut stream, req, limits, true).await;
             }
             AgentRequest::ShellStart(req) => {
                 // Shell takes over the connection — no more request/response loop
@@ -237,7 +240,12 @@ where
 /// Run a non-interactive command while forwarding stdout and stderr as bounded,
 /// binary-safe frames. Each write is awaited, so a slow host naturally applies
 /// backpressure without unbounded guest memory growth.
-async fn handle_exec_stream<S>(stream: &mut S, req: ExecRequest, limits: AgentLimits) -> Result<()>
+async fn handle_exec_stream<S>(
+    stream: &mut S,
+    req: ExecRequest,
+    limits: AgentLimits,
+    stdin: bool,
+) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -248,9 +256,13 @@ where
             return Ok(());
         }
     };
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    cmd.stdin(if stdin {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
+    })
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -269,6 +281,10 @@ where
     let mut stderr = child.stderr.take().expect("piped stderr");
     write_message(stream, &AgentResponse::ExecStarted).await?;
 
+    let (reader, mut writer) = tokio::io::split(stream);
+    let stdin_ready = tokio::sync::Notify::new();
+    let input = forward_exec_stdin(reader, child.stdin.take(), &stdin_ready);
+    tokio::pin!(input);
     let mut stdout_open = true;
     let mut stderr_open = true;
     let mut exit_code = None;
@@ -283,11 +299,15 @@ where
             break;
         }
         tokio::select! {
+            result = &mut input, if stdin => return result,
+            _ = stdin_ready.notified(), if stdin => {
+                write_message(&mut writer, &AgentResponse::ExecStdinReady).await?;
+            }
             read = stdout.read(&mut stdout_buf), if stdout_open => {
                 match read {
                     Ok(0) | Err(_) => stdout_open = false,
                     Ok(n) => {
-                        write_message(stream, &AgentResponse::ExecStdout(ExecStreamData {
+                        write_message(&mut writer, &AgentResponse::ExecStdout(ExecStreamData {
                             data: base64_encode(&stdout_buf[..n]),
                         })).await?;
                     }
@@ -297,7 +317,7 @@ where
                 match read {
                     Ok(0) | Err(_) => stderr_open = false,
                     Ok(n) => {
-                        write_message(stream, &AgentResponse::ExecStderr(ExecStreamData {
+                        write_message(&mut writer, &AgentResponse::ExecStderr(ExecStreamData {
                             data: base64_encode(&stderr_buf[..n]),
                         })).await?;
                     }
@@ -315,7 +335,7 @@ where
                     "[husker: exec timed out after {}s; output above is partial]",
                     timeout.as_secs()
                 );
-                write_message(stream, &AgentResponse::ExecStderr(ExecStreamData {
+                write_message(&mut writer, &AgentResponse::ExecStderr(ExecStreamData {
                     data: base64_encode(note.as_bytes()),
                 })).await?;
                 drain_deadline = Some(tokio::time::Instant::now() + EXEC_DRAIN_GRACE);
@@ -330,13 +350,52 @@ where
     }
 
     write_message(
-        stream,
+        &mut writer,
         &AgentResponse::ExecExit(ExecStreamExit {
             exit_code: exit_code.unwrap_or(-1),
         }),
     )
     .await?;
     Ok(())
+}
+
+/// Keep observing disconnects after EOF. A command may close its pipe
+/// before it exits, so drain any excess input while delivering its output.
+async fn forward_exec_stdin(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    mut child: Option<tokio::process::ChildStdin>,
+    ready: &tokio::sync::Notify,
+) -> Result<()> {
+    let mut buf = [0; husker_agent_proto::EXEC_STDIN_CHUNK_BYTES];
+    let mut eof = false;
+    loop {
+        let len = reader.read_u32().await? as usize;
+        anyhow::ensure!(!eof && len <= buf.len(), "invalid exec stdin frame");
+        if len == 0 {
+            child.take();
+            eof = true;
+            continue;
+        }
+        reader.read_exact(&mut buf[..len]).await?;
+        if let Some(pipe) = &mut child {
+            // The sender waits for permission between chunks. Any read here
+            // is a disconnect or an invalid frame, even if the pipe is full.
+            let written = tokio::select! {
+                result = pipe.write_all(&buf[..len]) => result,
+                result = reader.read_u8() => {
+                    result?;
+                    anyhow::bail!("unexpected exec stdin before acknowledgement");
+                }
+            };
+            if let Err(error) = written {
+                if error.kind() != std::io::ErrorKind::BrokenPipe {
+                    return Err(error.into());
+                }
+                child.take();
+            }
+        }
+        ready.notify_one();
+    }
 }
 
 async fn handle_shell<S>(stream: &mut S, req: ShellStartRequest) -> Result<()>
@@ -576,15 +635,6 @@ async fn join_drains_with_grace(
     })
     .await;
 }
-
-/// Per-stream cap on captured exec output. Prevents a chatty command from
-/// growing the buffer without bound and, more importantly, from producing a
-/// response so large it exceeds the agent wire limit
-/// ([`husker_agent_proto::MAX_MESSAGE_SIZE`], 16 MiB) - which previously caused
-/// the ENTIRE response (exit code + all output) to be dropped on the floor
-/// instead of returned truncated. 4 MiB per stream keeps stdout+stderr well
-/// under the wire limit for text output while staying generous for build logs.
-const MAX_EXEC_STREAM_BYTES: usize = 4 * 1024 * 1024;
 
 /// Drain an async reader into a shared buffer until EOF, so a child's output is
 /// captured incrementally and a timeout can still return what was produced.
@@ -1157,6 +1207,7 @@ async fn handle_request_with_sessions(
         | AgentRequest::SessionRemove { .. }
         | AgentRequest::Tunnel { .. }
         | AgentRequest::ExecStream(_)
+        | AgentRequest::ExecStreamWithStdin(_)
         | AgentRequest::ShellStart(_)
         | AgentRequest::ShellData(_)
         | AgentRequest::ShellResize(_)

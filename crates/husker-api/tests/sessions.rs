@@ -1164,6 +1164,162 @@ async fn exec_stream_replays_a_buffered_run_for_a_legacy_guest_and_closes() {
     );
 }
 
+#[tokio::test]
+async fn exec_stdin_round_trips_binary_input_and_delivers_eof() {
+    let f = Fixture::new().await;
+    let server = f.serve().await;
+    for len in [0, 700_003] {
+        let payload: Vec<u8> = (0..len).map(|i| (i % 256) as u8).collect();
+        let (ws, first) = server.open("/v1/vms/dev/exec/stream",
+            json!({"type":"start_with_stdin","request":{"command":"sh","args":["-c","cat; printf done >&2; exit 19"]}})).await;
+        assert_eq!(first["type"], "started", "{first}");
+        let mut ws = ws;
+        let exchange = async {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut chunks = payload.chunks(husker_agent_proto::EXEC_STDIN_CHUNK_BYTES);
+            let mut ready = true;
+            loop {
+                if ready {
+                    let bytes = chunks.next().unwrap_or_default();
+                    ws.send(Message::Binary(bytes.to_vec().into()))
+                        .await
+                        .unwrap();
+                    ready = false;
+                }
+                let Some(Ok(Message::Text(text))) = ws.next().await else {
+                    panic!("missing exit")
+                };
+                let event: Value = serde_json::from_str(&text).unwrap();
+                match event["type"].as_str().unwrap() {
+                    "stdin_ready" => ready = true,
+                    "exit" => break (stdout, stderr, event["exit_code"].as_i64().unwrap()),
+                    "stdout" | "stderr" => {
+                        let dest = if event["type"] == "stdout" {
+                            &mut stdout
+                        } else {
+                            &mut stderr
+                        };
+                        dest.extend(
+                            husker_agent_proto::base64_decode(event["data"].as_str().unwrap())
+                                .unwrap(),
+                        );
+                    }
+                    _ => panic!("unexpected event {event}"),
+                }
+            }
+        };
+        let (stdout, stderr, exit) = tokio::time::timeout(Duration::from_secs(10), exchange)
+            .await
+            .unwrap();
+        assert_eq!(stdout, payload);
+        assert_eq!(stderr, b"done");
+        assert_eq!(exit, 19);
+    }
+}
+
+#[tokio::test]
+async fn exec_stdin_disconnect_cancels_a_command_with_a_full_input_pipe() {
+    let f = Fixture::new().await;
+    let server = f.serve().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("finished");
+    let pid_file = tmp.path().join("pid");
+    let (mut ws, started) = server.open("/v1/vms/dev/exec/stream",
+        json!({"type":"start_with_stdin","request":{"command":"sh","args":["-c","echo $$ > \"$1\"; echo ready; sleep 2; touch \"$2\"","sh",pid_file,marker]}})).await;
+    assert_eq!(started["type"], "started");
+    assert!(matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+    // A child that never reads its pipe must still be stopped on disconnect.
+    let fill = async {
+        loop {
+            ws.send(Message::Binary(
+                vec![1; husker_agent_proto::EXEC_STDIN_CHUNK_BYTES].into(),
+            ))
+            .await
+            .unwrap();
+            let Some(Ok(Message::Text(text))) = ws.next().await else {
+                panic!("unexpected close")
+            };
+            let event: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(event["type"], "stdin_ready");
+        }
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), fill)
+            .await
+            .is_err()
+    );
+    drop(ws);
+    let pid: i32 = std::fs::read_to_string(pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("disconnected exec must stop before its command finishes");
+    assert!(!marker.exists());
+}
+
+#[tokio::test]
+async fn exec_stdin_exits_while_input_is_still_open() {
+    let f = Fixture::new().await;
+    let server = f.serve().await;
+    let (mut ws, started) = server
+        .open(
+            "/v1/vms/dev/exec/stream",
+            json!({"type":"start_with_stdin","request":{"command":"sh","args":["-c","exit 7"]}}),
+        )
+        .await;
+    assert_eq!(started["type"], "started");
+    assert_eq!(
+        text_frames_until_close(&mut ws).await,
+        [json!({"type":"exit","exit_code":7})]
+    );
+}
+
+#[tokio::test]
+async fn exec_stdin_refuses_a_guest_without_input_support_before_start() {
+    let f = Fixture::build(FixtureOptions {
+        legacy_guest: Some(LegacyGuest {
+            protocol_version: 7,
+            exec: LegacyExec::Ran {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        }),
+        ..FixtureOptions::default()
+    })
+    .await;
+    let server = f.serve().await;
+    let (mut ws, error) = server
+        .open(
+            "/v1/vms/dev/exec/stream",
+            json!({"type":"start_with_stdin","request":{"command":"true"}}),
+        )
+        .await;
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["kind"], "invalid_argument");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("refresh the guest image")
+    );
+    assert!(text_frames_until_close(&mut ws).await.is_empty());
+}
+
 /// A legacy guest's refusal arrives after the start frame with the envelope
 /// the buffered route answers for the same refusal, and the session still
 /// ends with the daemon's close frame.

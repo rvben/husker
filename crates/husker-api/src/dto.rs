@@ -309,13 +309,22 @@ pub struct ExecResponse {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsExecInput {
-    Start { request: ExecRequest },
+    Start {
+        request: ExecRequest,
+    },
+    /// Binary frames carry stdin. An empty frame signals EOF. Older daemons
+    /// reject this start variant before submitting the command.
+    StartWithStdin {
+        request: ExecRequest,
+    },
 }
 
 /// Binary-safe events returned by the streamed-exec WebSocket.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsExecOutput {
+    /// After StartWithStdin, Started and each StdinReady grant one binary frame.
+    StdinReady,
     Started {
         /// Whether command output will arrive incrementally. `None` preserves
         /// compatibility with daemons that emitted the original fieldless

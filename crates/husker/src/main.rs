@@ -1490,6 +1490,7 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Exec {
+            stdin,
             name,
             workdir,
             env,
@@ -1519,7 +1520,7 @@ async fn run(cli: Cli) -> Result<()> {
             };
 
             if output == OutputFormat::Json {
-                let result = target.daemon().exec(&name, &request).await?;
+                let result = target.daemon().exec_json(&name, &request, stdin).await?;
                 print_output(
                     output,
                     &serde_json::json!({
@@ -1533,7 +1534,7 @@ async fn run(cli: Cli) -> Result<()> {
                 if result.exit_code != 0 {
                     std::process::exit(result.exit_code);
                 }
-            } else if let Some(exit_code) = run_exec_ws(&target, &name, &request).await? {
+            } else if let Some(exit_code) = run_exec_ws(&target, &name, &request, stdin).await? {
                 if exit_code != 0 {
                     std::process::exit(exit_code);
                 }
@@ -1555,6 +1556,7 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Job {
+            stdin,
             rootfs,
             name,
             pool,
@@ -1645,6 +1647,7 @@ async fn run(cli: Cli) -> Result<()> {
 
             let termination = job::run_job(job::JobRequest {
                 daemon: &client,
+                stdin,
                 output,
                 name: &name,
                 creation: plan,
@@ -3771,10 +3774,11 @@ async fn run_exec_ws(
     target: &DaemonTarget,
     name: &str,
     request: &ExecRequest,
+    stdin: bool,
 ) -> Result<Option<i32>> {
     target
         .daemon()
-        .exec_stream(name, request, render_text_exec_event)
+        .exec_stream(name, request, stdin, render_text_exec_event)
         .await
 }
 

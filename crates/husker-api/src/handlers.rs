@@ -1671,9 +1671,10 @@ async fn run_exec_ws<B: VmmBackend + 'static>(
     name: &str,
     ws: &mut WebSocket,
 ) -> ExecWsEnd {
-    let req = match ws.recv().await {
+    let (req, stdin) = match ws.recv().await {
         Some(Ok(Message::Text(text))) => match serde_json::from_str::<WsExecInput>(&text) {
-            Ok(WsExecInput::Start { request }) => request,
+            Ok(WsExecInput::Start { request }) => (request, false),
+            Ok(WsExecInput::StartWithStdin { request }) => (request, true),
             Err(e) => return ExecWsEnd::Failed(invalid_start_message(e)),
         },
         Some(Ok(Message::Binary(_))) => {
@@ -1701,6 +1702,15 @@ async fn run_exec_ws<B: VmmBackend + 'static>(
             return ExecWsEnd::Failed(agent_failure("guest capability check failed", error));
         }
     };
+    if stdin && guest_version < husker_agent_proto::MIN_PROTOCOL_VERSION_FOR_EXEC_STDIN {
+        return ExecWsEnd::Failed((
+            StatusCode::BAD_REQUEST,
+            error_response(
+                "invalid_argument",
+                "exec stdin requires a newer guest agent; refresh the guest image",
+            ),
+        ));
+    }
     let grace = run_timeout + Duration::from_secs(30);
     let run = async {
         if guest_version < husker_agent_proto::MIN_PROTOCOL_VERSION_FOR_EXEC_STREAM {
@@ -1750,12 +1760,13 @@ async fn run_exec_ws<B: VmmBackend + 'static>(
         }
 
         if let Err(error) = conn
-            .exec_stream_start(
+            .start_exec_stream(
                 &req.command,
                 &args,
                 req.working_dir.as_deref(),
                 &env,
                 Some(run_timeout.as_secs()),
+                stdin,
             )
             .await
         {
@@ -1768,29 +1779,87 @@ async fn run_exec_ws<B: VmmBackend + 'static>(
         if send_exec_ws_output(ws, &started).await.is_err() {
             return ExecWsEnd::PeerGone;
         }
-        loop {
-            let output = match conn.exec_stream_recv().await {
-                Ok(ExecStreamEvent::Stdout(data)) => WsExecOutput::Stdout {
-                    data: husker_agent_proto::base64_encode(&data),
-                },
-                Ok(ExecStreamEvent::Stderr(data)) => WsExecOutput::Stderr {
-                    data: husker_agent_proto::base64_encode(&data),
-                },
-                Ok(ExecStreamEvent::Exit(exit_code)) => {
-                    return if send_exec_ws_output(ws, &WsExecOutput::Exit { exit_code })
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        let (mut sender, mut receiver) = ws.split();
+        let (mut reader, mut writer) = conn.split_exec();
+        let stdin_ready = std::sync::atomic::AtomicBool::new(true);
+        let input = async {
+            let mut eof = false;
+            while let Some(Ok(frame)) = receiver.next().await {
+                match frame {
+                    Message::Binary(bytes)
+                        if !eof && bytes.len() <= husker_agent_proto::EXEC_STDIN_CHUNK_BYTES =>
+                    {
+                        if !stdin_ready.swap(false, Ordering::Relaxed) {
+                            return ExecWsEnd::Failed((
+                                StatusCode::BAD_REQUEST,
+                                error_response(
+                                    "invalid_argument",
+                                    "exec stdin sent before acknowledgement",
+                                ),
+                            ));
+                        }
+                        eof = bytes.is_empty();
+                        let write = async {
+                            writer.write_u32(bytes.len() as u32).await?;
+                            writer.write_all(&bytes).await?;
+                            writer.flush().await
+                        };
+                        if write.await.is_err() {
+                            // The guest may already have sent its exit. Its read
+                            // half owns that outcome, including transport errors.
+                            return std::future::pending().await;
+                        }
+                    }
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    Message::Close(_) => break,
+                    _ => {
+                        return ExecWsEnd::Failed((
+                            StatusCode::BAD_REQUEST,
+                            error_response("invalid_argument", "invalid exec stdin frame"),
+                        ));
+                    }
+                }
+            }
+            ExecWsEnd::PeerGone
+        };
+        let output = async {
+            loop {
+                let output = match husker_core::read_exec_event(&mut reader).await {
+                    Ok(ExecStreamEvent::StdinReady) => {
+                        stdin_ready.store(true, Ordering::Relaxed);
+                        WsExecOutput::StdinReady
+                    }
+                    Ok(ExecStreamEvent::Stdout(data)) => WsExecOutput::Stdout {
+                        data: husker_agent_proto::base64_encode(&data),
+                    },
+                    Ok(ExecStreamEvent::Stderr(data)) => WsExecOutput::Stderr {
+                        data: husker_agent_proto::base64_encode(&data),
+                    },
+                    Ok(ExecStreamEvent::Exit(exit_code)) => {
+                        return if send_exec_ws_output(
+                            &mut sender,
+                            &WsExecOutput::Exit { exit_code },
+                        )
                         .await
                         .is_ok()
-                    {
-                        ExecWsEnd::Exited(exit_code)
-                    } else {
-                        ExecWsEnd::PeerGone
-                    };
+                        {
+                            ExecWsEnd::Exited(exit_code)
+                        } else {
+                            ExecWsEnd::PeerGone
+                        };
+                    }
+                    Err(error) => return ExecWsEnd::Failed(map_error(CoreError::Agent(error))),
+                };
+                if send_exec_ws_output(&mut sender, &output).await.is_err() {
+                    return ExecWsEnd::PeerGone;
                 }
-                Err(error) => return ExecWsEnd::Failed(map_error(CoreError::Agent(error))),
-            };
-            if send_exec_ws_output(ws, &output).await.is_err() {
-                return ExecWsEnd::PeerGone;
             }
+        };
+        tokio::select! {
+            end = input, if stdin => end,
+            end = output => end,
         }
     };
     match tokio::time::timeout(grace, run).await {
@@ -1799,7 +1868,11 @@ async fn run_exec_ws<B: VmmBackend + 'static>(
     }
 }
 
-async fn send_exec_ws_output(ws: &mut WebSocket, output: &WsExecOutput) -> Result<(), axum::Error> {
+async fn send_exec_ws_output(
+    ws: &mut (impl futures_util::Sink<Message, Error = axum::Error> + Unpin),
+    output: &WsExecOutput,
+) -> Result<(), axum::Error> {
+    use futures_util::SinkExt;
     let text = serde_json::to_string(output).expect("WsExecOutput serializes");
     ws.send(Message::Text(text.into())).await
 }

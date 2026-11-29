@@ -480,7 +480,20 @@ where
         env: &[(&str, &str)],
         timeout_secs: Option<u64>,
     ) -> Result<(), AgentError> {
-        let request = AgentRequest::ExecStream(ExecRequest {
+        self.start_exec_stream(command, args, working_dir, env, timeout_secs, false)
+            .await
+    }
+
+    pub async fn start_exec_stream(
+        &mut self,
+        command: &str,
+        args: &[&str],
+        working_dir: Option<&str>,
+        env: &[(&str, &str)],
+        timeout_secs: Option<u64>,
+        stdin: bool,
+    ) -> Result<(), AgentError> {
+        let request = ExecRequest {
             command: command.into(),
             args: args.iter().map(|s| (*s).into()).collect(),
             working_dir: working_dir.map(Into::into),
@@ -489,7 +502,12 @@ where
                 .map(|(k, v)| ((*k).into(), (*v).into()))
                 .collect(),
             timeout_secs,
-        });
+        };
+        let request = if stdin {
+            AgentRequest::ExecStreamWithStdin(request)
+        } else {
+            AgentRequest::ExecStream(request)
+        };
         write_message(&mut self.stream, &request).await?;
         match read_message::<AgentResponse, _>(&mut self.stream)
             .await?
@@ -503,20 +521,12 @@ where
 
     /// Receive the next stdout, stderr, or exit event from a streamed exec.
     pub async fn exec_stream_recv(&mut self) -> Result<ExecStreamEvent, AgentError> {
-        match read_message::<AgentResponse, _>(&mut self.stream)
-            .await?
-            .ok_or(AgentError::UnexpectedResponse)?
-        {
-            AgentResponse::ExecStdout(chunk) => base64_decode(&chunk.data)
-                .map(ExecStreamEvent::Stdout)
-                .map_err(|e| AgentError::Agent(format!("base64 decode failed: {e}"))),
-            AgentResponse::ExecStderr(chunk) => base64_decode(&chunk.data)
-                .map(ExecStreamEvent::Stderr)
-                .map_err(|e| AgentError::Agent(format!("base64 decode failed: {e}"))),
-            AgentResponse::ExecExit(exit) => Ok(ExecStreamEvent::Exit(exit.exit_code)),
-            AgentResponse::Error(e) => Err(refusal(e)),
-            _ => Err(AgentError::UnexpectedResponse),
-        }
+        read_exec_event(&mut self.stream).await
+    }
+
+    /// Borrow both directions while the connection keeps the VM active.
+    pub fn split_exec(&mut self) -> (tokio::io::ReadHalf<&mut S>, tokio::io::WriteHalf<&mut S>) {
+        tokio::io::split(&mut self.stream)
     }
 
     /// Read a file from the guest filesystem in full, subject to the agent's
@@ -729,9 +739,31 @@ pub struct ExecResult {
     pub stderr: String,
 }
 
+/// Decode one stdout, stderr, or exit frame from the guest.
+pub async fn read_exec_event(
+    reader: &mut (impl AsyncRead + Unpin),
+) -> Result<ExecStreamEvent, AgentError> {
+    match read_message::<AgentResponse, _>(reader)
+        .await?
+        .ok_or(AgentError::UnexpectedResponse)?
+    {
+        AgentResponse::ExecStdinReady => Ok(ExecStreamEvent::StdinReady),
+        AgentResponse::ExecStdout(chunk) => base64_decode(&chunk.data)
+            .map(ExecStreamEvent::Stdout)
+            .map_err(|e| AgentError::Agent(format!("base64 decode failed: {e}"))),
+        AgentResponse::ExecStderr(chunk) => base64_decode(&chunk.data)
+            .map(ExecStreamEvent::Stderr)
+            .map_err(|e| AgentError::Agent(format!("base64 decode failed: {e}"))),
+        AgentResponse::ExecExit(exit) => Ok(ExecStreamEvent::Exit(exit.exit_code)),
+        AgentResponse::Error(e) => Err(refusal(e)),
+        _ => Err(AgentError::UnexpectedResponse),
+    }
+}
+
 /// Events received during a non-interactive exec stream.
 #[derive(Debug)]
 pub enum ExecStreamEvent {
+    StdinReady,
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
     Exit(i32),

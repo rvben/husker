@@ -23,6 +23,30 @@ use husker_api::{
 
 use crate::cli_contract::CliErrorKind;
 
+/// A blocked read from a pipe or terminal must not hold the Tokio runtime
+/// open when the guest exits first. The CLI process owns this reader thread.
+fn stdin_chunks() -> std::io::Result<tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>> {
+    use std::io::Read;
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    std::thread::Builder::new()
+        .name("exec-stdin".into())
+        .spawn(move || {
+            let mut input = std::io::stdin().lock();
+            let mut buf = [0; husker_agent_proto::EXEC_STDIN_CHUNK_BYTES];
+            loop {
+                let chunk = match input.read(&mut buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    result => result.map(|n| buf[..n].to_vec()),
+                };
+                let done = !matches!(&chunk, Ok(bytes) if !bytes.is_empty());
+                if tx.blocking_send(chunk).is_err() || done {
+                    break;
+                }
+            }
+        })?;
+    Ok(rx)
+}
+
 /// Conservative decoded payload size for one guest-file write. The daemon's
 /// default policy accepts up to 1 MiB, but that configured limit is not yet
 /// exposed to clients, so uploads stay comfortably below the default.
@@ -424,6 +448,55 @@ impl DaemonClient {
         .await
     }
 
+    /// Collect streamed output for the atomic JSON response when stdin is attached.
+    pub(crate) async fn exec_json(
+        &self,
+        name: &str,
+        request: &ExecRequest,
+        stdin: bool,
+    ) -> Result<ExecResponse> {
+        if !stdin {
+            return self.exec(name, request).await;
+        }
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit_code = self
+            .exec_stream(name, request, true, |event| {
+                let (buf, bytes) = match event {
+                    DaemonExecEvent::Stdout(bytes) => (&mut stdout, bytes),
+                    DaemonExecEvent::Stderr(bytes) => (&mut stderr, bytes),
+                    DaemonExecEvent::Started { .. } => return Ok(()),
+                };
+                // One extra byte records truncation without growing either buffer.
+                let room = husker_agent_proto::MAX_EXEC_STREAM_BYTES + 1 - buf.len();
+                buf.extend_from_slice(&bytes[..bytes.len().min(room)]);
+                Ok(())
+            })
+            .await?
+            .context("daemon does not support exec stdin")?;
+        let text = |mut buf: Vec<u8>| {
+            let cap = husker_agent_proto::MAX_EXEC_STREAM_BYTES;
+            let truncated = buf.len() > cap;
+            buf.truncate(cap);
+            let mut text = String::from_utf8_lossy(&buf).into_owned();
+            if truncated {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&format!(
+                    "[husker: output truncated at {} MiB]",
+                    cap / (1024 * 1024)
+                ));
+            }
+            text
+        };
+        Ok(ExecResponse {
+            exit_code,
+            stdout: text(stdout),
+            stderr: text(stderr),
+        })
+    }
+
     /// Execute through the daemon's binary-safe WebSocket transport.
     ///
     /// `Ok(None)` means the selected daemon predates the streaming route; the
@@ -436,6 +509,7 @@ impl DaemonClient {
         &self,
         name: &str,
         request: &ExecRequest,
+        stdin: bool,
         mut on_event: F,
     ) -> Result<Option<i32>>
     where
@@ -460,54 +534,100 @@ impl DaemonClient {
             Ok(value) => value,
             Err(tungstenite::Error::Http(response)) => {
                 return match classify_handshake(*response, &format!("VM '{name}'")) {
+                    HandshakeRefusal::RouteMissing if stdin => {
+                        anyhow::bail!("exec stdin requires a newer daemon")
+                    }
                     HandshakeRefusal::RouteMissing => Ok(None),
                     HandshakeRefusal::Refused(failure) => Err(failure.into()),
                 };
             }
             Err(error) => return Err(error).context("connecting to exec WebSocket"),
         };
-        let start = serde_json::to_string(&WsExecInput::Start {
-            request: request.clone(),
-        })?;
-        ws.send(tungstenite::Message::Text(start.into())).await?;
-
-        while let Some(message) = ws.next().await {
-            match message? {
-                tungstenite::Message::Text(text) => {
-                    match serde_json::from_str::<WsExecOutput>(&text)? {
-                        WsExecOutput::Started {
-                            streaming,
-                            guest_protocol_version,
-                        } => on_event(DaemonExecEvent::Started {
-                            streaming,
-                            guest_protocol_version,
-                        })?,
-                        WsExecOutput::Stdout { data } => {
-                            let bytes = husker_agent_proto::base64_decode(&data)
-                                .map_err(|e| anyhow::anyhow!("base64 decode: {e}"))?;
-                            on_event(DaemonExecEvent::Stdout(bytes))?;
-                        }
-                        WsExecOutput::Stderr { data } => {
-                            let bytes = husker_agent_proto::base64_decode(&data)
-                                .map_err(|e| anyhow::anyhow!("base64 decode: {e}"))?;
-                            on_event(DaemonExecEvent::Stderr(bytes))?;
-                        }
-                        WsExecOutput::Exit { exit_code } => return Ok(Some(exit_code)),
-                        WsExecOutput::Error {
-                            kind,
-                            message,
-                            hint,
-                            status,
-                        } => {
-                            return Err(ApiFailure::from_frame(kind, message, hint, status).into());
+        let start = if stdin {
+            WsExecInput::StartWithStdin {
+                request: request.clone(),
+            }
+        } else {
+            WsExecInput::Start {
+                request: request.clone(),
+            }
+        };
+        ws.send(tungstenite::Message::Text(
+            serde_json::to_string(&start)?.into(),
+        ))
+        .await?;
+        let (mut sender, mut receiver) = ws.split();
+        let (ready, mut credits) = tokio::sync::mpsc::channel(1);
+        let input = async {
+            credits.recv().await.context("missing exec start")?;
+            let mut chunks = stdin_chunks()?;
+            while let Some(chunk) = chunks.recv().await {
+                let bytes = chunk.context("reading standard input")?;
+                let eof = bytes.is_empty();
+                if sender
+                    .send(tungstenite::Message::Binary(bytes.into()))
+                    .await
+                    .is_err()
+                    || eof
+                {
+                    break;
+                }
+                credits.recv().await.context("exec input channel closed")?;
+            }
+            // Output and exit can arrive after the command closes stdin.
+            std::future::pending::<Result<Option<i32>>>().await
+        };
+        let output = async {
+            while let Some(message) = receiver.next().await {
+                match message? {
+                    tungstenite::Message::Text(text) => {
+                        match serde_json::from_str::<WsExecOutput>(&text)? {
+                            WsExecOutput::Started {
+                                streaming,
+                                guest_protocol_version,
+                            } => {
+                                if stdin {
+                                    ready.try_send(())?;
+                                }
+                                on_event(DaemonExecEvent::Started {
+                                    streaming,
+                                    guest_protocol_version,
+                                })?;
+                            }
+                            WsExecOutput::StdinReady => ready.try_send(())?,
+                            WsExecOutput::Stdout { data } => {
+                                let bytes = husker_agent_proto::base64_decode(&data)
+                                    .map_err(|e| anyhow::anyhow!("base64 decode: {e}"))?;
+                                on_event(DaemonExecEvent::Stdout(bytes))?;
+                            }
+                            WsExecOutput::Stderr { data } => {
+                                let bytes = husker_agent_proto::base64_decode(&data)
+                                    .map_err(|e| anyhow::anyhow!("base64 decode: {e}"))?;
+                                on_event(DaemonExecEvent::Stderr(bytes))?;
+                            }
+                            WsExecOutput::Exit { exit_code } => return Ok(Some(exit_code)),
+                            WsExecOutput::Error {
+                                kind,
+                                message,
+                                hint,
+                                status,
+                            } => {
+                                return Err(
+                                    ApiFailure::from_frame(kind, message, hint, status).into()
+                                );
+                            }
                         }
                     }
+                    tungstenite::Message::Close(_) => break,
+                    _ => {}
                 }
-                tungstenite::Message::Close(_) => break,
-                _ => {}
             }
+            anyhow::bail!("exec stream closed before an exit status")
+        };
+        tokio::select! {
+            result = output => result,
+            result = input, if stdin => result,
         }
-        anyhow::bail!("exec stream closed before an exit status")
     }
 
     /// Read one byte range from a guest file through the shared API contract.
@@ -1347,7 +1467,7 @@ mod tests {
         let captured = Arc::clone(&events);
 
         let exit = client
-            .exec_stream("demo", &request, move |event| {
+            .exec_stream("demo", &request, false, move |event| {
                 captured.lock().unwrap().push(event);
                 Ok(())
             })
@@ -1389,7 +1509,7 @@ mod tests {
         let mut delivered = false;
 
         let exit = client
-            .exec_stream("demo", &must_run_once(), |_| {
+            .exec_stream("demo", &must_run_once(), false, |_| {
                 delivered = true;
                 Ok(())
             })
@@ -1419,7 +1539,7 @@ mod tests {
         let client = DaemonClient::new(base_url, None);
 
         let exit = client
-            .exec_stream("demo", &must_run_once(), |_| Ok(()))
+            .exec_stream("demo", &must_run_once(), false, |_| Ok(()))
             .await
             .unwrap();
 
@@ -1449,7 +1569,7 @@ mod tests {
         let mut delivered = false;
 
         let error = client
-            .exec_stream("demo", &must_run_once(), |_| {
+            .exec_stream("demo", &must_run_once(), false, |_| {
                 delivered = true;
                 Ok(())
             })
@@ -1516,7 +1636,7 @@ mod tests {
         let client = DaemonClient::new(base_url, None);
 
         let error = client
-            .exec_stream("demo", &must_run_once(), |_| Ok(()))
+            .exec_stream("demo", &must_run_once(), false, |_| Ok(()))
             .await
             .unwrap_err();
 

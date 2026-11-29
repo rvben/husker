@@ -113,6 +113,7 @@ async fn client_exec_stream_preserves_binary_chunks_and_exit_status() {
             husker_core::ExecStreamEvent::Stdout(data) => stdout.extend(data),
             husker_core::ExecStreamEvent::Stderr(data) => stderr.extend(data),
             husker_core::ExecStreamEvent::Exit(code) => break code,
+            husker_core::ExecStreamEvent::StdinReady => panic!("stdin was not attached"),
         }
     };
     assert_eq!(stdout, [1, 0xff]);

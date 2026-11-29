@@ -96,6 +96,12 @@ In text mode, `husker exec` streams stdout and stderr while the command runs.
 which keeps automation atomic and machine-readable. VMs using an older guest
 agent remain compatible but buffer output until their image is refreshed.
 
+Use `-i` (or `--stdin`) with `exec` or `job` to feed a command from a pipe
+or file. For example, `husker -o text job -i -- sha256sum < artifact.tar`
+prints the guest's checksum. Input is binary-safe and the command receives EOF
+when the input ends. JSON output still arrives as a single result. This requires
+a daemon with stdin support and guest agent protocol v8 or later.
+
 On Linux, `husker run` needs `firecracker` on `PATH`. If it's missing, husker prompts to download a pinned release into the data directory. For non-interactive use (CI, scripts), set `HUSKER_AUTO_INSTALL_FIRECRACKER=1` to skip the prompt.
 
 `husker images pull` fetches the latest image set from the `images-*`
@@ -413,7 +419,7 @@ Vership owns versioning, changelog generation, release commits, and tags. See
 ## Session submission pilot
 
 `POST /v1/vms/{name}/session-submissions` accepts the usual exec fields plus a
-non-secret `idempotency_key`. It requires a matching protocol v7 guest agent and
+non-secret `idempotency_key`. It requires guest agent protocol v7 or later and
 returns the same session for identical submissions in the same VM generation.
 Changed resolved command/environment/timeout values and removed sessions are
 conflicts. Policy or injected-secret changes can therefore invalidate a replay;
