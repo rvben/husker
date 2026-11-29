@@ -81,13 +81,24 @@ async fn spawn_mock_fc() -> (tempfile::TempDir, std::path::PathBuf, Arc<Mutex<Mo
 }
 
 /// Spawn a mock Firecracker that returns errors with a body.
-async fn spawn_error_fc() -> (tempfile::TempDir, std::path::PathBuf) {
+async fn spawn_error_fc(
+    exposed_path: Option<std::path::PathBuf>,
+) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let socket_path = dir.path().join("error-fc.sock");
 
-    let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    let socket = tokio::net::UnixSocket::new_stream().unwrap();
+    socket.bind(&socket_path).unwrap();
 
     tokio::spawn(async move {
+        if let Some(path) = exposed_path {
+            // Firecracker can bind the path before it starts accepting connections.
+            while !path.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        let listener = socket.listen(16).unwrap();
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 break;
@@ -155,7 +166,7 @@ async fn mock_fc_records_api_calls() {
 
 #[tokio::test]
 async fn mock_fc_error_response_includes_body() {
-    let (_dir, socket_path) = spawn_error_fc().await;
+    let (_dir, socket_path) = spawn_error_fc(None).await;
 
     let connector = {
         let socket_path = socket_path.clone();
@@ -289,9 +300,11 @@ async fn create_vm_failure_cleans_up_serial_log() {
 /// destruction; a cleanup failure keeps that owner available for retry.
 #[tokio::test]
 async fn create_vm_api_failure_retains_child_and_files_until_confirmed_destroy() {
-    let (dir, socket_path) = spawn_error_fc().await;
-
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let runtime_dir = dir.path().join("run");
+    let id = uuid::Uuid::new_v4();
+    let (_mock_dir, socket_path) =
+        spawn_error_fc(Some(runtime_dir.join(format!("{id}.sock")))).await;
     std::fs::create_dir_all(&runtime_dir).unwrap();
 
     // The wrapper exposes the rejecting mock API and execs a harmless sleeper,
@@ -324,8 +337,6 @@ async fn create_vm_api_failure_retains_child_and_files_until_confirmed_destroy()
     }
 
     let backend = test_backend(&wrapper_script, &runtime_dir);
-
-    let id = uuid::Uuid::new_v4();
     let config = VmConfig {
         requested_id: Some(id),
         name: "api-fail-test".into(),
@@ -360,7 +371,7 @@ async fn create_vm_api_failure_retains_child_and_files_until_confirmed_destroy()
     );
     // The original API error detail must appear in the message.
     assert!(
-        err.to_string().contains("API error"),
+        err.to_string().contains("PUT /boot-source returned 400"),
         "ProcessError must contain original API error details, got: {err}"
     );
 
@@ -457,9 +468,11 @@ async fn restore_failure_and_cancellation_retain_child_until_cleanup_retry() {
     use husker_vmm::{RestoreTarget, SnapshotPaths, VmState};
     use std::os::unix::fs::PermissionsExt;
     for cancel in [false, true] {
-        let (_mock_dir, mock_socket) = spawn_error_fc().await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let runtime = dir.path().join("run");
+        let id = uuid::Uuid::new_v4();
+        let (_mock_dir, mock_socket) =
+            spawn_error_fc((!cancel).then(|| runtime.join(format!("{id}.sock")))).await;
         let wrapper = dir.path().join("restore-sleeper.sh");
         let expose_api = if cancel {
             String::new()
@@ -472,7 +485,6 @@ async fn restore_failure_and_cancellation_retain_child_until_cleanup_retry() {
         std::fs::write(&wrapper, format!("#!/bin/sh\n{expose_api}exec sleep 60\n")).unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
         let backend = Arc::new(test_backend(&wrapper, &runtime));
-        let id = uuid::Uuid::new_v4();
         let worker = backend.clone();
         let snapshot = SnapshotPaths::in_dir(dir.path().join("snapshot"));
         let restore = tokio::spawn(async move {
@@ -510,7 +522,12 @@ async fn restore_failure_and_cancellation_retain_child_until_cleanup_retry() {
                 .unwrap()
                 .unwrap()
                 .unwrap_err();
-            assert!(error.to_string().contains("API error"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("PUT /snapshot/load returned 400"),
+                "{error}"
+            );
             assert_eq!(backend.vm_info(id).await.unwrap().state, VmState::Failed);
         }
         let owned = backend.vm_info(id).await.unwrap();

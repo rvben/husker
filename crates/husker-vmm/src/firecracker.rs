@@ -6,6 +6,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
+use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -332,12 +333,40 @@ impl FirecrackerBackend {
         Ok(())
     }
 
+    /// A bound Unix socket can refuse connections until Firecracker calls listen.
+    async fn connect_starting_api(path: &Path) -> Result<UnixStream, VmmError> {
+        use std::io::ErrorKind::{ConnectionRefused, NotFound};
+        use std::time::Duration;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match UnixStream::connect(path).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(error) if matches!(error.kind(), NotFound | ConnectionRefused) => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(error) => {
+                        return Err(VmmError::ApiError(format!(
+                            "connect Firecracker API: {error}"
+                        )));
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            VmmError::ProcessError(
+                "Firecracker API socket did not accept a connection within 5s".into(),
+            )
+        })?
+    }
+
     /// Send an HTTP request to the Firecracker API over its Unix socket.
     ///
     /// Returns the response body as bytes. On non-2xx status, reads the error
     /// body and includes it in the error message.
     async fn fc_request(
-        socket_path: &Path,
+        connect: impl Future<Output = std::io::Result<UnixStream>>,
         method: &str,
         path: &str,
         body: Option<&serde_json::Value>,
@@ -347,18 +376,23 @@ impl FirecrackerBackend {
         } else {
             std::time::Duration::from_secs(10)
         };
-        tokio::time::timeout(budget, Self::fc_exchange(socket_path, method, path, body))
-            .await
-            .map_err(|_| {
-                VmmError::ApiError(format!(
-                    "{method} {path} timed out after {}s",
-                    budget.as_secs()
-                ))
-            })?
+        tokio::time::timeout(budget, async {
+            let stream = connect
+                .await
+                .map_err(|e| VmmError::ApiError(format!("connect Firecracker API: {e}")))?;
+            Self::fc_exchange(stream, method, path, body).await
+        })
+        .await
+        .map_err(|_| {
+            VmmError::ApiError(format!(
+                "{method} {path} timed out after {}s",
+                budget.as_secs()
+            ))
+        })?
     }
 
     async fn fc_exchange(
-        socket_path: &Path,
+        stream: UnixStream,
         method: &str,
         path: &str,
         body: Option<&serde_json::Value>,
@@ -377,9 +411,6 @@ impl FirecrackerBackend {
             .header("Content-Type", "application/json")
             .body(Full::new(Bytes::from(body_bytes)))
             .map_err(|e| VmmError::ApiError(format!("build request: {e}")))?;
-        let stream = tokio::net::UnixStream::connect(socket_path)
-            .await
-            .map_err(|e| VmmError::ApiError(format!("connect Firecracker API: {e}")))?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|e| VmmError::ApiError(format!("Firecracker HTTP handshake: {e}")))?;
@@ -433,7 +464,7 @@ impl FirecrackerBackend {
         path: &str,
         body: &serde_json::Value,
     ) -> Result<(), VmmError> {
-        Self::fc_request(socket_path, "PUT", path, Some(body)).await?;
+        Self::fc_request(UnixStream::connect(socket_path), "PUT", path, Some(body)).await?;
         Ok(())
     }
 
@@ -443,13 +474,13 @@ impl FirecrackerBackend {
         path: &str,
         body: &serde_json::Value,
     ) -> Result<(), VmmError> {
-        Self::fc_request(socket_path, "PATCH", path, Some(body)).await?;
+        Self::fc_request(UnixStream::connect(socket_path), "PATCH", path, Some(body)).await?;
         Ok(())
     }
 
     /// Read the running Firecracker's reported version via `GET /`.
     async fn fc_instance_version(socket_path: &Path) -> Result<String, VmmError> {
-        let bytes = Self::fc_request(socket_path, "GET", "/", None).await?;
+        let bytes = Self::fc_request(UnixStream::connect(socket_path), "GET", "/", None).await?;
         let v: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| VmmError::ApiError(format!("parse instance info: {e}")))?;
         Ok(v.get("vmm_version")
@@ -598,18 +629,7 @@ impl FirecrackerBackend {
                 })??;
         }
 
-        // Wait for the API socket to appear
-        for _ in 0..50 {
-            if socket_path.exists() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        if !socket_path.exists() {
-            return Err(VmmError::ProcessError(
-                "Firecracker socket did not appear within 5s".into(),
-            ));
-        }
+        let api = Self::connect_starting_api(socket_path).await?;
 
         // Configure the VM via the Firecracker API
         let kernel_args = config
@@ -628,7 +648,13 @@ impl FirecrackerBackend {
 
         // Boot source
         let boot_source = Self::boot_source_payload(kernel_path_str, &kernel_args, initrd_path_str);
-        Self::fc_put(socket_path, "/boot-source", &boot_source).await?;
+        Self::fc_request(
+            std::future::ready(Ok(api)),
+            "PUT",
+            "/boot-source",
+            Some(&boot_source),
+        )
+        .await?;
 
         // Root drive
         Self::fc_put(
@@ -1260,17 +1286,7 @@ impl VmmBackend for FirecrackerBackend {
         drop(instances);
 
         let result = async {
-            for _ in 0..50 {
-                if socket_path.exists() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            if !socket_path.exists() {
-                return Err(VmmError::ProcessError(
-                    "Firecracker socket did not appear within 5s".into(),
-                ));
-            }
+            let api = Self::connect_starting_api(&socket_path).await?;
 
             // `vsock_override` rebinds the vsock to this VM's own socket path: a resumed
             // VM rebinds its own, a fork gets a fresh one (so concurrent forks of one
@@ -1299,7 +1315,14 @@ impl VmmBackend for FirecrackerBackend {
                     .activate()?;
             }
 
-            if let Err(e) = Self::fc_put(&socket_path, "/snapshot/load", &load_body).await {
+            if let Err(e) = Self::fc_request(
+                std::future::ready(Ok(api)),
+                "PUT",
+                "/snapshot/load",
+                Some(&load_body),
+            )
+            .await
+            {
                 // Capture diagnostics while retaining process and file ownership.
                 // Source alias and lock remain owned until confirmed destruction.
                 let serial_tail = crate::tail_lines(&serial_log_path, 20);
@@ -1380,6 +1403,17 @@ impl VmmBackend for FirecrackerBackend {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn starting_api_waits_at_most_five_seconds_for_a_missing_socket() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let started = tokio::time::Instant::now();
+        let error = FirecrackerBackend::connect_starting_api(&dir.path().join("missing.sock"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("within 5s"), "{error}");
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(5));
+    }
+
     #[tokio::test]
     async fn stalled_api_headers_or_body_time_out_and_close_the_owned_connection() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1388,7 +1422,7 @@ mod tests {
             let path = temp.path().join("api.sock");
             let listener = tokio::net::UnixListener::bind(&path).unwrap();
             let request = tokio::spawn(async move {
-                FirecrackerBackend::fc_request(&path, "GET", "/", None).await
+                FirecrackerBackend::fc_request(UnixStream::connect(&path), "GET", "/", None).await
             });
             let (mut peer, _) = listener.accept().await.unwrap();
             let mut incoming = [0; 1024];
@@ -1436,7 +1470,7 @@ mod tests {
                 .unwrap();
             let _ = stream.write_all(&vec![b'x'; 65537]).await;
         });
-        let error = FirecrackerBackend::fc_request(&path, "GET", "/", None)
+        let error = FirecrackerBackend::fc_request(UnixStream::connect(&path), "GET", "/", None)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("response exceeds 64 KiB"));
