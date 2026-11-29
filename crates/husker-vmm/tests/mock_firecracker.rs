@@ -402,7 +402,8 @@ async fn create_vm_api_failure_retains_child_and_files_until_confirmed_destroy()
 #[tokio::test]
 async fn cancelled_boot_retains_spawned_child_for_confirmed_destroy() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
+    // The UUID-named API socket must fit in sockaddr_un while startup is pending.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let runtime_dir = dir.path().join("run");
     let wrapper = dir.path().join("sleeper.sh");
     std::fs::write(&wrapper, "#!/bin/sh\nexec sleep 60\n").unwrap();
