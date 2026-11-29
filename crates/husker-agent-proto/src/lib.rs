@@ -830,6 +830,16 @@ mod tests {
     }
 
     #[test]
+    fn exec_stdin_chunk_is_16_kib() {
+        assert_eq!(EXEC_STDIN_CHUNK_BYTES, 16_384);
+    }
+
+    #[test]
+    fn exec_output_capture_limit_is_4_mib_per_stream() {
+        assert_eq!(MAX_EXEC_STREAM_BYTES, 4_194_304);
+    }
+
+    #[test]
     fn error_codes_round_trip_and_tolerate_both_directions_of_skew() {
         let coded = AgentResponse::Error(ErrorResponse {
             message: "session not found".into(),
