@@ -4563,40 +4563,113 @@ mod kernel_args_composition {
         );
     }
 
-    /// The macOS build has no virtiofs backend, so a mount request is refused
-    /// before any resource is allocated. The images are real files and the
-    /// mock backend accepts every config, so without the check this request
-    /// would produce a running VM that lacks the share it asked for.
     #[tokio::test]
-    async fn create_vm_refuses_host_mounts_without_a_virtiofs_backend() {
+    async fn vz_refuses_incompatible_boot_modes_and_unmountable_directories_before_create() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, mock) = make_capturing_core(&tmp);
+        let source = tmp.path();
+        let kernel = source.join("Image");
+        std::fs::write(&kernel, kernel_stub_bytes()).unwrap();
+        let file = source.join("file");
+        std::fs::write(&file, b"regular file").unwrap();
+        for (spec, cloud, macos, expected) in [
+            (
+                format!("{}:/work", source.display()),
+                Some("cloud"),
+                None,
+                "direct-kernel Linux",
+            ),
+            (
+                format!("{}:/work", source.display()),
+                None,
+                Some("mac"),
+                "--mount",
+            ),
+            (
+                format!("{}:/work", file.display()),
+                None,
+                None,
+                "existing directory",
+            ),
+            (
+                format!("{}:/work", source.join("absent").display()),
+                None,
+                None,
+                "existing directory",
+            ),
+            (
+                format!("{}:/two words", source.display()),
+                None,
+                None,
+                "guest mount point",
+            ),
+            (
+                format!("{}:/a/*", source.display()),
+                None,
+                None,
+                "guest mount point",
+            ),
+            (
+                format!("{}:/a/../b", source.display()),
+                None,
+                None,
+                "guest mount point",
+            ),
+        ] {
+            let error = core
+                .create_vm(CreateVmRequest {
+                    name: "invalid-mount".into(),
+                    kernel_path: (cloud.is_none() && macos.is_none()).then(|| kernel.clone()),
+                    rootfs_path: (cloud.is_none() && macos.is_none()).then(|| file.clone()),
+                    cloud_image: cloud.map(String::from),
+                    macos_image: macos.map(String::from),
+                    mounts: vec![spec],
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, CoreError::InvalidArgument(msg) if msg.contains(expected)),
+                "{error}"
+            );
+            assert!(mock.last_config().await.is_none());
+            assert!(core.list_vms().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_kernel_mounts_use_the_same_tags_in_devices_and_boot_arguments() {
         let tmp = tempfile::tempdir().unwrap();
         let kernel = tmp.path().join("vmlinux");
         std::fs::write(&kernel, kernel_stub_bytes()).unwrap();
         let rootfs = tmp.path().join("rootfs.ext4");
         std::fs::write(&rootfs, b"rootfs").unwrap();
-        let (core, _mock) = make_capturing_core(&tmp);
-
-        let error = core
-            .create_vm(CreateVmRequest {
-                name: "mounted".into(),
-                kernel_path: Some(kernel),
-                rootfs_path: Some(rootfs),
-                vcpu_count: Some(1),
-                mem_size_mib: Some(128),
-                mounts: vec!["/srv/work:/work".into()],
-                ..Default::default()
-            })
-            .await
-            .expect_err("a mount request must not produce a VM");
-
-        assert!(
-            matches!(&error, CoreError::InvalidArgument(msg) if msg.contains("only supported on Linux")),
-            "expected InvalidArgument naming Linux, got {error:?}"
+        let (core, mock) = make_capturing_core(&tmp);
+        let source = tmp.path().display();
+        core.create_vm(CreateVmRequest {
+            name: "mounted".into(),
+            kernel_path: Some(kernel),
+            rootfs_path: Some(rootfs),
+            mounts: vec![format!("{source}:/src:ro"), format!("{source}:/out")],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let cfg = mock.last_config().await.unwrap();
+        assert_eq!(
+            cfg.kernel_args.as_deref(),
+            Some(
+                "console=hvc0 root=/dev/vda rw init=/sbin/init husker.share=fs0=/src:ro husker.share=fs1=/out"
+            )
         );
-        assert!(
-            core.list_vms().unwrap().is_empty(),
-            "a refused request must leave no VM record behind"
-        );
+        assert_eq!(cfg.host_shares.len(), 2);
+        for (index, (guest, ro)) in [("/src", true), ("/out", false)].into_iter().enumerate() {
+            let share = &cfg.host_shares[index];
+            assert_eq!(share.host, tmp.path());
+            assert_eq!(share.tag, format!("fs{index}"));
+            assert_eq!(share.guest, guest);
+            assert_eq!(share.read_only, ro);
+        }
     }
 
     #[tokio::test]

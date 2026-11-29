@@ -238,6 +238,13 @@ test-qemu-e2e-gated: ## Real QEMU boot + vsock e2e (needs Linux/KVM/qemu + a vir
 		true; \
 	fi
 
+# Run on an Apple Silicon Mac with the default ARM64 Linux image installed.
+.PHONY: test-vz-host-mounts
+HUSKER_VZ_MOUNT_ASSETS ?= $(HOME)/.local/share/husker
+test-vz-host-mounts:
+	cargo build --locked -p husker --bin husker --no-default-features
+	python3 scripts/ci/test-vz-host-mounts.py "$(CARGO_TARGET_DIR_ABS)/debug/husker" "$(HUSKER_VZ_MOUNT_ASSETS)"
+
 # Gated Apple VZ cloud-image e2e (macOS only; needs qemu-img + a local Ubuntu arm64 image).
 # Usage: HUSKER_VZ_CLOUD_IMAGE=/tmp/noble-arm64.img HUSKER_RUN_VZ_CLOUD_E2E=1 make test-vz-cloud-e2e-gated
 test-vz-cloud-e2e-gated: ## Gated VZ cloud-image e2e (macOS only)

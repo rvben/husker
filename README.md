@@ -210,7 +210,7 @@ supports aarch64 (agent-less build - see below).
 | One-shot jobs (`husker job`) | ✓ | ✓ | ✓ |
 | Self-healing services | ✓ | ✓ | ✓ ² |
 | Persistent volumes (`--volume`) | ✓ | ✓ | ✓ ² |
-| Host bind-mounts (`--mount`) | — | ✓ (virtiofs) | — |
+| Host bind-mounts (`--mount`) | No | Yes (VirtioFS) | Yes (direct-kernel Linux guests) |
 | Memory balloon (`--balloon`) | ✓ | ✓ | ✓ |
 | Bridged LAN (`--net bridged`) | — | ✓ ³ | — |
 | Offline network (`--net none`) | ✓ | ✓ | ✓ (no NIC attached) |
@@ -242,8 +242,8 @@ Current scope is direct-kernel boot (same kernel + rootfs model as the Firecrack
 backend), with the guest agent reachable over vsock. Cloud-image boot via UEFI/OVMF
 is also supported - see the Cloud Images section below.
 
-The QEMU backend also enables **host bind-mounts** via virtiofs: share a host directory
-into the guest in real time with `--mount <host>:<guest>[:ro]`. See [docs/host-mounts.md](docs/host-mounts.md).
+QEMU on Linux and Apple VZ on Apple Silicon support **host bind-mounts** for
+direct-kernel Linux guests. Share a daemon-host directory in real time with `--mount <host>:<guest>[:ro]`. See [docs/host-mounts.md](docs/host-mounts.md).
 
 **Guest kernel requirement:** the QEMU backend uses the `q35` machine, which puts the
 root disk, NIC, and vsock device on the PCI bus, so the guest kernel must have
@@ -286,8 +286,8 @@ within 20-30 seconds of first boot). Connect with `husker shell ubuntu` or via S
 the IP is known.
 
 **Not yet supported on macOS with cloud images:** `--volume`, `--balloon`, and services
-(`husker service`). Host bind-mounts (`--mount`) and bridged networking (`--net bridged`)
-are Linux-only with any image.
+(`husker service`). On macOS, host mounts require a direct-kernel Linux guest. Bridged
+networking (`--net bridged`) requires a Linux daemon.
 
 ### macOS guests
 

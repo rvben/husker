@@ -1,5 +1,53 @@
 use super::*;
 
+fn resolve_host_shares(specs: &[String]) -> Result<Vec<husker_vmm::HostShare>, CoreError> {
+    specs
+        .iter()
+        .enumerate()
+        .map(|(index, spec)| {
+            let share = parse_mount_spec(spec, index).map_err(CoreError::InvalidArgument)?;
+            validate_host_path("mount", &share.host)?;
+            Ok(share)
+        })
+        .collect()
+}
+
+/// VZ attaches directories by URL and the Linux initramfs reads each mount
+/// point as one shell word. Reject a request the guest cannot mount as named.
+#[cfg(not(feature = "linux-net"))]
+fn validate_vz_host_shares(shares: &[husker_vmm::HostShare]) -> Result<(), CoreError> {
+    for share in shares {
+        if !share.host.is_dir() {
+            return Err(CoreError::InvalidArgument(format!(
+                "mount source must be an existing directory: {}",
+                share.host.display()
+            )));
+        }
+        if share.guest.contains(|c: char| {
+            c.is_whitespace() || c.is_control() || matches!(c, '"' | '*' | '?' | '[')
+        }) || std::path::Path::new(&share.guest)
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(CoreError::InvalidArgument(format!(
+                "invalid guest mount point {:?}; supply an absolute guest path without whitespace, quotes, glob characters or '..'",
+                share.guest
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn append_host_share_args(args: &mut String, shares: &[husker_vmm::HostShare]) {
+    for share in shares {
+        let mode = if share.read_only { ":ro" } else { "" };
+        args.push_str(&format!(
+            " husker.share={}={}{}",
+            share.tag, share.guest, mode
+        ));
+    }
+}
+
 impl<B: VmmBackend> HuskerCore<B> {
     pub(crate) async fn create_leased_vm(
         &self,
@@ -684,14 +732,7 @@ impl<B: VmmBackend> HuskerCore<B> {
                 })
         };
 
-        // Parse and validate host-mount specs. Each spec is validated for path
-        // safety here; the API layer enforces the allowlist before forwarding.
-        let mut host_shares: Vec<husker_vmm::HostShare> = Vec::new();
-        for (i, spec) in req.mounts.iter().enumerate() {
-            let share = parse_mount_spec(spec, i).map_err(CoreError::InvalidArgument)?;
-            validate_host_path("mount", &share.host)?;
-            host_shares.push(share);
-        }
+        let host_shares = resolve_host_shares(&req.mounts)?;
 
         // NAT direct-kernel VMs pass the static IP as a kernel boot parameter.
         // Cloud VMs (NAT and bridged) use cloud-init for network; kernel_args is None.
@@ -702,15 +743,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             // `none` passes no `ip=`, so the guest configures nothing.
             let base = direct_kernel_base_args(guest_ip, gateway, netmask, initrd_path.is_some());
             let mut args = apply_boot_init(&base, boot_init.as_deref());
-            // Append one token per virtiofs share; the guest init reads these to
-            // determine which tags to mount and where.
-            for share in &host_shares {
-                let ro_suffix = if share.read_only { ":ro" } else { "" };
-                args.push_str(&format!(
-                    " husker.share={}={}{}",
-                    share.tag, share.guest, ro_suffix
-                ));
-            }
+            append_host_share_args(&mut args, &host_shares);
             Some(args)
         };
 
@@ -841,16 +874,11 @@ impl<B: VmmBackend> HuskerCore<B> {
         // Bridged mode was rejected with the rest of the request validation.
         let network_mode = validate_network_mode(req.network.as_deref())?;
 
-        // Apple VZ attaches no host directories, so a mount request fails here
-        // rather than producing a VM without the share the caller asked for.
-        if !req.mounts.is_empty() {
+        if !req.mounts.is_empty() && (req.cloud_image.is_some() || req.macos_image.is_some()) {
             return Err(CoreError::InvalidArgument(
-                "host bind-mounts (--mount) are only supported on Linux; copy files in with \
-                 `husker cp`, or run a job with --sync-cwd"
-                    .into(),
+                "Apple VZ host mounts (--mount) require a direct-kernel Linux guest".into(),
             ));
         }
-
         // This build runs a single backend, so the only thing a request for one
         // can do is fail. It still goes to the backend, which decides whether it
         // is the one running; dropping it here would turn `--vmm qemu` into a
@@ -872,9 +900,12 @@ impl<B: VmmBackend> HuskerCore<B> {
                 } else {
                     husker_vmm::BootKind::DirectKernel
                 },
-                has_host_shares: false,
+                has_host_shares: !req.mounts.is_empty(),
             })
             .map_err(backend_selection_error)?;
+
+        let host_shares = resolve_host_shares(&req.mounts)?;
+        validate_vz_host_shares(&host_shares)?;
 
         let idle = crate::idle::resolve_idle_settings(
             &req,
@@ -1157,6 +1188,8 @@ impl<B: VmmBackend> HuskerCore<B> {
 
         let kernel_str = kernel.to_string_lossy().into_owned();
         let rootfs_str = rootfs.to_string_lossy().into_owned();
+        let mut kernel_args = String::from("console=hvc0 root=/dev/vda rw init=/sbin/init");
+        append_host_share_args(&mut kernel_args, &host_shares);
         let volume_path = volume_attachment.as_ref().map(|(_, p)| p.clone());
         let vm_config = husker_vmm::VmConfig {
             requested_id: prepared_boot.map(|boot| boot.vm_id),
@@ -1169,7 +1202,7 @@ impl<B: VmmBackend> HuskerCore<B> {
                 .unwrap_or_else(|| self.default_memory.unwrap_or(128)),
             kernel_path: kernel.to_path_buf(),
             rootfs_path: vm_rootfs,
-            kernel_args: Some("console=hvc0 root=/dev/vda rw init=/sbin/init".into()),
+            kernel_args: Some(kernel_args),
             initrd_path,
             vsock_cid: cid,
             tap_device: None,
@@ -1181,7 +1214,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             volume_path,
             network_disabled: network_mode == NetworkMode::Isolated,
             factory_recovery: prepared_boot.is_some(),
-            host_shares: vec![],
+            host_shares,
         };
 
         let created = self

@@ -289,7 +289,7 @@ pub(crate) enum Commands {
         volume: Option<String>,
 
         /// Bind-mount a host directory into the guest over virtiofs as host:guest[:ro]
-        /// (repeatable; Linux only, served by the QEMU backend)
+        /// (repeatable, QEMU on Linux or direct-kernel Linux guests on Apple VZ)
         #[arg(long)]
         mount: Vec<String>,
 
@@ -525,7 +525,7 @@ pub(crate) enum Commands {
         volume: Option<String>,
 
         /// Bind-mount a host directory into the guest over virtiofs as host:guest[:ro]
-        /// (repeatable; Linux only, served by the QEMU backend)
+        /// (repeatable, QEMU on Linux or direct-kernel Linux guests on Apple VZ)
         #[arg(long)]
         mount: Vec<String>,
 

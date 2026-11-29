@@ -307,7 +307,7 @@ pub struct CreateVmRequest {
     pub egress: Vec<EgressRuleRequest>,
     /// Host directories to share into the guest over virtiofs.
     /// Each entry is a `host:guest[:ro]` spec (e.g. `/srv/work:/build:ro`).
-    /// Supported on Linux with the direct-kernel boot path only.
+    /// Direct-kernel Linux guests mount these directories on QEMU and Apple VZ.
     #[serde(default)]
     pub mounts: Vec<String>,
     /// Enable idle policy using the daemon default window (the bare `--idle` flag).

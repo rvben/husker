@@ -14,11 +14,12 @@ use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_foundation::{NSArray, NSError, NSFileHandle, NSString, NSURL};
 use objc2_virtualization::{
-    VZDiskImageStorageDeviceAttachment, VZEFIBootLoader, VZEFIVariableStore,
-    VZEFIVariableStoreInitializationOptions, VZFileHandleSerialPortAttachment,
+    VZDirectorySharingDeviceConfiguration, VZDiskImageStorageDeviceAttachment, VZEFIBootLoader,
+    VZEFIVariableStore, VZEFIVariableStoreInitializationOptions, VZFileHandleSerialPortAttachment,
     VZGenericPlatformConfiguration, VZLinuxBootLoader, VZNATNetworkDeviceAttachment,
-    VZNetworkDeviceConfiguration, VZVirtioBlockDeviceConfiguration,
-    VZVirtioConsoleDeviceSerialPortConfiguration, VZVirtioNetworkDeviceConfiguration,
+    VZNetworkDeviceConfiguration, VZSharedDirectory, VZSingleDirectoryShare,
+    VZVirtioBlockDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
+    VZVirtioFileSystemDeviceConfiguration, VZVirtioNetworkDeviceConfiguration,
     VZVirtioSocketConnection, VZVirtioSocketDevice, VZVirtioSocketDeviceConfiguration,
     VZVirtioTraditionalMemoryBalloonDevice, VZVirtioTraditionalMemoryBalloonDeviceConfiguration,
     VZVirtualMachine, VZVirtualMachineConfiguration, VZVirtualMachineState,
@@ -29,6 +30,41 @@ use uuid::Uuid;
 use crate::fd_stream::FdStream;
 use crate::guest_stop::{GUEST_SHUTDOWN_GRACE, GuestExit, wait_for_guest_exit};
 use crate::{BackendKind, CreatedVm, VmConfig, VmInfo, VmState, VmmBackend, VmmError};
+
+/// Each Linux mount tag names one directory. VZ enforces write access on the host.
+fn directory_devices(
+    shares: &[crate::HostShare],
+) -> Result<Vec<Retained<VZDirectorySharingDeviceConfiguration>>, VmmError> {
+    shares
+        .iter()
+        .map(|share| {
+            let path = share
+                .host
+                .to_str()
+                .ok_or_else(|| VmmError::InvalidConfig("mount source path is not UTF-8".into()))?;
+            let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+            // SAFETY: the VM configuration owns the devices, and each device retains its share.
+            let device = unsafe {
+                let directory = VZSharedDirectory::initWithURL_readOnly(
+                    VZSharedDirectory::alloc(),
+                    &url,
+                    share.read_only,
+                );
+                let share_config = VZSingleDirectoryShare::initWithDirectory(
+                    VZSingleDirectoryShare::alloc(),
+                    &directory,
+                );
+                let device = VZVirtioFileSystemDeviceConfiguration::initWithTag(
+                    VZVirtioFileSystemDeviceConfiguration::alloc(),
+                    &NSString::from_str(&share.tag),
+                );
+                device.setShare(Some(&share_config));
+                device
+            };
+            Ok(device.into_super())
+        })
+        .collect()
+}
 
 fn network_devices(disabled: bool) -> Vec<Retained<VZNetworkDeviceConfiguration>> {
     if disabled {
@@ -253,6 +289,11 @@ impl AppleVzBackend {
                     vz_config.setCPUCount(config.vcpu_count as usize);
                     vz_config.setMemorySize(mem_size_bytes);
                     vz_config.setBootLoader(Some(&*boot_loader));
+                }
+
+                if !config.host_shares.is_empty() {
+                    let devices = directory_devices(&config.host_shares)?;
+                    unsafe { vz_config.setDirectorySharingDevices(&NSArray::from_retained_slice(&devices)) };
                 }
 
                 // Block storage devices. The rootfs is always first (/dev/vda);
@@ -672,9 +713,9 @@ impl VmmBackend for AppleVzBackend {
         config: VmConfig,
     ) -> Result<CreatedVm, VmmError> {
         selection.validate_for_backend(&config, BackendKind::AppleVz)?;
-        if !config.host_shares.is_empty() {
+        if !config.host_shares.is_empty() && !matches!(config.boot, crate::BootMode::DirectKernel) {
             return Err(VmmError::Unsupported(
-                "host bind-mounts (--mount) are not supported on Apple VZ".into(),
+                "Apple VZ host mounts (--mount) require a direct-kernel Linux guest".into(),
             ));
         }
         let id = crate::creation_id(&config)?;
@@ -1661,14 +1702,13 @@ mod tests {
         );
     }
 
-    /// A host share is refused before the serial log or any VZ object exists:
-    /// the backend has no virtiofs device, and a VM without the share the
-    /// caller asked for must not come up.
     #[tokio::test]
-    async fn host_shares_are_rejected_before_any_vz_call() {
+    async fn efi_host_shares_are_rejected_before_any_vz_call() {
         let dir = tempfile::tempdir().unwrap();
         let backend = AppleVzBackend::new(dir.path());
-        let mut config = minimal_config_with_boot(crate::BootMode::DirectKernel);
+        let mut config = minimal_config_with_boot(crate::BootMode::Efi {
+            variable_store: dir.path().join("nvram"),
+        });
         config.host_shares = vec![crate::HostShare {
             host: "/srv/work".into(),
             guest: "/work".into(),
