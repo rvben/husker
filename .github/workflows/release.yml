@@ -225,39 +225,10 @@ jobs:
           "$CARGO_TARGET_DIR/${{ matrix.target }}/release/husker" --version
 
       - name: Create release archive
-        shell: bash
-        run: |
-          VERSION="v$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)"
-          if [[ -z "${VERSION}" || "${VERSION}" == "${GITHUB_REF}" ]]; then
-            VERSION="v0.0.0-dev"
-          fi
-          ARCHIVE_NAME="husker-${VERSION}-${{ matrix.target }}"
-
-          RELEASE_PACKAGE="${RUNNER_TEMP}/release-package-${GITHUB_RUN_ID}-${{ matrix.target }}"
-          mkdir -p "$RELEASE_PACKAGE"
-          cp "$CARGO_TARGET_DIR/${{ matrix.target }}/release/husker" "$RELEASE_PACKAGE/husker"
-          if [[ "${{ runner.os }}" == "macOS" ]]; then
-            # Apple Virtualization.framework refuses to start a VM from a
-            # binary without this entitlement, so sign the packaged copy and
-            # refuse to publish one that does not carry it.
-            codesign --entitlements husker.entitlements --force --sign - "$RELEASE_PACKAGE/husker"
-            ENTITLEMENTS=$(codesign -d --entitlements - --xml "$RELEASE_PACKAGE/husker" 2>/dev/null)
-            if [[ "$ENTITLEMENTS" != *com.apple.security.virtualization* ]]; then
-              echo "error: packaged husker lacks the virtualization entitlement" >&2
-              exit 1
-            fi
-            cp husker.entitlements "$RELEASE_PACKAGE/"
-          fi
-
-          tar -czf "${ARCHIVE_NAME}.tar.gz" -C "$RELEASE_PACKAGE" .
-
-          if [[ "${{ runner.os }}" == "macOS" ]]; then
-            shasum -a 256 "${ARCHIVE_NAME}.tar.gz" > "${ARCHIVE_NAME}.tar.gz.sha256"
-          else
-            sha256sum "${ARCHIVE_NAME}.tar.gz" > "${ARCHIVE_NAME}.tar.gz.sha256"
-          fi
-
-          rm -rf "$RELEASE_PACKAGE"
+        id: package
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+        run: make release-archive
 
       - name: Upload wheel
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -269,8 +240,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: |
-            husker-*-${{ matrix.target }}.tar.gz
-            husker-*-${{ matrix.target }}.tar.gz.sha256
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.checksum }}
+          if-no-files-found: error
           name: release-${{ matrix.target }}
 
   sdist:

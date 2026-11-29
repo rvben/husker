@@ -512,6 +512,13 @@ test-k3s:
 run-daemon:
 	cargo run --package husker -- daemon --listen 127.0.0.1:7777
 
+.PHONY: release-archive test-release-archives
+release-archive:
+	@bash scripts/ci/package-release-archive.sh
+
+test-release-archives:
+	uv run --no-project --with pyyaml==6.0.3 python scripts/ci/test_release_archives.py
+
 # Security audit
 # Lint the GitHub Actions workflows at medium severity and above
 lint-actions:
