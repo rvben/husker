@@ -278,6 +278,7 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// Call at daemon startup, before serving requests.
     pub async fn reconcile_suspended_vms(&self) -> Result<usize, CoreError> {
         let mut reconciled = 0;
+        let mut inspection_error = None;
         for vm in self.state.list_vms()? {
             if vm.state != VmLifecycleState::Suspending {
                 continue;
@@ -294,11 +295,14 @@ impl<B: VmmBackend> HuskerCore<B> {
                 warn!(pid, vm = %vm.name, "reaped firecracker orphaned by an interrupted suspend");
             }
             let paths = SnapshotPaths::in_dir(self.suspend_slot_dir(vm.id));
-            let slot_complete = tokio::fs::try_exists(&paths.manifest)
-                .await
-                .unwrap_or(false)
-                && tokio::fs::try_exists(&paths.memory).await.unwrap_or(false)
-                && tokio::fs::try_exists(&paths.vmstate).await.unwrap_or(false);
+            let slot_complete = match inspect_suspend_slot(&paths).await {
+                Ok(complete) => complete,
+                Err(error) => {
+                    warn!(vm = %vm.name, %error, "preserving unreadable suspend slot");
+                    inspection_error = Some(error);
+                    continue;
+                }
+            };
             let recovered_to = if slot_complete {
                 self.state
                     .update_vm_runtime(vm.id, VmLifecycleState::Suspended, None)?;
@@ -311,7 +315,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             warn!(vm = %vm.name, recovered_to, "reconciled interrupted suspend");
             reconciled += 1;
         }
-        Ok(reconciled)
+        inspection_error.map_or(Ok(reconciled), Err)
     }
 
     /// Inspect source rootfs backups stranded by an interrupted fork. Startup
@@ -551,4 +555,15 @@ impl<B: VmmBackend> HuskerCore<B> {
 
         Ok(restoring_from_suspend)
     }
+}
+
+/// Only confirmed absence permits recovery to discard an incomplete capture.
+async fn inspect_suspend_slot(paths: &SnapshotPaths) -> Result<bool, CoreError> {
+    let mut complete = true;
+    for path in [&paths.manifest, &paths.memory, &paths.vmstate] {
+        complete &= tokio::fs::try_exists(path)
+            .await
+            .map_err(|e| CoreError::Io(format!("inspect suspend slot {}: {e}", path.display())))?;
+    }
+    Ok(complete)
 }

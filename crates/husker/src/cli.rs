@@ -1076,6 +1076,12 @@ pub(crate) enum PoolAction {
         vcpus: Option<u32>,
         #[arg(long)]
         memory: Option<u32>,
+        /// Workload readiness deadline in seconds (default 30)
+        #[arg(long, requires = "ready_command", value_parser = clap::value_parser!(u32).range(1..=300))]
+        ready_timeout: Option<u32>,
+        /// Guest command and arguments, supplied last. Exit zero means ready.
+        #[arg(long, num_args = 1.., allow_hyphen_values = true)]
+        ready_command: Vec<String>,
     },
     /// List hot pools
     List,
@@ -1588,6 +1594,7 @@ const POOL_LIST: &[F] = &[
     F::required("pools", T::Array),
 ];
 const POOL_ITEM: &[F] = &[
+    F::optional("readiness", T::Object),
     F::required("id", T::String),
     F::required("name", T::String),
     F::required("template_vm_id", T::String),

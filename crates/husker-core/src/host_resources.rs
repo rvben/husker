@@ -285,7 +285,20 @@ impl<B: VmmBackend> HuskerCore<B> {
             }
             match self.vmm.destroy_vm(vm_id).await {
                 Ok(()) => (),
-                Err(husker_vmm::VmmError::VmNotFound(_)) => return Ok(false),
+                Err(husker_vmm::VmmError::VmNotFound(_)) => {
+                    if !self
+                        .vmm
+                        .recover_restored_fork(
+                            vm_id,
+                            &lease.vm_name,
+                            lease.vsock_cid,
+                            &self.storage.vm_dir(&lease.vm_name),
+                        )
+                        .await?
+                    {
+                        return Ok(false);
+                    }
+                }
                 Err(error) => return Err(error.into()),
             }
             // Keep proof before any await or fallible persistence operation.

@@ -147,6 +147,8 @@ pub struct ServiceDeleteResponse {
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct PoolResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<husker_core::PoolReadiness>,
     pub id: String,
     pub name: String,
     pub template_vm_id: String,

@@ -2528,8 +2528,27 @@ async fn pool_command(
             initrd,
             vcpus,
             memory,
+            ready_command,
+            ready_timeout,
         } => {
             let mut body = serde_json::json!({ "name": &name });
+            if !ready_command.is_empty() {
+                // Older daemons accept unknown create fields, so confirm support before
+                // sending a request that would otherwise create an unchecked template.
+                let schema: serde_json::Value = client
+                    .execute_json(
+                        client.get("/api-docs/openapi.json"),
+                        "pool readiness support",
+                    )
+                    .await?;
+                anyhow::ensure!(
+                    schema
+                        .pointer("/components/schemas/CreatePoolRequest/properties/readiness")
+                        .is_some(),
+                    "the daemon does not support pool readiness checks; upgrade the daemon"
+                );
+                body["readiness"] = serde_json::json!({"argv": ready_command, "timeout_secs": ready_timeout.unwrap_or(30)});
+            }
             if let Some(path) = rootfs {
                 body["rootfs_path"] =
                     serde_json::json!(husker::resolve_rootfs_arg(path, &config.data_dir));

@@ -971,6 +971,49 @@ async fn create_vm_over_the_body_limit_returns_413_with_the_limit_in_the_message
 // ── POST /vms with Invalid JSON ──────────────────────────────────────
 
 #[tokio::test]
+async fn pool_readiness_obeys_command_policy_before_allocating_a_vm() {
+    for (argv, timeout, status, kind) in [
+        (
+            vec!["unavailable-check"],
+            1,
+            StatusCode::FORBIDDEN,
+            "policy_exec_command_denied",
+        ),
+        (
+            vec!["true"],
+            31,
+            StatusCode::BAD_REQUEST,
+            "invalid_argument",
+        ),
+        (vec![], 1, StatusCode::BAD_REQUEST, "invalid_argument"),
+    ] {
+        let core = test_core();
+        let app = router_with_policy(
+            Arc::clone(&core),
+            ApiPolicy {
+                exec_allowlist: vec!["true".into()],
+                exec_timeout_max_secs: 30,
+                ..ApiPolicy::default()
+            },
+        );
+        let body =
+            serde_json::json!({"name":"pool", "readiness":{"argv":argv, "timeout_secs":timeout}});
+        let response = app
+            .oneshot(
+                Request::post("/v1/pools")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        rejected(response, status, kind).await;
+        assert!(core.list_vms().unwrap().is_empty());
+        assert!(core.list_pools().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn create_vm_with_invalid_json_returns_400() {
     let app = router(test_core());
     let response = app

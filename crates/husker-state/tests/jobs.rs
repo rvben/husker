@@ -1036,7 +1036,7 @@ fn migration_16_upgrades_existing_database_and_identity_cannot_be_rewritten() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     remove_creation_lease_schemas(&conn);
     conn.execute_batch(
-        "DROP TABLE execution_job_artifacts; DROP TABLE execution_job_events; DROP TABLE execution_jobs; PRAGMA user_version=15;",
+        "ALTER TABLE pools DROP COLUMN readiness; DROP TABLE execution_job_artifacts; DROP TABLE execution_job_events; DROP TABLE execution_jobs; PRAGMA user_version=15;",
     )
     .unwrap();
     let vm_id = Uuid::new_v4();
@@ -1055,7 +1055,7 @@ fn migration_16_upgrades_existing_database_and_identity_cannot_be_rewritten() {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        23
+        24
     );
 }
 
@@ -1407,7 +1407,7 @@ fn migration_20_keeps_existing_uncertain_allocations_unconfirmed() {
     drop(store);
     let conn = rusqlite::Connection::open(&path).unwrap();
     remove_creation_lease_schemas(&conn);
-    conn.execute_batch("DROP TRIGGER execution_job_allocation_abort_is_monotonic; ALTER TABLE execution_jobs DROP COLUMN vm_allocation_aborted; PRAGMA user_version=19;").unwrap();
+    conn.execute_batch("ALTER TABLE pools DROP COLUMN readiness; DROP TRIGGER execution_job_allocation_abort_is_monotonic; ALTER TABLE execution_jobs DROP COLUMN vm_allocation_aborted; PRAGMA user_version=19;").unwrap();
     drop(conn);
     let store = StateStore::open(&path).unwrap();
     let migrated = store.get_job(job.id).unwrap();

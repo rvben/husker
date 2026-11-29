@@ -25,6 +25,8 @@ type PooledConn = r2d2::PooledConnection<connection::StateManager>;
 pub enum StateError {
     #[error("database error: {0}")]
     Database(#[from] rusqlite::Error),
+    #[error("VM limit reached ({used}/{limit})")]
+    VmLimitReached { used: i64, limit: usize },
     #[error("VM not found: {0}")]
     VmNotFound(Uuid),
     #[error("VM not found by name: {0}")]
@@ -367,6 +369,30 @@ pub struct ServiceRecord {
     pub volume: Option<String>,
 }
 
+/// Side-effect-free guest command that exits successfully when a workload is ready.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct PoolReadiness {
+    pub argv: Vec<String>,
+    pub timeout_secs: u32,
+}
+
+impl PoolReadiness {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.argv.first().is_none_or(|s| s.trim().is_empty())
+            || self.argv.iter().any(|s| s.contains('\0'))
+            || self.argv.len() > 128
+            || self.argv.iter().map(String::len).sum::<usize>() > 8192
+        {
+            return Err("readiness requires a guest command (up to 128 arguments and 8192 bytes)");
+        }
+        if !(1..=300).contains(&self.timeout_secs) {
+            return Err("readiness timeout must be between 1 and 300 seconds");
+        }
+        Ok(())
+    }
+}
+
 /// Persistent hot-pool record. A pool is a pre-warmed, suspended template VM
 /// that `run`/`job` fork fresh, isolated VMs from in sub-second instead of cold
 /// booting. Direct-kernel / Firecracker only (fork is Firecracker-only).
@@ -376,6 +402,8 @@ pub struct PoolRecord {
     pub name: String,
     /// The suspended template VM that members are forked from.
     pub template_vm_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<PoolReadiness>,
     /// Concrete rootfs path the template booted from (the base image).
     pub rootfs_path: String,
     /// Concrete kernel path the template booted from.
@@ -447,6 +475,7 @@ pub struct VolumeRecord {
 /// while an in-memory store uses a single connection so its ephemeral database
 /// persists across checkouts.
 pub struct StateStore {
+    vm_limit: Option<usize>,
     pool: r2d2::Pool<connection::StateManager>,
 }
 
@@ -823,6 +852,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
             OR (NEW.allocation_aborted=1 AND (NEW.backend_entered<>0 OR NEW.vm_id IS NULL))
           BEGIN SELECT RAISE(ABORT, 'invalid planned creation lease transition'); END;"),
     (23, boot_epoch::SCHEMA),
+    (24, "ALTER TABLE pools ADD COLUMN readiness TEXT;"),
 ];
 
 /// The newest schema version this build knows: the last migration's number.
@@ -1118,7 +1148,10 @@ impl StateStore {
             // so skip the per-checkout test query.
             .test_on_check_out(false)
             .build(connection::StateManager(manager))?;
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            vm_limit: None,
+        };
         store.migrate()?;
         store.observe_legacy_lease_boots()?;
         Ok(store)
@@ -1138,7 +1171,10 @@ impl StateStore {
             .max_size(1)
             .test_on_check_out(false)
             .build(connection::StateManager(manager))?;
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            vm_limit: None,
+        };
         store.migrate()?;
         store.observe_legacy_lease_boots()?;
         Ok(store)
@@ -1988,8 +2024,8 @@ impl StateStore {
         }
         let insert_result = conn.execute(
             "INSERT INTO pools (id, name, template_vm_id, rootfs_path, kernel_path,
-                                initrd_path, vcpu_count, mem_size_mib, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                initrd_path, vcpu_count, mem_size_mib, created_at, updated_at, readiness)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 record.id.to_string(),
                 record.name,
@@ -2001,6 +2037,8 @@ impl StateStore {
                 record.mem_size_mib,
                 format_timestamp(record.created_at),
                 format_timestamp(record.updated_at),
+                record.readiness.as_ref().map(serde_json::to_string).transpose()
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
             ],
         );
         if let Err(error) = insert_result {
@@ -2045,7 +2083,7 @@ impl StateStore {
         let conn = self.lock()?;
         conn.query_row(
             "SELECT id, name, template_vm_id, rootfs_path, kernel_path, initrd_path,
-                    vcpu_count, mem_size_mib, created_at, updated_at
+                    vcpu_count, mem_size_mib, created_at, updated_at, readiness
              FROM pools WHERE name = ?1",
             params![name],
             row_to_pool_record,
@@ -2064,7 +2102,7 @@ impl StateStore {
         let conn = self.lock()?;
         conn.query_row(
             "SELECT id, name, template_vm_id, rootfs_path, kernel_path, initrd_path,
-                    vcpu_count, mem_size_mib, created_at, updated_at
+                    vcpu_count, mem_size_mib, created_at, updated_at, readiness
              FROM pools WHERE template_vm_id = ?1",
             params![template_vm_id.to_string()],
             row_to_pool_record,
@@ -2078,7 +2116,7 @@ impl StateStore {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT id, name, template_vm_id, rootfs_path, kernel_path, initrd_path,
-                    vcpu_count, mem_size_mib, created_at, updated_at
+                    vcpu_count, mem_size_mib, created_at, updated_at, readiness
              FROM pools ORDER BY created_at",
         )?;
         let records = stmt
@@ -2500,12 +2538,18 @@ impl StateStore {
         Ok(())
     }
 
+    /// Limit the VM generations owned by this daemon, including allocations in flight.
+    pub fn with_vm_limit(mut self, limit: Option<usize>) -> Self {
+        self.vm_limit = limit;
+        self
+    }
+
     /// Atomically allocate a CID and persist its creation-attempt owner.
     pub fn begin_host_resource_lease(
         &self,
         vm_name: &str,
     ) -> Result<HostResourceLease, StateError> {
-        self.begin_host_resource_lease_inner(vm_name, None)
+        self.begin_host_resource_lease_inner(vm_name, None, self.vm_limit)
     }
 
     /// Reserve the planned generation atomically with its CID, before storage
@@ -2515,17 +2559,29 @@ impl StateStore {
         vm_name: &str,
         vm_id: Uuid,
     ) -> Result<HostResourceLease, StateError> {
-        self.begin_host_resource_lease_inner(vm_name, Some(vm_id))
+        self.begin_host_resource_lease_inner(vm_name, Some(vm_id), self.vm_limit)
+    }
+
+    /// Reserve under both the daemon limit and a caller's more restrictive ceiling.
+    pub fn begin_limited_vm_lease(
+        &self,
+        vm_name: &str,
+        vm_id: Uuid,
+        limit: Option<usize>,
+    ) -> Result<HostResourceLease, StateError> {
+        let ceiling = self.vm_limit.into_iter().chain(limit).min();
+        self.begin_host_resource_lease_inner(vm_name, Some(vm_id), ceiling)
     }
 
     fn begin_host_resource_lease_inner(
         &self,
         vm_name: &str,
         vm_id: Option<Uuid>,
+        limit: Option<usize>,
     ) -> Result<HostResourceLease, StateError> {
         let mut conn = self.lock_durable()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let lease = insert_host_resource_lease(&tx, vm_name, vm_id)?;
+        let lease = insert_host_resource_lease(&tx, vm_name, vm_id, limit)?;
         tx.commit()?;
         debug!(
             cid = lease.vsock_cid,
@@ -3301,6 +3357,17 @@ fn row_to_pool_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<PoolRecord> {
         id: parse_uuid(&id_str)?,
         name: row.get(1)?,
         template_vm_id: parse_uuid(&template_vm_id_str)?,
+        readiness: row
+            .get::<_, Option<String>>(10)?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    10,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
         rootfs_path: row.get(3)?,
         kernel_path: row.get(4)?,
         initrd_path: row.get(5)?,
@@ -3394,7 +3461,18 @@ pub(crate) fn insert_host_resource_lease(
     tx: &rusqlite::Transaction<'_>,
     vm_name: &str,
     vm_id: Option<Uuid>,
+    limit: Option<usize>,
 ) -> Result<HostResourceLease, StateError> {
+    if let Some(limit) = limit {
+        let used: i64 = tx.query_row(
+            "SELECT (SELECT count(*) FROM vms) + (SELECT count(*) FROM host_resource_leases)",
+            [],
+            |row| row.get(0),
+        )?;
+        if used >= i64::try_from(limit).unwrap_or(i64::MAX) {
+            return Err(StateError::VmLimitReached { used, limit });
+        }
+    }
     let freed: Option<u32> = tx
         .query_row(
             "SELECT cid FROM freed_cids ORDER BY cid LIMIT 1",
@@ -4220,7 +4298,8 @@ mod tests {
         let path = temp.path().join("legacy.db");
         drop(StateStore::open(&path).unwrap());
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("DROP TRIGGER creation_lease_release_requires_proof;
+        conn.execute_batch("ALTER TABLE pools DROP COLUMN readiness;
+            DROP TRIGGER creation_lease_release_requires_proof;
         DROP TRIGGER creation_lease_cannot_reenter_after_reboot;
         DROP TABLE creation_lease_boot_epochs;
         DROP TRIGGER creation_lease_planned_identity_is_immutable;
@@ -5815,6 +5894,10 @@ mod tests {
             id: Uuid::new_v4(),
             name: "web".into(),
             template_vm_id: template,
+            readiness: Some(PoolReadiness {
+                argv: vec!["true".into()],
+                timeout_secs: 4,
+            }),
             rootfs_path: "/img/base.ext4".into(),
             kernel_path: "/img/vmlinux".into(),
             initrd_path: Some("/img/initrd.gz".into()),
@@ -5828,6 +5911,7 @@ mod tests {
         let got = store.get_pool_by_name("web").unwrap();
         assert_eq!(got.name, "web");
         assert_eq!(got.template_vm_id, template);
+        assert_eq!(got.readiness, rec.readiness);
         assert_eq!(got.rootfs_path, "/img/base.ext4");
         assert_eq!(got.initrd_path.as_deref(), Some("/img/initrd.gz"));
         assert_eq!(got.vcpu_count, Some(2));
@@ -5860,6 +5944,7 @@ mod tests {
             id: Uuid::new_v4(),
             name: "orphan".into(),
             template_vm_id: template_id,
+            readiness: None,
             rootfs_path: "/img/base.ext4".into(),
             kernel_path: "/img/vmlinux".into(),
             initrd_path: None,
@@ -5897,6 +5982,7 @@ mod tests {
             id: Uuid::new_v4(),
             name: "first".into(),
             template_vm_id: template.id,
+            readiness: None,
             rootfs_path: template.rootfs_path.clone(),
             kernel_path: template.kernel_path.clone(),
             initrd_path: None,
@@ -5936,6 +6022,7 @@ mod tests {
             id: Uuid::new_v4(),
             name: "aggregate".into(),
             template_vm_id: template.id,
+            readiness: None,
             rootfs_path: template.rootfs_path.clone(),
             kernel_path: template.kernel_path.clone(),
             initrd_path: None,
@@ -6645,6 +6732,43 @@ mod tests {
             conn.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
                 .unwrap(),
             3
+        );
+    }
+
+    #[test]
+    fn vm_limit_reserves_in_flight_capacity_across_connections_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let store = std::sync::Arc::new(StateStore::open(&path).unwrap().with_vm_limit(Some(1)));
+        let barrier = std::sync::Barrier::new(2);
+        let attempts = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                barrier.wait();
+                store.begin_host_resource_lease_for_vm("one", Uuid::new_v4())
+            });
+            barrier.wait();
+            let b = store.begin_host_resource_lease_for_vm("two", Uuid::new_v4());
+            [a.join().unwrap(), b]
+        });
+        assert_eq!(attempts.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(
+            attempts
+                .iter()
+                .filter(|r| matches!(r, Err(StateError::VmLimitReached { used: 1, limit: 1 })))
+                .count(),
+            1
+        );
+        drop(store);
+        let store = StateStore::open(&path).unwrap().with_vm_limit(Some(1));
+        assert!(matches!(
+            store.begin_host_resource_lease("three"),
+            Err(StateError::VmLimitReached { .. })
+        ));
+        let winner = attempts.into_iter().find_map(Result::ok).unwrap();
+        store.release_host_resource_lease(winner.id).unwrap();
+        assert_eq!(
+            store.begin_host_resource_lease("three").unwrap().vsock_cid,
+            winner.vsock_cid
         );
     }
 

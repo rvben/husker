@@ -1,4 +1,4 @@
-//! Durable identity for supervised, offline Firecracker factory generations.
+//! Durable identity for supervised factory generations and fully restored Firecracker forks.
 //! Old allocations without a receipt stay pending. PID reuse proves the old
 //! process ended; it never authorizes signalling the replacement process.
 use std::io::{Read, Write};
@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::{VmInfo, VmmError};
 
 fn failure(message: impl std::fmt::Display) -> VmmError {
-    VmmError::ProcessError(format!("factory recovery: {message}"))
+    VmmError::ProcessError(format!("Firecracker recovery: {message}"))
 }
 
 fn boot_id() -> Result<String, VmmError> {
@@ -50,22 +50,35 @@ pub(crate) struct Receipt {
     start: u64,
     uid: u32,
     pid_namespace: u64,
-    cgroup: PathBuf,
-    cgroup_inode: u64,
+    cgroup: Option<PathBuf>,
+    cgroup_inode: Option<u64>,
 }
 
 impl Receipt {
     pub(crate) fn capture(info: &VmInfo, cgroup: &Path) -> Result<Self, VmmError> {
+        Self::capture_kind(info, Some(cgroup), 1)
+    }
+
+    pub(crate) fn capture_fork(info: &VmInfo, cgroup: Option<&Path>) -> Result<Self, VmmError> {
+        Self::capture_kind(info, cgroup, 2)
+    }
+
+    fn capture_kind(info: &VmInfo, cgroup: Option<&Path>, version: u32) -> Result<Self, VmmError> {
         let pid = info
             .pid
             .ok_or_else(|| failure("missing process identity"))?;
         let start = process_start(pid)?.ok_or_else(|| failure("process already exited"))?;
-        let metadata = std::fs::symlink_metadata(cgroup)?;
-        if !metadata.is_dir() {
-            return Err(failure("invalid cgroup"));
-        }
+        let inode = cgroup
+            .map(|path| {
+                let metadata = std::fs::symlink_metadata(path)?;
+                if !metadata.is_dir() {
+                    return Err(failure("invalid cgroup"));
+                }
+                Ok(metadata.ino())
+            })
+            .transpose()?;
         Ok(Self {
-            version: 1,
+            version,
             id: info.id,
             name: info.name.clone(),
             cid: info.vsock_cid,
@@ -74,8 +87,8 @@ impl Receipt {
             start,
             uid: std::fs::metadata(format!("/proc/{pid}"))?.uid(),
             pid_namespace: std::fs::metadata("/proc/self/ns/pid")?.ino(),
-            cgroup: cgroup.to_owned(),
-            cgroup_inode: metadata.ino(),
+            cgroup: cgroup.map(Path::to_owned),
+            cgroup_inode: inode,
         })
     }
 
@@ -124,16 +137,46 @@ impl Receipt {
         cgroup: &Path,
     ) -> Result<(), VmmError> {
         if self.version != 1
-            || self.id != id
-            || id.is_nil()
-            || self.name != name
             || name
                 .strip_prefix("job-")
                 .and_then(|s| Uuid::parse_str(s).ok())
                 .is_none()
+        {
+            return Err(failure("factory receipt ownership mismatch"));
+        }
+        self.confirm_owner(id, name, cid, runtime, Some(cgroup))
+            .await
+    }
+
+    pub(crate) async fn confirm_fork(
+        &self,
+        id: Uuid,
+        name: &str,
+        cid: u32,
+        runtime: &Path,
+        cgroup: Option<&Path>,
+    ) -> Result<(), VmmError> {
+        if self.version != 2 {
+            return Err(failure("fork receipt kind mismatch"));
+        }
+        self.confirm_owner(id, name, cid, runtime, cgroup).await
+    }
+
+    async fn confirm_owner(
+        &self,
+        id: Uuid,
+        name: &str,
+        cid: u32,
+        runtime: &Path,
+        cgroup: Option<&Path>,
+    ) -> Result<(), VmmError> {
+        if self.id != id
+            || id.is_nil()
+            || self.name != name
             || self.cid != cid
-            || self.cgroup != cgroup
-            || !cgroup.is_absolute()
+            || self.cgroup.as_deref() != cgroup
+            || self.cgroup_inode.is_some() != cgroup.is_some()
+            || cgroup.is_some_and(|p| !p.is_absolute())
             || self.uid != unsafe { libc::geteuid() }
             || self.pid == 0
             || self.pid > i32::MAX as u32
@@ -150,11 +193,14 @@ impl Receipt {
             }
             self.end_original_process(runtime).await?;
         }
-        // The recorded process has ended, but descendants/device owners may
-        // remain. Never kill a replacement cgroup or accept a failed read.
+        // An unsupervised Firecracker fork owns its devices through the VMM
+        // process. With cgroup supervision, verify that the group is empty too.
+        let Some(cgroup) = cgroup else {
+            return Ok(());
+        };
         match std::fs::symlink_metadata(cgroup) {
             Ok(metadata) => {
-                if !same_boot || !metadata.is_dir() || metadata.ino() != self.cgroup_inode {
+                if !same_boot || !metadata.is_dir() || Some(metadata.ino()) != self.cgroup_inode {
                     return Err(failure("cgroup generation changed"));
                 }
                 let events = std::fs::read_to_string(cgroup.join("cgroup.events"))?;
@@ -296,12 +342,12 @@ mod tests {
                     &self.receipt.name,
                     self.receipt.cid,
                     self.dir.path(),
-                    &self.receipt.cgroup,
+                    self.receipt.cgroup.as_deref().unwrap(),
                 )
                 .await
         }
         fn no_cgroup(&self) {
-            std::fs::remove_dir(&self.receipt.cgroup).unwrap();
+            std::fs::remove_dir(self.receipt.cgroup.as_deref().unwrap()).unwrap();
         }
     }
     impl Drop for Fixture {
@@ -324,13 +370,66 @@ mod tests {
                 &loaded.name,
                 loaded.cid,
                 f.dir.path(),
-                &loaded.cgroup,
+                loaded.cgroup.as_deref().unwrap(),
             )
             .await
             .unwrap();
         assert!(!f.child.wait().unwrap().success());
         f.confirm().await.unwrap();
         assert!(Receipt::load(f.dir.path(), f.receipt.id).is_ok());
+    }
+
+    #[tokio::test]
+    async fn restored_fork_requires_its_own_receipt_and_supervision_mode() {
+        let mut f = Fixture::new();
+        let info = VmInfo {
+            id: f.receipt.id,
+            name: "restored".into(),
+            state: crate::VmState::Running,
+            pid: Some(f.child.id()),
+            vcpu_count: 1,
+            mem_size_mib: 128,
+            vsock_cid: f.receipt.cid,
+        };
+        let group = f.receipt.cgroup.as_deref().unwrap();
+        assert!(
+            f.receipt
+                .confirm_fork(info.id, &info.name, info.vsock_cid, f.dir.path(), None)
+                .await
+                .is_err()
+        );
+        let receipt = Receipt::capture_fork(&info, None).unwrap();
+        receipt.persist(f.dir.path()).unwrap();
+        let loaded = Receipt::load(f.dir.path(), info.id).unwrap();
+        assert!(
+            loaded
+                .confirm_fork(
+                    info.id,
+                    &info.name,
+                    info.vsock_cid,
+                    f.dir.path(),
+                    Some(group)
+                )
+                .await
+                .is_err()
+        );
+        // A reboot retires the old process, even if its PID is live on this boot.
+        let mut previous = Receipt::capture_fork(&info, None).unwrap();
+        previous.boot = Uuid::new_v4().to_string();
+        previous
+            .confirm_fork(info.id, &info.name, info.vsock_cid, f.dir.path(), None)
+            .await
+            .unwrap();
+        assert!(f.child.try_wait().unwrap().is_none());
+        loaded
+            .confirm_fork(info.id, &info.name, info.vsock_cid, f.dir.path(), None)
+            .await
+            .unwrap();
+        assert!(!f.child.wait().unwrap().success());
+        loaded
+            .confirm_fork(info.id, &info.name, info.vsock_cid, f.dir.path(), None)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -361,7 +460,13 @@ mod tests {
         ] {
             assert!(
                 f.receipt
-                    .confirm(id, &name, cid, f.dir.path(), &f.receipt.cgroup)
+                    .confirm(
+                        id,
+                        &name,
+                        cid,
+                        f.dir.path(),
+                        f.receipt.cgroup.as_deref().unwrap()
+                    )
                     .await
                     .is_err()
             );
@@ -380,7 +485,7 @@ mod tests {
                     &f.receipt.name,
                     f.receipt.cid,
                     runtime.path(),
-                    &f.receipt.cgroup
+                    f.receipt.cgroup.as_deref().unwrap()
                 )
                 .await
                 .is_err()
@@ -396,16 +501,20 @@ mod tests {
         let mut f = Fixture::new();
         // Prove the recorded process gone without killing the live bystander.
         f.receipt.start += 1;
-        std::fs::write(f.receipt.cgroup.join("cgroup.events"), "populated 1\n").unwrap();
+        std::fs::write(
+            f.receipt.cgroup.as_deref().unwrap().join("cgroup.events"),
+            "populated 1\n",
+        )
+        .unwrap();
         assert!(f.confirm().await.is_err());
-        assert!(f.receipt.cgroup.exists());
-        std::fs::remove_file(f.receipt.cgroup.join("cgroup.events")).unwrap();
+        assert!(f.receipt.cgroup.as_deref().unwrap().exists());
+        std::fs::remove_file(f.receipt.cgroup.as_deref().unwrap().join("cgroup.events")).unwrap();
         assert!(f.confirm().await.is_err());
-        let saved = f.receipt.cgroup.with_extension("old");
-        std::fs::rename(&f.receipt.cgroup, &saved).unwrap();
-        std::fs::create_dir(&f.receipt.cgroup).unwrap();
+        let saved = f.receipt.cgroup.as_deref().unwrap().with_extension("old");
+        std::fs::rename(f.receipt.cgroup.as_deref().unwrap(), &saved).unwrap();
+        std::fs::create_dir(f.receipt.cgroup.as_deref().unwrap()).unwrap();
         assert!(f.confirm().await.is_err());
-        assert!(f.receipt.cgroup.exists());
+        assert!(f.receipt.cgroup.as_deref().unwrap().exists());
         assert!(f.child.try_wait().unwrap().is_none());
     }
 

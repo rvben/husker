@@ -30,16 +30,17 @@ impl<B: VmmBackend> HuskerCore<B> {
         let source = source_name.to_string();
         let fork = fork_name.to_string();
         crate::run_to_completion("fork", fork_name, async move {
-            core.fork_vm_inner(&source, &fork).await
+            core.fork_vm_inner(&source, &fork, None).await
         })
         .await
     }
 
     #[cfg(feature = "linux-net")]
-    async fn fork_vm_inner(
+    pub(super) async fn fork_vm_inner(
         &self,
         source_name: &str,
         fork_name: &str,
+        pool: Option<&PoolRecord>,
     ) -> Result<VmRecord, CoreError> {
         info!(%source_name, %fork_name, "forking VM");
         // Validate the caller-supplied fork name before it is used to build any
@@ -61,6 +62,14 @@ impl<B: VmmBackend> HuskerCore<B> {
         let _fork_guard = self.vm_name_lock(fork_name).lock_owned().await;
 
         let source = self.lookup_vm(source_name)?;
+        if let Some(pool) = pool
+            && source.id != pool.template_vm_id
+        {
+            return Err(CoreError::PoolTemplateUnavailable {
+                pool: pool.name.clone(),
+                template: pool.template_vm_id,
+            });
+        }
         if source.state != VmLifecycleState::Suspended {
             return Err(CoreError::InvalidState {
                 name: source_name.into(),
@@ -103,7 +112,13 @@ impl<B: VmmBackend> HuskerCore<B> {
 
         let mut resources = AllocatedResources::default();
         match self
-            .try_fork_vm(&source, fork_name, &mut resources, src_guard)
+            .try_fork_vm(
+                &source,
+                fork_name,
+                &mut resources,
+                src_guard,
+                pool.and_then(|p| p.readiness.as_ref()),
+            )
             .await
         {
             Ok(rec) => {
@@ -133,6 +148,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         fork_name: &str,
         resources: &mut AllocatedResources,
         src_guard: tokio::sync::OwnedMutexGuard<()>,
+        readiness: Option<&PoolReadiness>,
     ) -> Result<VmRecord, CoreError> {
         // Fresh host identity for the fork. `cid` is the fork's host-side id: it
         // names the TAP (`husker{cid}`) and derives the MAC, and is what we
@@ -241,6 +257,10 @@ impl<B: VmmBackend> HuskerCore<B> {
         self.host_network
             .attach_to_bridge(&tap_name, &self.bridge_name)
             .await?;
+
+        if let Some(check) = readiness {
+            self.wait_pool_workload(fork_id, check).await?;
+        }
 
         // Persist the fork as a running VM.
         let now = jiff::Timestamp::now();

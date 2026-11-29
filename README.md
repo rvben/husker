@@ -162,9 +162,24 @@ husker pool get web
 husker pool delete web
 ```
 
-A single pool can be checked out many times concurrently: each fork gets its own
-IP, vsock CID, and copy-on-write rootfs, fully isolated from its siblings and
-from the template (the template stays suspended and is never mutated).
+For a service that starts after the guest agent, pass a guest readiness command
+as the last option. A PostgreSQL image can check whether it accepts connections.
+
+```bash
+husker pool create db /images/postgres.ext4 --ready-timeout 30 --ready-command pg_isready -q
+```
+
+Husker waits for exit zero before capturing the template and again before
+returning each restored member. Supply a repeatable, side-effect-free command.
+The deadline applies separately to each check (1 to 300 seconds, default 30).
+The daemon's command policy applies at creation and checkout. A failed check
+rolls back that operation. Existing pools use guest-agent readiness.
+
+Concurrent checkouts each get their own IP, vsock CID and private rootfs.
+Husker uses copy-on-write when the host filesystem supports it.
+Each member inherits the template's memory and disk contents. If the template
+holds customer data or credentials, reserve that pool for the same customer.
+For a shared base image, inject per-job credentials after checkout.
 
 `run` and `job` can draw straight from a pool with `--pool`, the fast path for
 sandboxing untrusted or agentic work. The image and boot flags come from the

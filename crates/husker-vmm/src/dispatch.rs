@@ -205,6 +205,21 @@ impl VmmBackend for LinuxDispatchBackend {
         }
     }
 
+    async fn recover_restored_fork(
+        &self,
+        id: Uuid,
+        name: &str,
+        cid: u32,
+        vm_dir: &std::path::Path,
+    ) -> Result<bool, VmmError> {
+        if self.routes.lock().await.contains_key(&id) {
+            return Ok(false);
+        }
+        self.firecracker
+            .recover_restored_fork(id, name, cid, vm_dir)
+            .await
+    }
+
     async fn recover_factory_allocation(
         &self,
         id: Uuid,

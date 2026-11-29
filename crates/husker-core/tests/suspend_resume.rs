@@ -543,6 +543,25 @@ async fn reconcile_drops_suspending_without_slot() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_suspend_preserves_slot_when_storage_cannot_be_inspected() {
+    let (core, id, tmp) = core_store_with_vm("unreadable", "suspending");
+    write_valid_suspend_slot(tmp.path(), id);
+    let slot = tmp.path().join("suspend").join(id.to_string());
+    let memory = slot.join("memory");
+    std::fs::rename(&memory, slot.join("preserved-memory")).unwrap();
+    std::os::unix::fs::symlink("memory", &memory).unwrap();
+    let error = core.reconcile_suspended_vms().await.unwrap_err();
+    assert!(error.to_string().contains("inspect suspend slot"));
+    assert_eq!(vm_state(&core, id), "suspending");
+    assert!(slot.join("preserved-memory").is_file());
+    std::fs::remove_file(&memory).unwrap();
+    std::fs::rename(slot.join("preserved-memory"), memory).unwrap();
+    core.reconcile_suspended_vms().await.unwrap();
+    assert_eq!(vm_state(&core, id), "suspended");
+}
+
 /// Lay out the disk shape a fork leaves when it crashes mid-load under
 /// `data_dir`: the VM's `rootfs.ext4` is a symlink to the fork clone and the
 /// real disk sits in `rootfs.ext4.fork-src-bak`. Returns the rootfs and backup
@@ -976,6 +995,7 @@ fn core_with_named_pool_template(
             id: Uuid::new_v4(),
             name: pool_name.into(),
             template_vm_id: template_id,
+            readiness: None,
             rootfs_path: "/images/base.ext4".into(),
             kernel_path: "/boot/vmlinux".into(),
             initrd_path: None,
@@ -1020,6 +1040,7 @@ fn core_with_named_pool_template(
 
 fn create_pool_req(name: &str) -> CreatePoolRequest {
     CreatePoolRequest {
+        readiness: None,
         name: name.into(),
         rootfs_path: Some("/images/base.ext4".into()),
         kernel_path: None,

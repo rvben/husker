@@ -228,6 +228,19 @@ fn parse_firecracker_version(output: &str) -> Option<(u32, u32, u32)> {
 }
 
 impl FirecrackerBackend {
+    #[cfg(target_os = "linux")]
+    async fn remove_recovered_runtime(&self, id: Uuid) -> Result<(), VmmError> {
+        for suffix in ["sock", "vsock", "boot.log"] {
+            crate::termination::remove_runtime_file(
+                &self.runtime_dir.join(format!("{id}.{suffix}")),
+            )
+            .await?;
+        }
+        crate::serial_capture::remove_serial_log(&self.runtime_dir.join(self.serial_log_file(id)))
+            .await?;
+        Ok(())
+    }
+
     pub fn new(
         firecracker_bin: impl Into<PathBuf>,
         runtime_dir: impl Into<PathBuf>,
@@ -896,6 +909,38 @@ impl VmmBackend for FirecrackerBackend {
     }
 
     #[cfg(target_os = "linux")]
+    async fn recover_restored_fork(
+        &self,
+        id: Uuid,
+        name: &str,
+        cid: u32,
+        vm_dir: &Path,
+    ) -> Result<bool, VmmError> {
+        let _creation = self.creation_locks.lock(id).await;
+        if self.instances.lock().await.contains_key(&id)
+            || self.version_probes.lock().await.contains_key(&id)
+        {
+            return Ok(false);
+        }
+        let receipt = match crate::recovery::Receipt::load(vm_dir, id) {
+            Ok(receipt) => receipt,
+            Err(VmmError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        receipt
+            .confirm_fork(
+                id,
+                name,
+                cid,
+                &self.runtime_dir,
+                self.cgroup.recovery_path(id).as_deref(),
+            )
+            .await?;
+        self.remove_recovered_runtime(id).await?;
+        Ok(true)
+    }
+
+    #[cfg(target_os = "linux")]
     async fn recover_factory_allocation(
         &self,
         id: Uuid,
@@ -917,14 +962,7 @@ impl VmmBackend for FirecrackerBackend {
         receipt
             .confirm(id, name, cid, &self.runtime_dir, &cgroup)
             .await?;
-        for suffix in ["sock", "vsock", "boot.log"] {
-            crate::termination::remove_runtime_file(
-                &self.runtime_dir.join(format!("{id}.{suffix}")),
-            )
-            .await?;
-        }
-        crate::serial_capture::remove_serial_log(&self.runtime_dir.join(self.serial_log_file(id)))
-            .await?;
+        self.remove_recovered_runtime(id).await?;
         // Retain the receipt until core durably journals destruction. Retries
         // after a journal failure can repeat the same exact-generation proof.
         Ok(())
@@ -1278,6 +1316,19 @@ impl VmmBackend for FirecrackerBackend {
                 source.alias.undo()?;
             }
             instance.fork_source = None;
+            // The clone directory is lease-owned. Recovery can retire this fork
+            // only after the load succeeds and the source disk alias is undone.
+            #[cfg(target_os = "linux")]
+            if let Some((_, _, clone, _)) = &fork {
+                let dir = clone
+                    .parent()
+                    .ok_or_else(|| VmmError::InvalidConfig("fork clone has no parent".into()))?;
+                crate::recovery::Receipt::capture_fork(
+                    &instance.info,
+                    self.cgroup.recovery_path(id).as_deref(),
+                )?
+                .persist(dir)?;
+            }
             Ok(())
         }
         .await;

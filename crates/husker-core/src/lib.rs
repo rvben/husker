@@ -49,8 +49,9 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 pub use husker_state::{
-    HostGroupRecord, ImageRecord, PoolRecord, SecretRecord, ServiceRecord, SnapshotRecord,
-    StateError, VmExpirationRecord, VmLifecycleState, VmRecord, VolumeRecord, format_timestamp,
+    HostGroupRecord, ImageRecord, PoolReadiness, PoolRecord, SecretRecord, ServiceRecord,
+    SnapshotRecord, StateError, VmExpirationRecord, VmLifecycleState, VmRecord, VolumeRecord,
+    format_timestamp,
 };
 pub use husker_types::{BackendKind, BootKind, ImageKind, NetworkMode, UserdataStatus};
 pub use husker_vmm::{VmInfo, VmState};
@@ -102,6 +103,8 @@ pub enum CoreError {
     PoolTemplateOwned { vm: String, pool: String },
     #[error("pool '{pool}' template VM is unavailable: {template}")]
     PoolTemplateUnavailable { pool: String, template: Uuid },
+    #[error("pool workload readiness failed: {0}")]
+    PoolNotReady(String),
     #[error("snapshot not found: {0}")]
     SnapshotNotFound(String),
     #[error("snapshot already exists: {0}")]
@@ -246,6 +249,9 @@ fn default_egress_protocol() -> String {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CreateVmRequest {
+    /// Additional admission ceiling imposed by the calling router.
+    #[serde(skip)]
+    pub admission_limit: Option<usize>,
     pub name: String,
     /// Kernel for direct-kernel boot. Required unless `cloud_image` is set.
     #[serde(default)]
@@ -388,6 +394,8 @@ pub struct CreateServiceRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CreatePoolRequest {
+    #[serde(default)]
+    pub readiness: Option<PoolReadiness>,
     pub name: String,
     #[serde(default)]
     #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]

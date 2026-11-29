@@ -448,9 +448,10 @@ impl<B: VmmBackend> HuskerCore<B> {
 
         let lease = match prepared_boot {
             Some(boot) => boot.lease.clone(),
-            None => self
-                .state
-                .begin_host_resource_lease_for_vm(&req.name, Uuid::new_v4())?,
+            None => {
+                self.state
+                    .begin_limited_vm_lease(&req.name, Uuid::new_v4(), req.admission_limit)?
+            }
         };
         let cid = lease.vsock_cid;
         resources.cid = Some(cid);
@@ -915,9 +916,10 @@ impl<B: VmmBackend> HuskerCore<B> {
 
         let lease = match prepared_boot {
             Some(boot) => boot.lease.clone(),
-            None => self
-                .state
-                .begin_host_resource_lease_for_vm(&req.name, Uuid::new_v4())?,
+            None => {
+                self.state
+                    .begin_limited_vm_lease(&req.name, Uuid::new_v4(), req.admission_limit)?
+            }
         };
         let cid = lease.vsock_cid;
         resources.cid = Some(cid);

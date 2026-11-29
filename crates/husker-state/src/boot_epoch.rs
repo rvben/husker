@@ -437,7 +437,8 @@ mod tests {
             .unwrap();
         drop(store);
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch("DROP TRIGGER creation_lease_release_requires_proof;
+        conn.execute_batch("ALTER TABLE pools DROP COLUMN readiness;
+            DROP TRIGGER creation_lease_release_requires_proof;
             DROP TRIGGER creation_lease_cannot_reenter_after_reboot;
             DROP TABLE creation_lease_boot_epochs;
             CREATE TRIGGER creation_lease_release_requires_proof BEFORE DELETE ON host_resource_leases

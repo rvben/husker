@@ -33,8 +33,9 @@
 # default_cpus = 1
 # default_memory = 128
 
-# Admission control: maximum number of VMs the daemon will admit before
-# rejecting `create` with 429. Unset means unlimited. Env: HUSKER_MAX_VMS.
+# Admission counts VM records and pending allocations, including pool checkouts.
+# A full daemon refuses new VM slots with HTTP 429. Unset means unlimited.
+# Env: HUSKER_MAX_VMS.
 # max_vms = 50
 
 # ── Kernel ───────────────────────────────────────────────────────────

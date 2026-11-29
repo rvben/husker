@@ -1205,15 +1205,16 @@ pub(crate) async fn create_vm<B: VmmBackend + 'static>(
     Json(req): Json<CreateVmApiRequest>,
 ) -> Result<(StatusCode, Json<VmResponse>), (StatusCode, Json<ErrorResponse>)> {
     let CreateVmApiRequest {
-        vm,
+        mut vm,
         expires_after_secs,
         owner,
     } = req;
 
+    vm.admission_limit = policy.max_vms;
     // Admission control: cap the number of VMs a client can create so a single
     // caller cannot exhaust host CPU/memory by creating VMs without bound.
     if let Some(max) = policy.max_vms {
-        let current = core.list_vms().map(|v| v.len()).unwrap_or(0);
+        let current = core.list_vms().map_err(map_error)?.len();
         if current >= max {
             return Err((
                 StatusCode::TOO_MANY_REQUESTS,
@@ -2583,6 +2584,26 @@ pub(crate) async fn remove_port_forward_handler<B: VmmBackend + 'static>(
 
 // ── Pool handlers ─────────────────────────────────────────────────────
 
+fn authorize_pool_readiness(
+    check: Option<&husker_core::PoolReadiness>,
+    policy: &ApiPolicy,
+) -> Result<(), BoxedHandlerError> {
+    if let Some(check) = check {
+        check
+            .validate()
+            .map_err(|e| Box::new(map_error(CoreError::InvalidArgument(e.into()))))?;
+        if !exec_command_allowed(&check.argv[0], policy) {
+            return Err(Box::new(command_denied(&check.argv[0])));
+        }
+        if u64::from(check.timeout_secs) > policy.exec_timeout_max_secs.max(1) {
+            return Err(Box::new(map_error(CoreError::InvalidArgument(
+                "readiness timeout exceeds the daemon exec limit".into(),
+            ))));
+        }
+    }
+    Ok(())
+}
+
 #[utoipa::path(
     get,
     path = "/v1/pools",
@@ -2607,13 +2628,18 @@ pub(crate) async fn list_pools<B: VmmBackend + 'static>(
     responses(
         (status = 201, description = "Pool created", body = PoolResponse),
         (status = 409, description = "Pool already exists", body = ErrorResponse),
+        (status = 403, description = "Readiness command denied", body = ErrorResponse),
+        (status = 429, description = "VM capacity reached", body = ErrorResponse),
+        (status = 503, description = "Workload readiness deadline elapsed", body = ErrorResponse),
         (status = 400, description = "Invalid request", body = ErrorResponse)
     )
 )]
 pub(crate) async fn create_pool<B: VmmBackend + 'static>(
     State(core): State<SharedCore<B>>,
+    State(policy): State<Arc<ApiPolicy>>,
     Json(req): Json<CreatePoolRequest>,
 ) -> Result<(StatusCode, Json<PoolResponse>), (StatusCode, Json<ErrorResponse>)> {
+    authorize_pool_readiness(req.readiness.as_ref(), &policy).map_err(|e| *e)?;
     let pool = core.create_pool(req).await.map_err(map_error)?;
     Ok((StatusCode::CREATED, Json(pool_to_response(pool))))
 }
@@ -2662,16 +2688,22 @@ pub(crate) async fn delete_pool<B: VmmBackend + 'static>(
     request_body = CheckoutPoolRequest,
     responses(
         (status = 201, description = "Fresh VM forked from the pool", body = VmResponse),
+        (status = 403, description = "Readiness command denied", body = ErrorResponse),
+        (status = 429, description = "VM capacity reached", body = ErrorResponse),
+        (status = 503, description = "Workload readiness deadline elapsed", body = ErrorResponse),
         (status = 404, description = "Pool not found", body = ErrorResponse)
     )
 )]
 pub(crate) async fn checkout_pool<B: VmmBackend + 'static>(
     State(core): State<SharedCore<B>>,
+    State(policy): State<Arc<ApiPolicy>>,
     Path(name): Path<String>,
     Json(req): Json<CheckoutPoolRequest>,
 ) -> Result<(StatusCode, Json<VmResponse>), (StatusCode, Json<ErrorResponse>)> {
+    let pool = core.get_pool(&name).map_err(map_error)?;
+    authorize_pool_readiness(pool.readiness.as_ref(), &policy).map_err(|e| *e)?;
     let vm = core
-        .checkout_pool(&name, req.vm_name.as_deref())
+        .checkout_pool_record(pool, req.vm_name.as_deref())
         .await
         .map_err(map_error)?;
     Ok((StatusCode::CREATED, Json(record_to_response(vm, None))))
@@ -2679,6 +2711,7 @@ pub(crate) async fn checkout_pool<B: VmmBackend + 'static>(
 
 fn pool_to_response(r: PoolRecord) -> PoolResponse {
     PoolResponse {
+        readiness: r.readiness,
         id: r.id.to_string(),
         name: r.name,
         template_vm_id: r.template_vm_id.to_string(),

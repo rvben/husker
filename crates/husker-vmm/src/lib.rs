@@ -667,6 +667,18 @@ pub trait VmmBackend: Send + Sync {
         id: Uuid,
     ) -> impl std::future::Future<Output = Result<(), VmmError>> + Send;
 
+    /// Confirm cleanup of a fully loaded fork after the daemon lost its in-memory owner.
+    /// False means there is no durable proof for this allocation.
+    fn recover_restored_fork(
+        &self,
+        _id: Uuid,
+        _name: &str,
+        _cid: u32,
+        _vm_dir: &std::path::Path,
+    ) -> impl std::future::Future<Output = Result<bool, VmmError>> + Send {
+        async { Ok(false) }
+    }
+
     /// Recover an offline factory allocation using a durable backend receipt.
     /// Called only after ordinary destruction reports an unknown generation.
     /// Missing registries, PIDs or receipts alone are never success.

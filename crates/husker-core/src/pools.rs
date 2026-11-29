@@ -2,8 +2,8 @@ use super::*;
 
 impl<B: VmmBackend> HuskerCore<B> {
     /// Create a hot pool: boot a template VM from the base image, wait for its
-    /// guest agent, suspend it to disk, and record the pool. `run`/`job --pool
-    /// <name>` then fork this template into fresh, isolated VMs in sub-second.
+    /// guest agent and optional workload check, then suspend it to disk.
+    /// Pool checkouts fork this template into fresh, isolated VMs.
     ///
     /// The template is a normal (suspended) VM named after the pool. Firecracker
     /// only (suspend needs full-state snapshot support). On any failure after the
@@ -15,9 +15,31 @@ impl<B: VmmBackend> HuskerCore<B> {
     where
         B: 'static,
     {
+        let core = Arc::clone(self);
+        let name = req.name.clone();
+        run_to_completion("create pool", &name, async move {
+            core.create_pool_inner(req).await
+        })
+        .await
+    }
+
+    async fn create_pool_inner(
+        self: &Arc<Self>,
+        req: CreatePoolRequest,
+    ) -> Result<PoolRecord, CoreError>
+    where
+        B: 'static,
+    {
         validate_resource_name("pool", &req.name)?;
-        if self.state.get_pool_by_name(&req.name).is_ok() {
-            return Err(CoreError::PoolAlreadyExists(req.name.clone()));
+        if let Some(check) = &req.readiness {
+            check
+                .validate()
+                .map_err(|e| CoreError::InvalidArgument(e.into()))?;
+        }
+        match self.get_pool(&req.name) {
+            Ok(_) => return Err(CoreError::PoolAlreadyExists(req.name)),
+            Err(CoreError::PoolNotFound(_)) => {}
+            Err(error) => return Err(error),
         }
 
         let template = self
@@ -48,13 +70,35 @@ impl<B: VmmBackend> HuskerCore<B> {
 
         // Warm to agent-ready, then suspend = the pool template. Roll back the
         // half-built template on any failure so the pool name stays reusable.
+        let _template_guard = self.vm_name_lock(&req.name).lock_owned().await;
         let warm_and_suspend = async {
+            let current = self.lookup_vm(&req.name)?;
+            if current.id != template.id {
+                return Err(CoreError::PoolTemplateUnavailable {
+                    pool: req.name.clone(),
+                    template: template.id,
+                });
+            }
+            if current.state != VmLifecycleState::Running {
+                return Err(CoreError::InvalidState {
+                    name: req.name.clone(),
+                    actual: current.state.to_string(),
+                    expected: "running".into(),
+                });
+            }
             self.agent_connect_ready(&req.name, default_ready_timeout(BootKind::DirectKernel))
                 .await?;
-            self.suspend_vm(&req.name).await
+            if let Some(check) = &req.readiness {
+                self.wait_pool_workload(template.id, check).await?;
+            }
+            self.suspend_vm_locked(&current).await
         };
         if let Err(e) = warm_and_suspend.await {
-            let _ = self.destroy_vm(&req.name).await;
+            if let Err(cleanup) = self.destroy_vm_recoverable_locked(&template).await {
+                return Err(CoreError::Io(format!(
+                    "pool creation failed ({e}), cleanup pending: {cleanup}"
+                )));
+            }
             return Err(e);
         }
 
@@ -63,6 +107,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             id: Uuid::new_v4(),
             name: req.name.clone(),
             template_vm_id: template.id,
+            readiness: req.readiness,
             rootfs_path: template.rootfs_path.clone(),
             kernel_path: template.kernel_path.clone(),
             initrd_path: req
@@ -75,7 +120,11 @@ impl<B: VmmBackend> HuskerCore<B> {
             updated_at: now,
         };
         if let Err(e) = self.state.insert_pool(&record) {
-            let _ = self.destroy_vm(&req.name).await;
+            if let Err(cleanup) = self.destroy_vm_recoverable_locked(&template).await {
+                return Err(CoreError::Io(format!(
+                    "pool creation failed ({e}), cleanup pending: {cleanup}"
+                )));
+            }
             return Err(match e {
                 husker_state::StateError::PoolAlreadyExists(_) => {
                     CoreError::PoolAlreadyExists(req.name.clone())
@@ -99,6 +148,63 @@ impl<B: VmmBackend> HuskerCore<B> {
         Ok(record)
     }
 
+    pub(super) async fn wait_pool_workload(
+        &self,
+        vm: Uuid,
+        check: &PoolReadiness,
+    ) -> Result<(), CoreError> {
+        use tokio::time::{Duration, Instant, sleep, timeout_at};
+        check
+            .validate()
+            .map_err(|e| CoreError::InvalidArgument(e.into()))?;
+        let deadline = Instant::now() + Duration::from_secs(check.timeout_secs.into());
+        let args: Vec<_> = check.argv[1..].iter().map(String::as_str).collect();
+        let mut last_failure = None;
+        let poll = async {
+            loop {
+                let attempt = async {
+                    let stream = self
+                        .vmm
+                        .vsock_connect(vm, husker_agent_proto::AGENT_VSOCK_PORT)
+                        .await?;
+                    let remaining = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_secs()
+                        .max(1);
+                    let result = agent_client::AgentConnection::new(stream)
+                        .exec_with_timeout(&check.argv[0], &args, None, &[], Some(remaining))
+                        .await?;
+                    Ok::<i32, CoreError>(result.exit_code)
+                };
+                last_failure = Some(match attempt.await {
+                    Ok(0) => return Ok(()),
+                    Ok(code) => CoreError::PoolNotReady(format!(
+                        "deadline of {}s elapsed, last guest exit {code}",
+                        check.timeout_secs
+                    )),
+                    Err(
+                        error @ (CoreError::Vmm(_)
+                        | CoreError::Agent(
+                            AgentError::Protocol(husker_agent_proto::ProtocolError::Io(_))
+                            | AgentError::UnexpectedResponse,
+                        )),
+                    ) => error,
+                    Err(error) => return Err(error),
+                });
+                sleep(Duration::from_millis(250)).await;
+            }
+        };
+        match timeout_at(deadline, poll).await {
+            Ok(result) => result,
+            Err(_) => Err(last_failure.unwrap_or_else(|| {
+                CoreError::PoolNotReady(format!(
+                    "deadline of {}s elapsed waiting for a guest response",
+                    check.timeout_secs
+                ))
+            })),
+        }
+    }
+
     /// List all hot pools.
     pub fn list_pools(&self) -> Result<Vec<PoolRecord>, CoreError> {
         Ok(self.state.list_pools()?)
@@ -113,8 +219,8 @@ impl<B: VmmBackend> HuskerCore<B> {
     }
 
     /// Check a fresh VM out of a pool: fork the suspended template into a new,
-    /// isolated VM with its own identity (CoW rootfs, fresh IP/CID/MAC), in
-    /// sub-second. The template stays suspended and reusable. Firecracker only.
+    /// isolated VM with its own CoW rootfs, IP, CID and MAC. Its configured
+    /// workload check must pass before checkout returns. Firecracker only.
     /// Like any fork, the checkout finishes or rolls back even when the caller
     /// stops waiting for it.
     pub async fn checkout_pool(
@@ -128,7 +234,21 @@ impl<B: VmmBackend> HuskerCore<B> {
         // Resolve the source by the durable identity stored in the pool. Pool
         // and template names may legitimately diverge across legacy state or a
         // future rename; the UUID is the aggregate ownership key.
-        let (_pool, template) = self.resolve_pool_template(pool_name)?;
+        self.checkout_pool_record(self.get_pool(pool_name)?, vm_name)
+            .await
+    }
+
+    /// Check out the exact pool generation whose readiness command the caller authorized.
+    pub async fn checkout_pool_record(
+        self: &Arc<Self>,
+        pool: PoolRecord,
+        vm_name: Option<&str>,
+    ) -> Result<VmRecord, CoreError>
+    where
+        B: 'static,
+    {
+        let template = self.pool_template(&pool)?;
+        let pool_name = &pool.name;
         // Default the member name to "<pool>-<short id>" when unspecified.
         let generated;
         let name = match vm_name {
@@ -139,12 +259,27 @@ impl<B: VmmBackend> HuskerCore<B> {
                 &generated
             }
         };
-        self.fork_vm(&template.name, name).await
+        #[cfg(feature = "linux-net")]
+        {
+            let core = Arc::clone(self);
+            let member = name.to_owned();
+            run_to_completion("pool checkout", name, async move {
+                core.fork_vm_inner(&template.name, &member, Some(&pool))
+                    .await
+            })
+            .await
+        }
+        #[cfg(not(feature = "linux-net"))]
+        {
+            let _ = pool;
+            self.fork_vm(&template.name, name).await
+        }
     }
 
     /// Delete a hot pool: destroy its template VM, then remove the record.
     pub async fn delete_pool(&self, name: &str) -> Result<(), CoreError> {
-        let (pool, template) = self.resolve_pool_template(name)?;
+        let pool = self.get_pool(name)?;
+        let template = self.pool_template(&pool)?;
         let _template_guard = self.vm_name_lock(&template.name).lock_owned().await;
         self.destroy_pool_template_locked(&template, &pool).await?;
         info!(pool = %name, "hot pool deleted");
@@ -164,10 +299,8 @@ impl<B: VmmBackend> HuskerCore<B> {
         Ok(())
     }
 
-    fn resolve_pool_template(&self, name: &str) -> Result<(PoolRecord, VmRecord), CoreError> {
-        let pool = self.get_pool(name)?;
-        let template = self
-            .state
+    fn pool_template(&self, pool: &PoolRecord) -> Result<VmRecord, CoreError> {
+        self.state
             .get_vm(pool.template_vm_id)
             .map_err(|error| match error {
                 husker_state::StateError::VmNotFound(_) => CoreError::PoolTemplateUnavailable {
@@ -175,7 +308,6 @@ impl<B: VmmBackend> HuskerCore<B> {
                     template: pool.template_vm_id,
                 },
                 other => CoreError::State(other),
-            })?;
-        Ok((pool, template))
+            })
     }
 }

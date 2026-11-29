@@ -587,7 +587,9 @@ pub(crate) async fn start_daemon(
     std::fs::create_dir_all(storage.vms_dir()).context("creating vms directory")?;
     restrict_dir_permissions(&storage.vms_dir());
 
-    let state = husker_state::StateStore::open(&db_path).context("opening state database")?;
+    let state = husker_state::StateStore::open(&db_path)
+        .context("opening state database")?
+        .with_vm_limit(config.max_vms);
 
     #[cfg(target_os = "linux")]
     {

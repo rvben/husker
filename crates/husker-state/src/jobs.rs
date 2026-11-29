@@ -848,7 +848,7 @@ impl StateStore {
             return Err(JournalError::Conflict("VM generation is already bound"));
         }
         bind_on(&tx, id, vm_id, name)?;
-        let lease = crate::insert_host_resource_lease(&tx, name, Some(vm_id))?;
+        let lease = crate::insert_host_resource_lease(&tx, name, Some(vm_id), self.vm_limit)?;
         let job = get_on(&tx, id)?;
         tx.commit()?;
         Ok((job, lease))

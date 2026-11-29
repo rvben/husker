@@ -111,6 +111,11 @@ pub(crate) fn map_error(err: CoreError) -> Failure {
             "service_already_exists",
             err.to_string(),
         ),
+        CoreError::PoolNotReady(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "pool_not_ready",
+            err.to_string(),
+        ),
         CoreError::PoolAlreadyExists(_) => {
             (StatusCode::CONFLICT, "pool_already_exists", err.to_string())
         }
@@ -199,6 +204,11 @@ pub(crate) fn map_error(err: CoreError) -> Failure {
             "host_resources_leased",
             err.to_string(),
         ),
+        CoreError::State(husker_core::StateError::VmLimitReached { .. }) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "vm_limit_reached",
+            err.to_string(),
+        ),
         CoreError::State(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "state_error",
@@ -267,6 +277,9 @@ fn hint_for(err: &CoreError) -> Option<String> {
         // The daemon reclaims an interrupted creation's resources at startup
         // and keeps the lease only when that failed, so the way out is on the
         // host, not in the request.
+        CoreError::State(husker_core::StateError::VmLimitReached { .. }) => Some(
+            "wait for capacity, destroy unused VMs or raise max_vms in the daemon config".into(),
+        ),
         CoreError::State(husker_core::StateError::HostResourcesLeased(_)) => Some(
             "the daemon's startup log names the host resource it could not remove; \
              repair it and restart the daemon, or choose another VM name"

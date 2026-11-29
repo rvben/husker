@@ -51,6 +51,8 @@ reset_net() {
 }
 
 cleanup() {
+  local status=$?
+  if ((status != 0)); then tail -n 35 "${LOG}" >&2; fi
   if [[ -n "${PID}" ]]; then
     # SIGTERM -> the daemon drains VMs and tears down its own bridge + NAT.
     kill "${PID}" 2>/dev/null || true
@@ -88,23 +90,25 @@ H="${TARGET_DIR}/debug/husker"
 # 3. Start an isolated daemon (own bridge/subnet/CID range, temp data dir + port).
 # Defensively clear anything a prior aborted run left behind so reruns start clean.
 reset_net
+touch "${WORK}/config.toml"
 log "starting isolated daemon on ${BASE} (bridge ${BRIDGE})"
 # The isolated e2e daemon does no resource enforcement; disable it so it does not
 # fail cgroup setup inside the CI runner's service scope (which has no io
 # controller delegated: "cgroup.subtree_control: Device or resource busy").
 HUSKER_RESOURCE_LIMITS=0 \
 HUSKER_DATA_DIR="${DATA_DIR}" \
+  HUSKER_STATE_DIR="${DATA_DIR}" \
   HUSKER_DEFAULT_KERNEL="${KERNEL}" \
   HUSKER_BRIDGE_NAME="${BRIDGE}" \
   HUSKER_BRIDGE_SUBNET="172.26.0.0/24" \
   HUSKER_CID_BASE="${CID_BASE}" \
   RUST_LOG="${RUST_LOG:-husker=info,husker_api=info}" \
-  "${H}" daemon --listen "127.0.0.1:${PORT}" >"${LOG}" 2>&1 &
+  "${H}" --config "${WORK}/config.toml" daemon --listen "127.0.0.1:${PORT}" >"${LOG}" 2>&1 &
 PID=$!
 for _ in {1..50}; do curl -fsS "${BASE}/v1/health" >/dev/null 2>&1 && break; sleep 0.2; done
 curl -fsS "${BASE}/v1/health" >/dev/null || { echo "daemon did not become healthy" >&2; cat "${LOG}" >&2; exit 1; }
 
-C() { "${H}" --api-url "${BASE}" "$@"; }
+C() { "${H}" --config "${WORK}/config.toml" --api-url "${BASE}" "$@"; }
 api() { curl -fsS "${BASE}$1" "${@:2}"; }
 checkout() {
   api "/v1/pools/${POOL}/checkout" -X POST -H 'content-type: application/json' -d "{\"vm_name\":\"$1\"}"
@@ -151,7 +155,16 @@ done
 
 # 9. The pool is listed; cleanup.
 api "/v1/pools" | grep -q "\"${POOL}\"" || { echo "pool missing from list" >&2; exit 1; }
-C destroy "${A}" --yes >/dev/null 2>&1 || true
-C destroy "${B}" --yes >/dev/null 2>&1 || true
-C pool delete "${POOL}" >/dev/null 2>&1 || true
+C destroy "${A}" --yes >/dev/null
+C destroy "${B}" --yes >/dev/null
+C pool delete "${POOL}" --yes >/dev/null
+python3 "$(dirname "${BASH_SOURCE[0]}")/pool_workload.py" "${BASE}" "${KERNEL}" "${ROOTFS}" "${INITRD}" "${WORK}" "${DATA_DIR}" "${H}"
+log "checking admission, concurrent captures, failed restore and interrupted checkout"
+mkdir "${WORK}/crash"
+if ! unshare --net --mount --pid --fork --mount-proc python3 \
+  "$(dirname "${BASH_SOURCE[0]}")/pool_recovery.py" \
+  "${H}" "${KERNEL}" "${ROOTFS}" "${INITRD}" "${WORK}/crash" >"${WORK}/crash.log" 2>&1; then
+  tail -n 40 "${WORK}/crash.log" >&2
+  exit 1
+fi
 log "PASS: pool with concurrent 1:N checkout (distinct identities, both reachable) verified on real Firecracker"
