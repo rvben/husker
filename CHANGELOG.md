@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.4.61](https://github.com/rvben/husker/compare/v0.4.60...v0.4.61) - 2026-11-30
+
+### Fixed
+
+- **release**: upload only the archive and checksum built for each target ([bd56027](https://github.com/rvben/husker/commit/bd560272b8bce20ce85dd63e80e94e302ae58cb4))
+- **vmm**: wait for Firecracker to accept the first API connection ([42a4db0](https://github.com/rvben/husker/commit/42a4db0c273e8eb718e3e08f99c7aaabd6e659de))
+
 ## [0.4.60](https://github.com/rvben/husker/compare/v0.4.59...v0.4.60) - 2026-11-29
 
 ### Added
