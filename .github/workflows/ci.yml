@@ -28,6 +28,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       - name: Test release archive selection
         run: make test-release-archives
+      - name: Test image publication triggers
+        run: make test-image-publication
 
   check:
     name: Check

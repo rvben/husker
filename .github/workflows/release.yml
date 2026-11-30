@@ -285,6 +285,8 @@ jobs:
           name: sdist
 
   release:
+    outputs:
+      published: ${{ steps.github_release.outcome == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -329,6 +331,7 @@ jobs:
         run: echo "Skipping PyPI publishing as requested"
 
       - name: Create Release
+        id: github_release
         if: ${{ inputs.dry_run != true }}
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
@@ -450,3 +453,12 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: artifacts/**/*
+
+  default-images:
+    needs: [release, update-homebrew, attest-release]
+    if: ${{ needs.release.outputs.published == 'true' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build-images.yml
+    with:
+      dry_run: false

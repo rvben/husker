@@ -8,20 +8,11 @@ on:
         required: false
         default: true
         type: boolean
-  workflow_run:
-    # Republish on every husker release. The rootfs bakes in the guest agent, so
-    # a monthly-only cadence let a released daemon pair with an agent up to a
-    # month older than itself: protocol 3 landed 2026-08-05 while the newest
-    # published image was images-2026-08-01, so every `husker image pull` in
-    # between silently got a protocol 2 agent and lost the features gated on it.
-    #
-    # This keys off the Release workflow finishing rather than `release:
-    # published`, because that event never arrives: the release is created by
-    # softprops/action-gh-release authenticated with GITHUB_TOKEN, and GitHub
-    # does not start workflow runs from events a GITHUB_TOKEN created. A
-    # `release:` trigger here is silently inert, which is how it went unnoticed.
-    workflows: [Release]
-    types: [completed]
+  workflow_call:
+    inputs:
+      dry_run:
+        required: true
+        type: boolean
   schedule:
     # Rebuild monthly so Alpine + kernel fixes land in the default image even
     # when there has been no husker release.
@@ -39,11 +30,6 @@ concurrency:
 jobs:
   build:
     name: Build ${{ matrix.arch }} image
-    # A failed or cancelled Release must not publish images. The other triggers
-    # carry no workflow_run context, so they are unaffected.
-    if: >-
-      github.event_name != 'workflow_run'
-      || github.event.workflow_run.conclusion == 'success'
     strategy:
       fail-fast: false
       matrix:
@@ -58,13 +44,8 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      # On workflow_run the default ref is the default branch, which can already
-      # have moved past the release. Build from the commit the Release ran on so
-      # the baked agent is exactly the one that daemon release ships. Empty on
-      # every other trigger, where the default ref is already correct.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
       - name: Install build dependencies
@@ -145,17 +126,13 @@ jobs:
     permissions:
       contents: write
     steps:
-      # On workflow_run the default ref is the default branch, which can already
-      # have moved past the release. Build from the commit the Release ran on so
-      # the baked agent is exactly the one that daemon release ships. Empty on
-      # every other trigger, where the default ref is already correct.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: images-*
           path: artifacts
 
       - name: Merge manifests
@@ -194,14 +171,12 @@ jobs:
             echo EOF
           } >> "$GITHUB_OUTPUT"
 
-      # On schedule and on release: inputs.dry_run is null, so this evaluates to
-      # true and we publish. On workflow_dispatch: honours the dry_run input
-      # (default true).
       - name: Create release
         if: ${{ inputs.dry_run != true }}
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: Default images ${{ steps.tag.outputs.tag }}
           body: |
             Default kernel, initramfs, and rootfs images for husker. The kernel is a
@@ -210,7 +185,7 @@ jobs:
             nftables, OverlayFS, and seccomp); the rootfs is Alpine 3.21 minirootfs.
             Verify downloads against SHA256SUMS.
 
-            Built from `${{ github.event.workflow_run.head_sha || github.sha }}`,
+            Built from `${{ github.sha }}`,
             triggered by `${{ github.event_name }}`.
 
             The rootfs bakes in guest agent protocol **${{ steps.agent.outputs.protocol }}**.
@@ -229,7 +204,6 @@ jobs:
               husker-agent-<arch>      (the exact agent baked into that rootfs)
           files: release/*
 
-      # Only runs on workflow_dispatch with dry_run=true (default).
       - name: Dry-run summary
         if: ${{ inputs.dry_run == true }}
         run: |
