@@ -80,6 +80,9 @@ pub(crate) struct Config {
     /// Host-memory margin (MiB) over guest RAM for the VM's memory.max.
     #[serde(default = "default_memory_overhead_mib")]
     pub(crate) memory_overhead_mib: u32,
+    /// Minimum shared Linux host memory, in MiB, kept free at VM admission.
+    #[serde(default)]
+    pub(crate) host_memory_reserve_mib: Option<std::num::NonZeroU32>,
     /// Also cap host CPU per VM (cpu.max). Off by default.
     #[serde(default)]
     pub(crate) cpu_limit: bool,
@@ -456,6 +459,7 @@ impl Default for Config {
             metrics_token: None,
             resource_limits: false,
             memory_overhead_mib: default_memory_overhead_mib(),
+            host_memory_reserve_mib: None,
             cpu_limit: false,
             api_max_request_bytes: default_api_max_request_bytes(),
             api_max_file_read_bytes: default_api_max_file_read_bytes(),
@@ -830,5 +834,13 @@ pub(crate) fn load_config_strict(explicit_path: Option<&Path>) -> Result<Config>
         }
     };
     apply_env_overrides(&mut config);
+    if let Some(value) = std::env::var_os("HUSKER_HOST_MEMORY_RESERVE_MIB") {
+        config.host_memory_reserve_mib = Some(
+            value
+                .to_str()
+                .and_then(|value| value.parse().ok())
+                .context("HUSKER_HOST_MEMORY_RESERVE_MIB must be a positive integer")?,
+        );
+    }
     Ok(config)
 }

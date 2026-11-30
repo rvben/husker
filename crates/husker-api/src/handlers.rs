@@ -1127,6 +1127,7 @@ pub(crate) async fn delete_snapshot<B: VmmBackend + 'static>(
         (status = 201, description = "VM restored from snapshot", body = VmResponse),
         (status = 404, description = "Snapshot not found", body = ErrorResponse),
         (status = 409, description = "VM already exists or invalid state", body = ErrorResponse),
+        (status = 429, description = "Host memory reserve would be exceeded", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse)
     )
 )]
@@ -1196,6 +1197,7 @@ pub(crate) async fn list_vms<B: VmmBackend + 'static>(
     responses(
         (status = 201, description = "VM created", body = VmResponse),
         (status = 409, description = "VM already exists", body = ErrorResponse),
+        (status = 429, description = "Host memory reserve or request rate exceeded", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse)
     )
 )]
@@ -1349,7 +1351,8 @@ pub(crate) async fn pause_vm<B: VmmBackend + 'static>(
     responses(
         (status = 204, description = "VM resumed"),
         (status = 404, description = "VM not found", body = ErrorResponse),
-        (status = 409, description = "Invalid VM state", body = ErrorResponse)
+        (status = 409, description = "Invalid VM state", body = ErrorResponse),
+        (status = 429, description = "Host memory reserve would be exceeded", body = ErrorResponse)
     )
 )]
 pub(crate) async fn resume_vm<B: VmmBackend + 'static>(
@@ -1412,7 +1415,8 @@ pub(crate) async fn suspend_vm<B: VmmBackend + 'static>(
     responses(
         (status = 201, description = "Fork created and running", body = VmResponse),
         (status = 404, description = "Source VM not found", body = ErrorResponse),
-        (status = 409, description = "Source not suspended or fork name taken", body = ErrorResponse)
+        (status = 409, description = "Source not suspended or fork name taken", body = ErrorResponse),
+        (status = 429, description = "Host memory reserve would be exceeded", body = ErrorResponse)
     )
 )]
 pub(crate) async fn fork_vm<B: VmmBackend + 'static>(

@@ -1,12 +1,19 @@
 //! Real-cgroup enforcement. Gated: needs a delegated cgroup v2 subtree.
 //! Run on a Linux host (e.g. husker-dev) with:
-//!   HUSKER_RUN_CGROUP_E2E=1 cargo test -p husker-vmm --test cgroup_e2e
+//!   sudo systemd-run --wait --pipe --collect -p Delegate=yes --setenv=HUSKER_RUN_CGROUP_E2E=1 /path/to/test-binary
 //!
 //! The test creates a per-VM cgroup with a fixed UUID, asserts that
 //! memory.max / memory.swap.max / memory.oom.group / cpu.max are written
 //! correctly, places a child process into the cgroup, confirms it appears in
 //! cgroup.procs, and verifies the cgroup directory is gone after remove().
+//! The admission check refuses an oversized VM before creating a cgroup.
 #![cfg(target_os = "linux")]
+
+use husker_vmm::{
+    BootMode, RestoreTarget, SnapshotPaths, VmConfig, VmmBackend, VmmError,
+    firecracker::FirecrackerBackend,
+};
+use std::sync::Arc;
 
 #[tokio::test]
 async fn cgroup_enforces_memory_max_and_removes_on_drop() {
@@ -32,6 +39,7 @@ async fn cgroup_enforces_memory_max_and_removes_on_drop() {
     let sup = husker_vmm::cgroup::CgroupSupervisor::init(husker_vmm::cgroup::CgroupConfig {
         enabled: true,
         memory_overhead_mib: 256,
+        host_memory_reserve_mib: std::num::NonZeroU32::new(512),
         cpu_limit: true,
     })
     .unwrap_or_else(|e| {
@@ -42,8 +50,64 @@ async fn cgroup_enforces_memory_max_and_removes_on_drop() {
         )
     });
 
+    let sup = Arc::new(sup);
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime = tmp.path().join("runtime");
+    let firecracker =
+        FirecrackerBackend::new(tmp.path().join("no-firecracker"), &runtime, sup.clone());
+    let refused_id = uuid::Uuid::from_u128(0xBAD);
+    let config = VmConfig {
+        requested_id: Some(refused_id),
+        name: "memory-refusal".into(),
+        vcpu_count: 1,
+        mem_size_mib: u32::MAX,
+        kernel_path: tmp.path().join("kernel"),
+        rootfs_path: tmp.path().join("rootfs"),
+        kernel_args: None,
+        initrd_path: None,
+        vsock_cid: 4,
+        tap_device: None,
+        guest_mac: None,
+        vmm: None,
+        boot: BootMode::DirectKernel,
+        seed_path: None,
+        balloon: false,
+        volume_path: None,
+        network_disabled: true,
+        factory_recovery: false,
+        host_shares: Vec::new(),
+    };
+    let selection = firecracker.select_backend_for_config(&config).unwrap();
+    assert!(matches!(
+        firecracker.create_vm(selection, config).await,
+        Err(VmmError::HostMemory { .. })
+    ));
+    assert!(!cgroup_base.join(format!("vm-{refused_id}")).exists());
+    assert!(matches!(
+        firecracker
+            .restore_vm(
+                &SnapshotPaths::in_dir(tmp.path()),
+                RestoreTarget::Resume {
+                    id: refused_id,
+                    name: "memory-refusal".into(),
+                    vcpu_count: 1,
+                    mem_size_mib: u32::MAX,
+                    vsock_cid: 4,
+                    private_rootfs: Some(tmp.path().join("private.ext4")),
+                },
+            )
+            .await,
+        Err(VmmError::HostMemory { .. })
+    ));
+    assert!(!cgroup_base.join(format!("vm-{refused_id}")).exists());
+    assert!(!runtime.exists());
+
     let vm_id = uuid::Uuid::from_u128(0xE2E);
     let mut vc = sup.create_vm_cgroup(vm_id, 2, 128).unwrap();
+    assert!(matches!(
+        sup.create_vm_cgroup(vm_id, 2, 128).map_err(VmmError::from),
+        Err(VmmError::VmAlreadyExists(_))
+    ));
 
     let vm_dir = cgroup_base.join(format!("vm-{vm_id}"));
     assert!(

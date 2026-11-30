@@ -512,6 +512,11 @@ pub(crate) async fn start_daemon(
             "apple_vz_worker requires macOS with linux-net disabled; refusing backend fallback"
         );
     }
+    if config.host_memory_reserve_mib.is_some()
+        && (!cfg!(all(target_os = "linux", feature = "linux-net")) || !config.resource_limits)
+    {
+        anyhow::bail!("host_memory_reserve_mib requires Linux per-VM resource_limits");
+    }
     if let Some(budget) = &config.factory_resource_budget {
         budget.validate().context("factory resource budget")?;
     } else if config.factory_jobs_enabled {
@@ -645,6 +650,7 @@ pub(crate) async fn start_daemon(
             husker_vmm::cgroup::CgroupSupervisor::init(husker_vmm::cgroup::CgroupConfig {
                 enabled: config.resource_limits,
                 memory_overhead_mib: config.memory_overhead_mib,
+                host_memory_reserve_mib: config.host_memory_reserve_mib,
                 cpu_limit: config.cpu_limit,
             })
             .context("initializing cgroup resource limits")?,

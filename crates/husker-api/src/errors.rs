@@ -217,6 +217,11 @@ pub(crate) fn map_error(err: CoreError) -> Failure {
         CoreError::Vmm(husker_vmm::VmmError::Unsupported(_)) => {
             (StatusCode::NOT_IMPLEMENTED, "unsupported", err.to_string())
         }
+        CoreError::Vmm(husker_vmm::VmmError::HostMemory { .. }) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "host_memory_reserve",
+            err.to_string(),
+        ),
         CoreError::Vmm(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "vmm_error",
@@ -311,5 +316,21 @@ pub(crate) fn map_agent_connect_error(err: CoreError) -> Failure {
             ),
         ),
         other => map_error(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_memory_refusal_is_retryable() {
+        let (status, Json(body)) = map_error(CoreError::Vmm(husker_vmm::VmmError::HostMemory {
+            available_mib: 4600,
+            required_mib: 7424,
+        }));
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body.kind, "host_memory_reserve");
+        assert!(body.message.contains("4600 MiB available"));
     }
 }

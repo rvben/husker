@@ -362,14 +362,13 @@ impl QemuKvmBackend {
             ));
         }
         let args = self.build_args(id, &config)?;
+        let cgroup = self
+            .cgroup
+            .create_vm_cgroup(id, config.vcpu_count, config.mem_size_mib)?;
 
         // Register before any per-VM file or child is created. A cancelled boot
         // and every post-registration error leave a retryable resource owner.
         let mut instances = self.instances.lock().await;
-        let cgroup = self
-            .cgroup
-            .create_vm_cgroup(id, config.vcpu_count, config.mem_size_mib)
-            .map_err(|e| VmmError::ProcessError(format!("create cgroup: {e}")))?;
         instances.insert(
             id,
             QemuInstance {

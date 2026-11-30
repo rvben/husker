@@ -2,6 +2,9 @@
 //! Opt-in; a no-op when disabled. See
 //! docs/superpowers/specs/2026-07-01-husker-cgroup-resource-limits-design.md.
 
+use std::fs::{self, File};
+use std::io;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 /// Default host-memory margin over the guest RAM, covering the VMM's own
@@ -20,6 +23,7 @@ const MEMBER_EXIT_GRACE: std::time::Duration = std::time::Duration::from_millis(
 pub struct CgroupConfig {
     pub enabled: bool,
     pub memory_overhead_mib: u32,
+    pub host_memory_reserve_mib: Option<NonZeroU32>,
     pub cpu_limit: bool,
 }
 
@@ -57,6 +61,15 @@ const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 pub enum CgroupError {
     #[error("cgroup resource limits unavailable: {0}")]
     Unavailable(String),
+    #[error("VM cgroup already exists for {0}")]
+    AlreadyExists(uuid::Uuid),
+    #[error(
+        "insufficient host memory: {available_mib} MiB available, {required_mib} MiB required including VM commitments and host reserve"
+    )]
+    MemoryBudget {
+        available_mib: u64,
+        required_mib: u64,
+    },
     #[error("cgroup io at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -72,19 +85,182 @@ fn write_file(path: &Path, contents: &str) -> Result<(), CgroupError> {
     })
 }
 
+const MIB: u64 = 1024 * 1024;
+
+fn service_slice(service: &Path) -> Option<&Path> {
+    service
+        .parent()
+        .filter(|_| service.extension().is_some_and(|name| name == "service"))
+}
+
+fn lock_slice(slice: &Path) -> Result<File, CgroupError> {
+    File::open(slice)
+        .and_then(|file| {
+            file.lock()?;
+            Ok(file)
+        })
+        .map_err(|source| CgroupError::Io {
+            path: slice.to_path_buf(),
+            source,
+        })
+}
+
+struct MemoryAdmission {
+    slice: PathBuf,
+    meminfo: PathBuf,
+    reserve: NonZeroU32,
+}
+
+impl MemoryAdmission {
+    fn read_number(path: &Path) -> Result<u64, CgroupError> {
+        fs::read_to_string(path)
+            .map_err(|source| CgroupError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?
+            .trim()
+            .parse()
+            .map_err(|_| CgroupError::Unavailable(format!("invalid number in {}", path.display())))
+    }
+
+    fn field(
+        contents: &str,
+        path: &Path,
+        name: &str,
+        unit: Option<&str>,
+    ) -> Result<u64, CgroupError> {
+        let value = contents.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next()? != name {
+                return None;
+            }
+            let value = fields.next()?.parse::<u64>().ok()?;
+            (fields.next() == unit && fields.next().is_none()).then_some(value)
+        });
+        value.ok_or_else(|| {
+            CgroupError::Unavailable(format!("missing or invalid {name} in {}", path.display()))
+        })
+    }
+
+    fn available(&self) -> Result<u64, CgroupError> {
+        let contents = fs::read_to_string(&self.meminfo).map_err(|source| CgroupError::Io {
+            path: self.meminfo.clone(),
+            source,
+        })?;
+        Self::field(&contents, &self.meminfo, "MemAvailable:", Some("kB"))?
+            .checked_mul(1024)
+            .ok_or_else(|| CgroupError::Unavailable("MemAvailable overflow".into()))
+    }
+
+    /// Existing VM caps reserve memory even before the VMM faults it in. Credit
+    /// resident anonymous and shared memory, which MemAvailable already excludes.
+    fn pending(&self) -> Result<u64, CgroupError> {
+        let mut pending = 0_u64;
+        for service in fs::read_dir(&self.slice).map_err(|source| CgroupError::Io {
+            path: self.slice.clone(),
+            source,
+        })? {
+            let service = service
+                .map_err(|source| CgroupError::Io {
+                    path: self.slice.clone(),
+                    source,
+                })?
+                .path();
+            if service.extension().is_none_or(|ext| ext != "service") {
+                continue;
+            }
+            let groups = match fs::read_dir(&service) {
+                Ok(groups) => groups,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(CgroupError::Io {
+                        path: service,
+                        source,
+                    });
+                }
+            };
+            for group in groups {
+                let group = group
+                    .map_err(|source| CgroupError::Io {
+                        path: service.clone(),
+                        source,
+                    })?
+                    .path();
+                if group
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_prefix("vm-"))
+                    .is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
+                {
+                    continue;
+                }
+                let reservation = (|| {
+                    let cap = Self::read_number(&group.join("memory.max"))?;
+                    let stat = group.join("memory.stat");
+                    let contents = fs::read_to_string(&stat).map_err(|source| CgroupError::Io {
+                        path: stat.clone(),
+                        source,
+                    })?;
+                    let anon = Self::field(&contents, &stat, "anon", None)?;
+                    let shmem = Self::field(&contents, &stat, "shmem", None)?;
+                    Ok::<_, CgroupError>(cap.saturating_sub(anon).saturating_sub(shmem))
+                })();
+                let charge = match reservation {
+                    Err(CgroupError::Io { source, .. })
+                        if (source.kind() == io::ErrorKind::NotFound
+                            || source.raw_os_error() == Some(libc::ENODEV))
+                            && matches!(group.try_exists(), Ok(false)) =>
+                    {
+                        continue;
+                    }
+                    other => other?,
+                };
+                pending = pending.checked_add(charge).ok_or_else(|| {
+                    CgroupError::Unavailable("host VM memory commitments overflow".into())
+                })?;
+            }
+        }
+        Ok(pending)
+    }
+
+    fn admit(&self, requested: u64) -> Result<File, CgroupError> {
+        // The directory inode is shared by every guarded daemon in this slice.
+        // The caller holds the lock until its new memory.max is visible.
+        let lock = lock_slice(&self.slice)?;
+        let before = self.available()?;
+        let required = self
+            .pending()?
+            .checked_add(u64::from(self.reserve.get()) * MIB + requested)
+            .ok_or_else(|| {
+                CgroupError::Unavailable("host VM memory requirement overflow".into())
+            })?;
+        let available = before.min(self.available()?);
+        if available < required {
+            return Err(CgroupError::MemoryBudget {
+                available_mib: available / MIB,
+                required_mib: required.div_ceil(MIB),
+            });
+        }
+        Ok(lock)
+    }
+}
+
 pub struct CgroupSupervisor {
     /// Directory under which per-VM cgroups are created. `None` = disabled.
     base: Option<PathBuf>,
     config: CgroupConfig,
+    memory_admission: Option<MemoryAdmission>,
 }
 
 impl CgroupSupervisor {
     pub fn disabled() -> Self {
         Self {
             base: None,
+            memory_admission: None,
             config: CgroupConfig {
                 enabled: false,
                 memory_overhead_mib: DEFAULT_MEMORY_OVERHEAD_MIB,
+                host_memory_reserve_mib: None,
                 cpu_limit: false,
             },
         }
@@ -94,6 +270,7 @@ impl CgroupSupervisor {
     pub fn with_base_for_test(base: PathBuf, config: CgroupConfig) -> Self {
         Self {
             base: Some(base),
+            memory_admission: None,
             config,
         }
     }
@@ -111,6 +288,24 @@ impl CgroupSupervisor {
             CgroupError::Unavailable("not on a cgroup v2 unified hierarchy".into())
         })?;
         let svc = PathBuf::from(CGROUP_ROOT).join(rel.trim_start_matches('/'));
+        let memory_admission = config
+            .host_memory_reserve_mib
+            .map(|reserve| {
+                let slice = service_slice(&svc).ok_or_else(|| {
+                    CgroupError::Unavailable(
+                        "host memory admission requires a systemd service cgroup".into(),
+                    )
+                })?;
+                let admission = MemoryAdmission {
+                    slice: slice.to_path_buf(),
+                    meminfo: PathBuf::from("/proc/meminfo"),
+                    reserve,
+                };
+                admission.available()?;
+                lock_slice(slice)?;
+                Ok::<_, CgroupError>(admission)
+            })
+            .transpose()?;
 
         // 2. Move ourselves to a leaf so the parent can hold child cgroups.
         let supervisor = svc.join("supervisor");
@@ -153,6 +348,7 @@ impl CgroupSupervisor {
             }
         }
         Ok(Self {
+            memory_admission,
             base: Some(svc),
             config,
         })
@@ -174,21 +370,36 @@ impl CgroupSupervisor {
         let Some(base) = &self.base else {
             return Ok(VmCgroup { dir: None });
         };
+        let memory_max = memory_max_bytes(mem_size_mib, self.config.memory_overhead_mib);
+        let _admission = if let Some(admission) = &self.memory_admission {
+            Some(admission.admit(memory_max)?)
+        } else {
+            // Publish the cap atomically to guarded daemons in the same slice.
+            service_slice(base).map(lock_slice).transpose()?
+        };
         let dir = base.join(vm_cgroup_dir_name(id));
-        std::fs::create_dir_all(&dir).map_err(|e| CgroupError::Io {
-            path: dir.clone(),
-            source: e,
-        })?;
-        write_file(
-            &dir.join("memory.max"),
-            &memory_max_bytes(mem_size_mib, self.config.memory_overhead_mib).to_string(),
-        )?;
+        let mut group = VmCgroup { dir: None };
+        match fs::create_dir(&dir) {
+            Ok(()) => group.dir = Some(dir.clone()),
+            Err(error)
+                if self.memory_admission.is_none()
+                    && error.kind() == io::ErrorKind::AlreadyExists
+                    && dir.is_dir() => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {
+                return Err(CgroupError::AlreadyExists(id));
+            }
+            Err(source) => {
+                return Err(CgroupError::Io { path: dir, source });
+            }
+        };
+        write_file(&dir.join("memory.max"), &memory_max.to_string())?;
         write_file(&dir.join("memory.swap.max"), "0")?;
         write_file(&dir.join("memory.oom.group"), "1")?;
         if self.config.cpu_limit {
             write_file(&dir.join("cpu.max"), &cpu_max_line(vcpu_count))?;
         }
-        Ok(VmCgroup { dir: Some(dir) })
+        group.dir = Some(dir);
+        Ok(group)
     }
 
     /// SIGKILL every pid listed in a cgroup. Returns whether any was listed: a
@@ -309,6 +520,124 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn memory_fixture(available_mib: u64) -> (tempfile::TempDir, MemoryAdmission) {
+        let temp = tempfile::tempdir().unwrap();
+        let meminfo = temp.path().join("meminfo");
+        fs::write(
+            &meminfo,
+            format!("MemAvailable: {} kB\n", available_mib * 1024),
+        )
+        .unwrap();
+        let slice = temp.path().join("system.slice");
+        fs::create_dir(&slice).unwrap();
+        let admission = MemoryAdmission {
+            slice,
+            meminfo,
+            reserve: NonZeroU32::new(2048).unwrap(),
+        };
+        (temp, admission)
+    }
+
+    fn reserve_vm(
+        admission: &MemoryAdmission,
+        service: &str,
+        id: u128,
+        cap: u64,
+        anon: u64,
+    ) -> PathBuf {
+        let group = admission
+            .slice
+            .join(service)
+            .join(vm_cgroup_dir_name(uuid::Uuid::from_u128(id)));
+        fs::create_dir_all(&group).unwrap();
+        fs::write(group.join("memory.max"), (cap * MIB).to_string()).unwrap();
+        fs::write(
+            group.join("memory.stat"),
+            format!("anon {}\nfile {}\nshmem 0\n", anon * MIB, MIB),
+        )
+        .unwrap();
+        group
+    }
+
+    #[test]
+    fn budget_reserves_both_daemons_and_only_credits_anonymous_ram() {
+        let (_temp, admission) = memory_fixture(5000);
+        let existing = reserve_vm(&admission, "husker.service", 1, 2048, 1800);
+        reserve_vm(&admission, "husker-factory.service", 2, 1024, 0);
+        assert!(admission.admit(1680 * MIB).is_ok());
+        assert!(matches!(
+            admission.admit(1681 * MIB),
+            Err(CgroupError::MemoryBudget {
+                available_mib: 5000,
+                required_mib: 5001
+            })
+        ));
+        fs::remove_dir_all(existing).unwrap();
+        assert!(admission.admit(1681 * MIB).is_ok());
+    }
+
+    #[test]
+    fn memfd_guest_ram_counts_as_resident_without_crediting_reclaimable_cache() {
+        let (_temp, admission) = memory_fixture(5000);
+        let group = reserve_vm(&admission, "husker.service", 1, 2048, 0);
+        fs::write(
+            group.join("memory.stat"),
+            format!("anon 0\nfile {}\nshmem {}\n", 1600 * MIB, 1024 * MIB),
+        )
+        .unwrap();
+        assert!(admission.admit(1928 * MIB).is_ok());
+        assert!(matches!(
+            admission.admit(1929 * MIB),
+            Err(CgroupError::MemoryBudget { .. })
+        ));
+    }
+
+    #[test]
+    fn a_second_daemon_sees_the_first_boot_reservation() {
+        let (_temp, admission) = memory_fixture(5400);
+        let lock = admission.admit(2048 * MIB).unwrap();
+        let waiter = std::thread::scope(|scope| {
+            let (queued, waiting) = std::sync::mpsc::channel();
+            let (finished, result) = std::sync::mpsc::channel();
+            let budget = &admission;
+            let second = scope.spawn(move || {
+                queued.send(()).unwrap();
+                finished.send(budget.admit(2048 * MIB)).unwrap();
+            });
+            waiting.recv().unwrap();
+            let premature = result.recv_timeout(std::time::Duration::from_millis(100));
+            reserve_vm(&admission, "husker.service", 1, 2048, 0);
+            drop(lock);
+            second.join().unwrap();
+            assert!(matches!(
+                premature,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            result.recv().unwrap()
+        });
+        assert!(matches!(
+            waiter,
+            Err(CgroupError::MemoryBudget {
+                available_mib: 5400,
+                required_mib: 6144
+            })
+        ));
+    }
+
+    #[test]
+    fn unreadable_host_capacity_or_live_commitment_fails_closed() {
+        let (_temp, admission) = memory_fixture(5000);
+        let group = reserve_vm(&admission, "husker.service", 1, 1024, 0);
+        fs::remove_file(group.join("memory.stat")).unwrap();
+        assert!(matches!(admission.admit(MIB), Err(CgroupError::Io { .. })));
+        fs::remove_dir_all(group).unwrap();
+        fs::write(&admission.meminfo, "MemFree: 8000000 kB\n").unwrap();
+        assert!(matches!(
+            admission.admit(MIB),
+            Err(CgroupError::Unavailable(_))
+        ));
+    }
+
     // Build a CgroupSupervisor rooted at a temp dir (no real kernel cgroups),
     // so we can assert the files it writes. Enforcement is a gated e2e (Task 5).
     fn temp_supervisor(cpu: bool) -> (tempfile::TempDir, CgroupSupervisor) {
@@ -318,6 +647,7 @@ mod tests {
             CgroupConfig {
                 enabled: true,
                 memory_overhead_mib: 256,
+                host_memory_reserve_mib: None,
                 cpu_limit: cpu,
             },
         );

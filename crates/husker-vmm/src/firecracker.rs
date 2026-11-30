@@ -588,14 +588,9 @@ impl FirecrackerBackend {
         serial_log_path: &Path,
         serial: (std::process::Stdio, crate::serial_capture::SerialCapture),
         stderr_file: std::fs::File,
+        vm_cgroup: crate::cgroup::VmCgroup,
     ) -> Result<VmInfo, VmmError> {
         let (serial_output, serial_capture) = serial;
-        // Create the per-VM cgroup before spawning so we can place the process
-        // immediately after obtaining its pid, before InstanceStart.
-        let vm_cgroup = self
-            .cgroup
-            .create_vm_cgroup(id, config.vcpu_count, config.mem_size_mib)
-            .map_err(|e| VmmError::ProcessError(format!("create cgroup: {e}")))?;
 
         // Hold the registry across synchronous spawn and insertion: no await
         // may strand a live child before a retryable owner is published.
@@ -869,6 +864,9 @@ impl VmmBackend for FirecrackerBackend {
                 "requested VM UUID is already allocated".into(),
             ));
         }
+        let vm_cgroup = self
+            .cgroup
+            .create_vm_cgroup(id, config.vcpu_count, config.mem_size_mib)?;
         let socket_path = self.runtime_dir.join(format!("{id}.sock"));
         let boot_log_path = self.runtime_dir.join(format!("{id}.boot.log"));
         let vsock_path = self.runtime_dir.join(format!("{id}.vsock"));
@@ -902,6 +900,7 @@ impl VmmBackend for FirecrackerBackend {
                 &serial_log_path,
                 serial,
                 stderr_file,
+                vm_cgroup,
             )
             .await
         {
@@ -1265,6 +1264,7 @@ impl VmmBackend for FirecrackerBackend {
                 "restore VM UUID is already allocated".into(),
             ));
         }
+        let vm_cgroup = self.cgroup.create_vm_cgroup(id, vcpu_count, mem_size_mib)?;
         let vsock_path = self.runtime_dir.join(format!("{id}.vsock"));
 
         // A fork rebinds the guest NIC to a fresh host TAP via the
@@ -1306,11 +1306,6 @@ impl VmmBackend for FirecrackerBackend {
             .append(true)
             .open(&boot_log_path)
             .map_err(|e| VmmError::ProcessError(format!("open FC log for stderr: {e}")))?;
-
-        let vm_cgroup = self
-            .cgroup
-            .create_vm_cgroup(id, vcpu_count, mem_size_mib)
-            .map_err(|e| VmmError::ProcessError(format!("create cgroup: {e}")))?;
 
         // Publish the child before any readiness or API await. Destruction
         // serializes with this restore and confirms exit before deleting files.

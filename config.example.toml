@@ -187,6 +187,11 @@
 # VM's cgroup, so workloads using host shares should raise memory_overhead_mib
 # to leave headroom (their memory is not counted against the VM's memory.max).
 # memory_overhead_mib = 256
+# Optional host memory reserve (MiB) for daemons in one systemd slice.
+# Enable resource_limits and use the same value in every Husker daemon in
+# that slice. Starts and restores return HTTP 429 when host headroom is low.
+# Env: HUSKER_HOST_MEMORY_RESERVE_MIB.
+# host_memory_reserve_mib = 3072
 # Also cap host CPU to <vcpus> cores per VM (cpu.max). Off by default.
 # cpu_limit = false
 

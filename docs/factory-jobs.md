@@ -54,6 +54,33 @@ released only after cleanup of the job's VM and files is confirmed. A rejected
 fresh request receives HTTP 429 and creates no receipt. Independently of the
 budget, a daemon holds at most 16 active or cleanup-pending jobs.
 
+## Share a Linux host memory reserve
+
+On a Linux host running the standard and factory daemons under the same
+systemd slice, set both daemon configs to the same reserve:
+
+```toml
+resource_limits = true
+host_memory_reserve_mib = 3072
+```
+
+Choose the reserve from observed host workload, including services outside
+Husker. Each VM start checks Linux `MemAvailable` against the reserve, the
+requested VM's cgroup limit, and the remaining memory commitments of active
+VMs in the slice. Existing VM commitments count even during boot. Boot and
+restore paths share the same check. The slice lock covers the check and the
+creation of the cgroup, so two daemons cannot spend the same headroom.
+Every daemon in the slice must enable the reserve for its own starts to
+honor that budget. Stop all participating daemons while idle before upgrading
+and enabling the reserve together. A VM's commitment is released when its
+cgroup is removed.
+
+When there is insufficient capacity, an ordinary VM request returns HTTP 429
+with `host_memory_reserve`. A factory job that cannot start its VM reports an
+infrastructure failure. Unreadable host capacity or VM memory accounting
+prevents the VM from starting. The reserve is an admission check. Memory
+growth by processes outside the slice can still affect host headroom.
+
 ## Prepare the job image
 
 A job boots a catalog image directly with the daemon's kernel, and the guest

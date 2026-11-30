@@ -572,6 +572,7 @@ mod privileged_tests {
         let supervisor = crate::cgroup::CgroupSupervisor::init(crate::cgroup::CgroupConfig {
             enabled: true,
             memory_overhead_mib: 128,
+            host_memory_reserve_mib: None,
             cpu_limit: true,
         })
         .unwrap();

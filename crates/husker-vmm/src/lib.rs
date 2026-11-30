@@ -476,6 +476,13 @@ pub enum VmmError {
     VmNotFound(Uuid),
     #[error("VM already exists: {0}")]
     VmAlreadyExists(String),
+    #[error(
+        "insufficient host memory: {available_mib} MiB available, {required_mib} MiB required including VM commitments and host reserve"
+    )]
+    HostMemory {
+        available_mib: u64,
+        required_mib: u64,
+    },
     #[error("VMM process error: {0}")]
     ProcessError(String),
     #[error("API error: {0}")]
@@ -486,6 +493,22 @@ pub enum VmmError {
     Io(#[from] std::io::Error),
     #[error("unsupported operation: {0}")]
     Unsupported(String),
+}
+
+impl From<cgroup::CgroupError> for VmmError {
+    fn from(error: cgroup::CgroupError) -> Self {
+        match error {
+            cgroup::CgroupError::AlreadyExists(id) => Self::VmAlreadyExists(id.to_string()),
+            cgroup::CgroupError::MemoryBudget {
+                available_mib,
+                required_mib,
+            } => Self::HostMemory {
+                available_mib,
+                required_mib,
+            },
+            other => Self::ProcessError(format!("create cgroup: {other}")),
+        }
+    }
 }
 
 /// Return the last `max_lines` lines of a file (trailing whitespace trimmed),
