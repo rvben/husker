@@ -550,6 +550,7 @@ impl VmmBackend for FailingVmm {
                 vcpu_count,
                 mem_size_mib,
                 vsock_cid,
+                ..
             } => (id, name, vcpu_count, mem_size_mib, vsock_cid, Some(4321)),
         };
         let info = VmInfo {

@@ -601,7 +601,12 @@ impl<B: VmmBackend + 'static> HuskerCore<B> {
         monitor_stop(&self.state, id).await;
     }
 
-    async fn run_factory_job(&self, id: Uuid, source: FrozenBundle, acceptance: FrozenBundle) {
+    async fn run_factory_job(
+        self: &Arc<Self>,
+        id: Uuid,
+        source: FrozenBundle,
+        acceptance: FrozenBundle,
+    ) {
         let allocated =
             interruptible(self.create_reserved_job_vm(id), self.factory_stop(id), true).await;
         match allocated {

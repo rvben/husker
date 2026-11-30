@@ -43,6 +43,20 @@ impl<B: VmmBackend> HuskerCore<B> {
         self.suspend_vm_locked(&record).await
     }
 
+    async fn bind_paused_fork(&self, record: &VmRecord) -> Result<(), CoreError> {
+        if record.forked_from.is_some() {
+            let rootfs = self.storage.vm_dir(&record.name).join("rootfs.ext4");
+            self.vmm.bind_fork_rootfs(record.id, &rootfs).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn resume_paused_guest(&self, record: &VmRecord) -> Result<(), CoreError> {
+        self.bind_paused_fork(record).await?;
+        self.vmm.resume_vm(record.id).await?;
+        Ok(())
+    }
+
     /// Suspend logic assuming the caller already holds `name`'s `vm_name_lock`
     /// and has validated `record.state` is `"running"` or `"paused"`. Captures
     /// full VM state to disk, then (Linux) transitions the network path from
@@ -94,8 +108,9 @@ impl<B: VmmBackend> HuskerCore<B> {
         let paths = SnapshotPaths::in_dir(&slot);
 
         // Capture the full state (pause -> snapshot -> manifest). On any failure,
-        // roll the DB state back to what it was and resume the VMM if we paused it,
-        // so a failed suspend is a no-op for the caller.
+        // resume the original state unless disk ownership is uncertain. In that
+        // case keep vCPUs paused so an operator can preserve and inspect the disks.
+        let mut binding_failed = false;
         let capture = async {
             if paused_by_us {
                 self.vmm.pause_vm(record.id).await?;
@@ -103,8 +118,12 @@ impl<B: VmmBackend> HuskerCore<B> {
             tokio::fs::create_dir_all(&slot)
                 .await
                 .map_err(|e| CoreError::Io(format!("create suspend slot: {e}")))?;
+            if let Err(error) = self.bind_paused_fork(record).await {
+                binding_failed = true;
+                return Err(error);
+            }
             let meta = self.vmm.snapshot_vm(record.id, &paths).await?;
-            let manifest = serde_json::json!({
+            let mut manifest = serde_json::json!({
                 "kind": "full",
                 "backend": meta.backend,
                 "vmm_version": meta.vmm_version,
@@ -113,6 +132,9 @@ impl<B: VmmBackend> HuskerCore<B> {
                 "vsock_cid": record.vsock_cid,
                 "rootfs_path": record.rootfs_path,
             });
+            if record.forked_from.is_some() {
+                manifest["fork_rootfs_owner"] = serde_json::json!(record.id);
+            }
             write_file_atomic(
                 &paths.manifest,
                 &serde_json::to_vec_pretty(&manifest).expect("manifest serializes"),
@@ -123,6 +145,14 @@ impl<B: VmmBackend> HuskerCore<B> {
         };
         if let Err(e) = capture.await {
             let _ = tokio::fs::remove_dir_all(&slot).await;
+            if binding_failed {
+                self.state
+                    .update_vm_state(record.id, VmLifecycleState::Paused)?;
+                self.finish_userdata_interruption(record.id);
+                return Err(CoreError::Io(format!(
+                    "fork disk binding failed; '{name}' stays paused to preserve its disks: {e}"
+                )));
+            }
             if paused_by_us {
                 let _ = self.vmm.resume_vm(record.id).await;
             }
@@ -368,17 +398,90 @@ impl<B: VmmBackend> HuskerCore<B> {
         }
     }
 
+    async fn legacy_fork_restore_target(
+        &self,
+        record: &VmRecord,
+        parent_id: Uuid,
+        rootfs: PathBuf,
+    ) -> Result<RestoreTarget, CoreError> {
+        // An earlier failed abort can still own the parent's alias and lock.
+        // Complete that cleanup before trying to acquire the same lock again.
+        match self.vmm.vm_info(record.id).await {
+            Ok(info)
+                if matches!(
+                    info.state,
+                    husker_vmm::VmState::Failed
+                        | husker_vmm::VmState::Creating
+                        | husker_vmm::VmState::Stopped
+                ) =>
+            {
+                self.vmm.abort_create(record.id).await?;
+            }
+            Ok(_) => {
+                return Err(CoreError::Io(
+                    "legacy fork has a live restore attempt; inspect its runtime before retrying"
+                        .into(),
+                ));
+            }
+            Err(husker_vmm::VmmError::VmNotFound(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+        // The legacy device names its original source. Hold that exact source's
+        // lock while loading paused, just as on the original fork operation.
+        let parent = match self.state.get_vm(parent_id) {
+            Ok(parent) => parent,
+            Err(husker_state::StateError::VmNotFound(_)) => {
+                return Err(CoreError::InvalidArgument(format!(
+                    "legacy fork checkpoint requires original source {parent_id}; restore the matching source from backup or recover files from the child's private disk offline"
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if parent.forked_from.is_some() || parent.id == record.id {
+            return Err(CoreError::InvalidArgument(
+                "cannot verify the disk path of a nested legacy fork checkpoint; \
+                 recover files from the private disk offline"
+                    .into(),
+            ));
+        }
+        let guard = self
+            .vm_name_lock(&parent.name)
+            .try_lock_owned()
+            .map_err(|_| {
+                CoreError::InvalidArgument(
+                    "legacy fork source is busy; retry resume after its operation finishes".into(),
+                )
+            })?;
+        if self.lookup_vm(&parent.name)?.id != parent_id {
+            return Err(CoreError::InvalidArgument(
+                "legacy fork source identity changed; restore the original source before retrying"
+                    .into(),
+            ));
+        }
+        self.require_reconciled_fork_source(&parent)?;
+        Ok(RestoreTarget::Fork {
+            new_allocation: false,
+            id: record.id,
+            name: record.name.clone(),
+            vcpu_count: record.vcpu_count,
+            mem_size_mib: record.mem_size_mib,
+            vsock_cid: record.vsock_cid,
+            tap_device: record.tap_device.clone().ok_or_else(|| {
+                CoreError::InvalidArgument("legacy fork is missing its TAP device".into())
+            })?,
+            source_rootfs: self.storage.vm_dir(&parent.name).join("rootfs.ext4"),
+            fork_rootfs: rootfs,
+            source_lock: Arc::new(guard),
+        })
+    }
+
     /// Restore a suspended VM in place (same id/IP/CID/MAC).
     async fn restore_from_suspend(&self, record: &VmRecord) -> Result<(), CoreError> {
         self.require_reconciled_fork_source(record)?;
         let slot = self.suspend_slot_dir(record.id);
         let paths = SnapshotPaths::in_dir(&slot);
 
-        let manifest_bytes = tokio::fs::read(&paths.manifest)
-            .await
-            .map_err(|e| CoreError::Io(format!("suspend slot missing manifest: {e}")))?;
-        let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
-            .map_err(|e| CoreError::InvalidArgument(format!("invalid suspend manifest: {e}")))?;
+        let manifest = read_suspend_manifest(&paths).await?;
         let backend = manifest
             .get("backend")
             .and_then(|v| v.as_str())
@@ -390,12 +493,22 @@ impl<B: VmmBackend> HuskerCore<B> {
             )));
         }
 
-        let target = RestoreTarget::Resume {
-            id: record.id,
-            name: record.name.clone(),
-            vcpu_count: record.vcpu_count,
-            mem_size_mib: record.mem_size_mib,
-            vsock_cid: record.vsock_cid,
+        let bound = checkpoint_binds_fork(record.id, &manifest)?;
+        let rootfs = self.storage.vm_dir(&record.name).join("rootfs.ext4");
+        let target = if let Some(parent_id) = record.forked_from
+            && !bound
+        {
+            self.legacy_fork_restore_target(record, parent_id, rootfs)
+                .await?
+        } else {
+            RestoreTarget::Resume {
+                id: record.id,
+                name: record.name.clone(),
+                vcpu_count: record.vcpu_count,
+                mem_size_mib: record.mem_size_mib,
+                vsock_cid: record.vsock_cid,
+                private_rootfs: bound.then_some(rootfs),
+            }
         };
         let restored = match self.vmm.restore_vm(&paths, target).await {
             Ok(restored) => restored,
@@ -453,12 +566,24 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// `false`. Callers that bump an "auto-resumed from idle-suspend" metric
     /// should gate on `true` so neither an already-running race nor an
     /// unrelated pause/unpause cycle is miscounted as an idle auto-resume.
-    pub async fn resume_vm(&self, name: &str) -> Result<bool, CoreError> {
+    pub async fn resume_vm(self: &Arc<Self>, name: &str) -> Result<bool, CoreError>
+    where
+        B: 'static,
+    {
+        let guard = self.vm_name_lock(name).lock_owned().await;
+        let core = Arc::clone(self);
+        let owned_name = name.to_owned();
+        // A disconnected client or timed-out readiness probe must not strand
+        // the restored process or an aliased legacy source disk.
+        crate::run_to_completion("resume", name, async move {
+            let _guard = guard;
+            core.resume_vm_locked(&owned_name).await
+        })
+        .await
+    }
+
+    async fn resume_vm_locked(&self, name: &str) -> Result<bool, CoreError> {
         info!(%name, "resuming VM");
-        // Serialize against a concurrent fork/suspend of this VM (see `suspend_vm`):
-        // restoring a suspended source must not interleave with a fork that has the
-        // source's rootfs aliased to a clone during `/snapshot/load`.
-        let _guard = self.vm_name_lock(name).lock_owned().await;
         let record = self.lookup_vm(name)?;
         self.require_reconciled_fork_source(&record)?;
         self.ensure_vm_is_not_pool_template(&record)?;
@@ -470,7 +595,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         let restoring_from_suspend = record.state == VmLifecycleState::Suspended;
         match record.state {
             VmLifecycleState::Paused => {
-                self.vmm.resume_vm(record.id).await?;
+                self.resume_paused_guest(&record).await?;
                 self.state
                     .update_vm_state(record.id, VmLifecycleState::Running)?;
             }
@@ -566,4 +691,27 @@ async fn inspect_suspend_slot(paths: &SnapshotPaths) -> Result<bool, CoreError> 
             .map_err(|e| CoreError::Io(format!("inspect suspend slot {}: {e}", path.display())))?;
     }
     Ok(complete)
+}
+
+pub(super) async fn read_suspend_manifest(
+    paths: &SnapshotPaths,
+) -> Result<serde_json::Value, CoreError> {
+    let bytes = tokio::fs::read(&paths.manifest)
+        .await
+        .map_err(|e| CoreError::Io(format!("read suspend manifest: {e}")))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| CoreError::InvalidArgument(format!("invalid suspend manifest: {e}")))
+}
+
+pub(super) fn checkpoint_binds_fork(
+    id: Uuid,
+    manifest: &serde_json::Value,
+) -> Result<bool, CoreError> {
+    match manifest.get("fork_rootfs_owner") {
+        None => Ok(false),
+        Some(value) if value.as_str().and_then(|s| Uuid::parse_str(s).ok()) == Some(id) => Ok(true),
+        Some(_) => Err(CoreError::InvalidArgument(
+            "suspend manifest's fork root disk owner does not match the VM".into(),
+        )),
+    }
 }

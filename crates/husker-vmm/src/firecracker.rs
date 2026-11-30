@@ -478,6 +478,51 @@ impl FirecrackerBackend {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    fn verify_private_disk(pid: Option<u32>, rootfs: &Path) -> Result<(), VmmError> {
+        use std::os::unix::fs::MetadataExt;
+        let disk = std::fs::symlink_metadata(rootfs)?;
+        let pid =
+            pid.ok_or_else(|| VmmError::ProcessError("missing Firecracker process".into()))?;
+        if disk.is_file() && disk.nlink() == 1 {
+            for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
+                if let Ok(file) = std::fs::metadata(entry?.path())
+                    && file.dev() == disk.dev()
+                    && file.ino() == disk.ino()
+                {
+                    return Ok(());
+                }
+            }
+        }
+        Err(VmmError::InvalidConfig(format!(
+            "cannot verify the paused VM holds its private root disk {}; check the VM disk before retrying",
+            rootfs.display()
+        )))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn verify_private_disk(_pid: Option<u32>, _rootfs: &Path) -> Result<(), VmmError> {
+        Err(VmmError::Unsupported(
+            "Firecracker fork disk verification requires Linux".into(),
+        ))
+    }
+
+    async fn bind_private_disk(
+        socket: &Path,
+        pid: Option<u32>,
+        rootfs: &Path,
+    ) -> Result<(), VmmError> {
+        Self::verify_private_disk(pid, rootfs)?;
+        Self::fc_patch(
+            socket,
+            "/drives/rootfs",
+            &serde_json::json!({
+                "drive_id": "rootfs", "path_on_host": Self::path_to_str(rootfs, "private rootfs")?,
+            }),
+        )
+        .await
+    }
+
     /// Read the running Firecracker's reported version via `GET /`.
     async fn fc_instance_version(socket_path: &Path) -> Result<String, VmmError> {
         let bytes = Self::fc_request(UnixStream::connect(socket_path), "GET", "/", None).await?;
@@ -1103,6 +1148,20 @@ impl VmmBackend for FirecrackerBackend {
         Ok(())
     }
 
+    async fn bind_fork_rootfs(&self, id: Uuid, rootfs: &Path) -> Result<(), VmmError> {
+        let (socket, pid) = {
+            let instances = self.instances.lock().await;
+            let instance = instances.get(&id).ok_or(VmmError::VmNotFound(id))?;
+            if instance.info.state != VmState::Paused {
+                return Err(VmmError::InvalidConfig(
+                    "fork disk binding requires a paused VM".into(),
+                ));
+            }
+            (instance.socket_path.clone(), instance.process.id())
+        };
+        Self::bind_private_disk(&socket, pid, rootfs).await
+    }
+
     async fn snapshot_vm(&self, id: Uuid, dst: &SnapshotPaths) -> Result<SnapshotMeta, VmmError> {
         let socket_path = {
             let instances = self.instances.lock().await;
@@ -1145,20 +1204,38 @@ impl VmmBackend for FirecrackerBackend {
         src: &SnapshotPaths,
         target: RestoreTarget,
     ) -> Result<VmInfo, VmmError> {
+        // A fork loads paused through the source alias, rebinds its disk, then resumes.
         // Common identity plus per-target specifics. Each restore binds its OWN
         // vsock UDS path (`<runtime>/<id>.vsock`) and overrides the snapshot's
         // embedded path via `vsock_override` (below), so concurrent forks of one
         // snapshot never collide on the host socket. `Fork` additionally rebinds
         // the NIC to a fresh TAP and aliases the embedded source rootfs to the
         // fork's clone during load.
-        let (id, name, vcpu_count, mem_size_mib, vsock_cid, fork) = match target {
+        #[cfg(target_os = "linux")]
+        let new_allocation = matches!(
+            &target,
+            RestoreTarget::Fork {
+                new_allocation: true,
+                ..
+            }
+        );
+        let (id, name, vcpu_count, mem_size_mib, vsock_cid, private_rootfs, fork) = match target {
             RestoreTarget::Resume {
                 id,
                 name,
                 vcpu_count,
                 mem_size_mib,
                 vsock_cid,
-            } => (id, name, vcpu_count, mem_size_mib, vsock_cid, None),
+                private_rootfs,
+            } => (
+                id,
+                name,
+                vcpu_count,
+                mem_size_mib,
+                vsock_cid,
+                private_rootfs,
+                None,
+            ),
             RestoreTarget::Fork {
                 id,
                 name,
@@ -1169,12 +1246,14 @@ impl VmmBackend for FirecrackerBackend {
                 source_rootfs,
                 fork_rootfs,
                 source_lock,
+                ..
             } => (
                 id,
                 name,
                 vcpu_count,
                 mem_size_mib,
                 vsock_cid,
+                None,
                 Some((tap_device, source_rootfs, fork_rootfs, source_lock)),
             ),
         };
@@ -1296,7 +1375,7 @@ impl VmmBackend for FirecrackerBackend {
             let mut load_body = serde_json::json!({
                 "snapshot_path": snapshot,
                 "mem_file_path": mem,
-                "resume_vm": true,
+                "resume_vm": fork.is_none() && private_rootfs.is_none(),
                 "vsock_override": { "uds_path": vsock_path_str },
             });
             if let Some((tap, _, _, _)) = &fork {
@@ -1331,6 +1410,13 @@ impl VmmBackend for FirecrackerBackend {
                 crate::append_log_tails(&mut msg, serial_tail, boot_tail, "firecracker boot log");
                 return Err(VmmError::ProcessError(msg));
             }
+            if let Some((_, _, clone, _)) = &fork {
+                // Load opens the clone via the temporary alias. Updating the device
+                // makes subsequent snapshots name the clone even after source deletion.
+                Self::bind_private_disk(&socket_path, pid, clone).await?;
+            } else if let Some(rootfs) = &private_rootfs {
+                Self::verify_private_disk(pid, rootfs)?;
+            }
             // Firecracker now holds the fork's rootfs fd open; undo the alias so the
             // source keeps its own disk for a later resume.
             let mut instances = self.instances.lock().await;
@@ -1342,7 +1428,7 @@ impl VmmBackend for FirecrackerBackend {
             // The clone directory is lease-owned. Recovery can retire this fork
             // only after the load succeeds and the source disk alias is undone.
             #[cfg(target_os = "linux")]
-            if let Some((_, _, clone, _)) = &fork {
+            if new_allocation && let Some((_, _, clone, _)) = &fork {
                 let dir = clone
                     .parent()
                     .ok_or_else(|| VmmError::InvalidConfig("fork clone has no parent".into()))?;
@@ -1351,6 +1437,15 @@ impl VmmBackend for FirecrackerBackend {
                     self.cgroup.recovery_path(id).as_deref(),
                 )?
                 .persist(dir)?;
+            }
+            drop(instances);
+            if fork.is_some() || private_rootfs.is_some() {
+                Self::fc_patch(
+                    &socket_path,
+                    "/vm",
+                    &serde_json::json!({"state": "Resumed"}),
+                )
+                .await?;
             }
             Ok(())
         }
@@ -1646,6 +1741,7 @@ mod tests {
                 .restore_vm(
                     &snapshot,
                     RestoreTarget::Fork {
+                        new_allocation: true,
                         id,
                         name: "probe-cancellation".into(),
                         vcpu_count: 1,
@@ -1685,6 +1781,7 @@ mod tests {
                 RestoreTarget::Resume {
                     id,
                     name: "duplicate".into(),
+                    private_rootfs: None,
                     vcpu_count: 1,
                     mem_size_mib: 128,
                     vsock_cid: 3,
@@ -1699,25 +1796,60 @@ mod tests {
         assert!(backend.instances.lock().await.is_empty());
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_disk_verification_requires_an_open_single_link_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("rootfs.ext4");
+        let handle = std::fs::File::create(&disk).unwrap();
+        let pid = Some(std::process::id());
+        FirecrackerBackend::verify_private_disk(pid, &disk).unwrap();
+        let link = dir.path().join("copy");
+        std::fs::hard_link(&disk, &link).unwrap();
+        assert!(FirecrackerBackend::verify_private_disk(pid, &disk).is_err());
+        std::fs::remove_file(link).unwrap();
+        drop(handle);
+        assert!(FirecrackerBackend::verify_private_disk(pid, &disk).is_err());
+    }
+
     #[tokio::test]
     async fn fork_alias_and_source_lock_survive_ambiguous_load_until_confirmed_cleanup() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        for outcome in ["cancel", "reject", "success"] {
+        let outcomes: &[&str] = if cfg!(target_os = "linux") {
+            &[
+                "cancel",
+                "reject",
+                "reject-drive",
+                "reject-resume",
+                "legacy",
+                "success",
+            ]
+        } else {
+            &["cancel", "reject"]
+        };
+        for &outcome in outcomes {
             let temp = tempfile::tempdir().unwrap();
-            let binary = version_fixture(
-                temp.path(),
-                "if [ \"$1\" = --version ]; then printf 'Firecracker v1.16.0\\n'; exit 0; fi; exec /bin/sleep 30",
-            );
-            let backend = Arc::new(test_backend(binary, temp.path()));
             let source = temp.path().join("source.ext4");
             let fork = temp.path().join("fork.ext4");
             std::fs::write(&source, b"original source").unwrap();
             std::fs::write(&fork, b"private fork").unwrap();
+            let binary = version_fixture(
+                temp.path(),
+                &format!(
+                    "if [ \"$1\" = --version ]; then echo 'Firecracker v1.16.0'; exit 0; fi; exec 9< '{}' ; exec /bin/sleep 30",
+                    fork.display()
+                ),
+            );
+            let backend = Arc::new(test_backend(binary, temp.path()));
             let id = Uuid::new_v4();
             let source_lock = Arc::new(Mutex::new(()));
             let guard = Arc::new(source_lock.clone().lock_owned().await);
+            let receipt = temp.path().join(format!("{id}.recovery.json"));
+            if outcome == "legacy" {
+                std::fs::write(&receipt, b"existing allocation receipt").unwrap();
+            }
             let target = RestoreTarget::Fork {
+                new_allocation: outcome != "legacy",
                 id,
                 name: "alias-test".into(),
                 vcpu_count: 1,
@@ -1753,7 +1885,12 @@ mod tests {
                     .unwrap();
             let mut request = vec![0; 4096];
             let n = peer.read(&mut request).await.unwrap();
-            assert!(String::from_utf8_lossy(&request[..n]).contains("/snapshot/load"));
+            let load = String::from_utf8_lossy(&request[..n]);
+            assert!(load.contains("/snapshot/load"));
+            assert!(
+                load.contains(r#""resume_vm":false"#),
+                "fork must load paused"
+            );
             assert_eq!(std::fs::read_link(&source).unwrap(), fork);
             assert!(source_lock.try_lock().is_err());
             match outcome {
@@ -1767,17 +1904,72 @@ mod tests {
                         .unwrap();
                     assert!(task.await.unwrap().is_err());
                 }
-                "success" => {
+                "reject-drive" | "reject-resume" | "legacy" | "success" => {
                     peer.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let (mut drive, _) =
+                        tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                            .await
+                            .expect("missing private root disk binding request")
+                            .unwrap();
+                    let n = drive.read(&mut request).await.unwrap();
+                    let binding = String::from_utf8_lossy(&request[..n]);
+                    assert!(binding.starts_with("PATCH /drives/rootfs "));
+                    assert!(binding.contains(&format!(r#""path_on_host":"{}""#, fork.display())));
+                    if outcome == "reject-drive" {
+                        drive
+                            .write_all(b"HTTP/1.1 400 Error\r\nContent-Length: 0\r\n\r\n")
+                            .await
+                            .unwrap();
+                        assert!(task.await.unwrap().is_err());
+                        assert!(source_lock.try_lock().is_err());
+                        backend.destroy_vm(id).await.unwrap();
+                        assert_eq!(std::fs::read(&source).unwrap(), b"original source");
+                        assert!(source_lock.try_lock().is_ok());
+                        continue;
+                    }
+                    drive
+                        .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let (mut resume, _) =
+                        tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                            .await
+                            .expect("missing vCPU resume request")
+                            .unwrap();
+                    let n = resume.read(&mut request).await.unwrap();
+                    let resume_request = String::from_utf8_lossy(&request[..n]);
+                    assert!(resume_request.starts_with("PATCH /vm "));
+                    assert!(resume_request.contains(r#""state":"Resumed""#));
+                    assert_eq!(std::fs::read(&source).unwrap(), b"original source");
+                    if outcome == "reject-resume" {
+                        resume
+                            .write_all(b"HTTP/1.1 400 Error\r\nContent-Length: 0\r\n\r\n")
+                            .await
+                            .unwrap();
+                        assert!(task.await.unwrap().is_err());
+                        assert_eq!(backend.vm_info(id).await.unwrap().state, VmState::Failed);
+                        backend.destroy_vm(id).await.unwrap();
+                        continue;
+                    }
+                    resume
+                        .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
                         .await
                         .unwrap();
                     assert_eq!(task.await.unwrap().unwrap().state, VmState::Running);
                     assert_eq!(std::fs::read(&source).unwrap(), b"original source");
                     assert!(source_lock.try_lock().is_ok());
+                    if outcome == "legacy" {
+                        assert_eq!(
+                            std::fs::read(receipt).unwrap(),
+                            b"existing allocation receipt"
+                        );
+                    }
                 }
                 _ => unreachable!(),
             }
-            if outcome != "success" {
+            if !matches!(outcome, "success" | "legacy") {
                 assert!(
                     backend
                         .instances

@@ -568,6 +568,8 @@ pub enum RestoreTarget {
         vcpu_count: u32,
         mem_size_mib: u32,
         vsock_cid: u32,
+        /// Expected private disk for a checkpoint of a fork. Verify before running vCPUs.
+        private_rootfs: Option<PathBuf>,
     },
     /// Bring up a fork: a new VM restored from a source's snapshot.
     ///
@@ -575,11 +577,15 @@ pub enum RestoreTarget {
     /// `/snapshot/load` only overrides the network. So the fork is bound to its
     /// own host TAP via a network override, while the embedded source rootfs path
     /// is temporarily aliased to the fork's reflink clone for the duration of the
-    /// load (then undone) so the fork runs on its own writable disk. The source's
+    /// paused load. The drive is rebound to the private path before the alias is
+    /// removed and vCPUs resume. The source's
     /// memory file is mapped copy-on-write, so restoring from it does not disturb
     /// the (still-suspended) source.
     Fork {
-        /// New VM id for the fork.
+        /// True while creating a new generation; an in-place legacy resume already
+        /// has a durable VM record and keeps its original allocation receipt.
+        new_allocation: bool,
+        /// VM id for the fork.
         id: Uuid,
         /// New VM name.
         name: String,
@@ -749,6 +755,20 @@ pub trait VmmBackend: Send + Sync {
         async {
             Err(VmmError::Unsupported(
                 "snapshot_vm not supported by this backend".into(),
+            ))
+        }
+    }
+
+    /// Verify the paused fork still holds its private disk and persist that disk's
+    /// permanent path in the device before taking a full-state checkpoint.
+    fn bind_fork_rootfs(
+        &self,
+        _id: Uuid,
+        _rootfs: &std::path::Path,
+    ) -> impl std::future::Future<Output = Result<(), VmmError>> + Send {
+        async {
+            Err(VmmError::Unsupported(
+                "fork disk binding is unavailable".into(),
             ))
         }
     }

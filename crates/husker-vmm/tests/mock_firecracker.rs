@@ -498,6 +498,7 @@ async fn restore_failure_and_cancellation_retain_child_until_cleanup_retry() {
                         vcpu_count: 1,
                         mem_size_mib: 128,
                         vsock_cid: 3,
+                        private_rootfs: None,
                     },
                 )
                 .await
@@ -546,6 +547,7 @@ async fn restore_failure_and_cancellation_retain_child_until_cleanup_retry() {
                         vcpu_count: 1,
                         mem_size_mib: 128,
                         vsock_cid: 4,
+                        private_rootfs: None,
                     }
                 )
                 .await

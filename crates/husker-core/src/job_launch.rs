@@ -199,9 +199,9 @@ pub async fn stage_and_launch_job<S: AsyncRead + AsyncWrite + Unpin>(
     result
 }
 
-impl<B: husker_vmm::VmmBackend> crate::HuskerCore<B> {
+impl<B: husker_vmm::VmmBackend + 'static> crate::HuskerCore<B> {
     pub async fn launch_prepared_job(
-        &self,
+        self: &std::sync::Arc<Self>,
         id: Uuid,
         source: &FrozenBundle,
         acceptance: &FrozenBundle,

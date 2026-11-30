@@ -105,6 +105,15 @@ impl<B: VmmBackend> HuskerCore<B> {
         }
 
         self.require_reconciled_fork_source(&source)?;
+        if source.forked_from.is_some() {
+            let paths = SnapshotPaths::in_dir(self.suspend_slot_dir(source.id));
+            let manifest = crate::suspend::read_suspend_manifest(&paths).await?;
+            if !crate::suspend::checkpoint_binds_fork(source.id, &manifest)? {
+                return Err(CoreError::InvalidArgument(
+                    "resume and suspend the legacy fork before using it as a fork source".into(),
+                ));
+            }
+        }
         // Validate security state before allocating or restoring any resources.
         if let Some(serialized) = source.egress_policy.as_deref() {
             crate::egress::parse_persisted_rules(serialized)?;
@@ -217,6 +226,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             .restore_vm(
                 &src_snapshot,
                 RestoreTarget::Fork {
+                    new_allocation: true,
                     id: fork_id,
                     name: fork_name.into(),
                     vcpu_count: source.vcpu_count,

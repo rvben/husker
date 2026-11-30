@@ -9,12 +9,12 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin:${PATH:-/usr/bin:/bi
 #   * create a VM from the default images and wait for its agent
 #   * suspend it (full-state snapshot, memory freed)
 #   * fork the suspended VM -> a new RUNNING VM with a FRESH network identity
-#     (distinct guest IP and vsock CID), its agent reachable on the re-homed NIC
-#   * the source stays suspended (source and fork coexist)
+#     (distinct guest IP and host-side CID), its agent reachable on the re-homed NIC
+#   * parent deletion and repeated restores preserve child and grandchild data
 #
 # Exercises FC snapshot -> CoW reflink clone -> `/snapshot/load` with
 # `network_overrides` -> live netlink reconfigure, which mock-based unit tests
-# cannot reach. Requires Linux with KVM, Firecracker >= 1.12.0, and TAP
+# cannot reach. Requires Linux with KVM, Firecracker >= 1.16.0, and TAP
 # privileges (run as root). Kernel/rootfs/initramfs are fetched from the latest
 # images-* release unless HUSKER_E2E_KERNEL/ROOTFS/INITRD point at local files.
 #
@@ -33,6 +33,7 @@ BRIDGE="huskersfe2e"
 CID_BASE=200
 SRC="sfe2e-src-$$"
 CHILD="sfe2e-child-$$"
+GRANDCHILD="sfe2e-grandchild-$$"
 
 log() { echo "[suspend-fork-e2e] $*"; }
 
@@ -51,7 +52,10 @@ reset_net() {
 }
 
 cleanup() {
+  local status=$?
+  if (( status )); then tail -n 40 "${LOG}" >&2; fi
   if [[ -n "${PID}" ]]; then
+    for vm in "${GRANDCHILD}" "${CHILD}" "${SRC}"; do C destroy "${vm}" --yes >/dev/null 2>&1 || true; done
     # SIGTERM -> the daemon drains VMs and tears down its own bridge + NAT.
     kill "${PID}" 2>/dev/null || true
     wait "${PID}" 2>/dev/null || true
@@ -90,31 +94,33 @@ H="${TARGET_DIR}/debug/husker"
 #    so it never collides with any production daemon on this host.
 # Defensively clear anything a prior aborted run left behind so reruns start clean.
 reset_net
+touch "${WORK}/config.toml"
 log "starting isolated daemon on ${BASE} (bridge ${BRIDGE})"
 # The isolated e2e daemon does no resource enforcement; disable it so it does not
 # fail cgroup setup inside the CI runner's service scope (which has no io
 # controller delegated: "cgroup.subtree_control: Device or resource busy").
 HUSKER_RESOURCE_LIMITS=0 \
 HUSKER_DATA_DIR="${DATA_DIR}" \
+  HUSKER_STATE_DIR="${DATA_DIR}" \
   HUSKER_DEFAULT_KERNEL="${KERNEL}" \
   HUSKER_BRIDGE_NAME="${BRIDGE}" \
   HUSKER_BRIDGE_SUBNET="172.31.0.0/24" \
   HUSKER_CID_BASE="${CID_BASE}" \
   RUST_LOG="${RUST_LOG:-husker=info,husker_api=info}" \
-  "${H}" daemon --listen "127.0.0.1:${PORT}" >"${LOG}" 2>&1 &
+  "${H}" --config "${WORK}/config.toml" daemon --listen "127.0.0.1:${PORT}" >"${LOG}" 2>&1 &
 PID=$!
 for _ in {1..50}; do curl -fsS "${BASE}/v1/health" >/dev/null 2>&1 && break; sleep 0.2; done
 curl -fsS "${BASE}/v1/health" >/dev/null || { echo "daemon did not become healthy" >&2; cat "${LOG}" >&2; exit 1; }
 
-C() { "${H}" --api-url "${BASE}" "$@"; }
-api() { curl -fsS "${BASE}$1" "${@:2}"; }
+C() { "${H}" --config "${WORK}/config.toml" --api-url "${BASE}" "$@"; }
+api() { curl --fail-with-body -sS "${BASE}$1" "${@:2}"; }
 
 # 4. Create the source VM and wait for the agent.
 log "creating source VM ${SRC}"
 init_arg=(); [[ -n "${INITRD}" ]] && init_arg=(--initrd "${INITRD}")
 C run --name "${SRC}" "${ROOTFS}" --kernel "${KERNEL}" "${init_arg[@]}" --cpus 1 --memory 512 >/dev/null
 ready=0
-for _ in {1..60}; do C exec "${SRC}" -- true >/dev/null 2>&1 && { ready=1; break; }; sleep 0.5; done
+for _ in {1..60}; do C exec "${SRC}" -- /bin/sh -c true >/dev/null 2>&1 && { ready=1; break; }; sleep 0.5; done
 [[ "${ready}" == 1 ]] || { echo "source agent not reachable" >&2; C logs "${SRC}" --source serial -n 100 >&2 || true; exit 1; }
 
 src_json="$(api "/v1/vms/${SRC}")"
@@ -142,16 +148,41 @@ log "fork up with fresh identity: ip=${FORK_IP} cid=${FORK_CID}"
 
 # 7. The fork is a live, reachable guest whose eth0 carries its fresh IP.
 fready=0
-for _ in {1..60}; do C exec "${CHILD}" -- true >/dev/null 2>&1 && { fready=1; break; }; sleep 0.5; done
+for _ in {1..60}; do C exec "${CHILD}" -- /bin/sh -c true >/dev/null 2>&1 && { fready=1; break; }; sleep 0.5; done
 [[ "${fready}" == 1 ]] || { echo "fork agent not reachable" >&2; C logs "${CHILD}" --source serial -n 100 >&2 || true; exit 1; }
-C exec "${CHILD}" -- sh -c "ip -4 addr show eth0 | grep -qw ${FORK_IP}" >/dev/null \
+C exec "${CHILD}" -- /bin/sh -c "ip -4 addr show eth0 | grep -qw ${FORK_IP}" >/dev/null \
   || { echo "fork eth0 does not carry its fresh IP ${FORK_IP}" >&2; exit 1; }
 
 # 8. Source and fork coexist: the source stays suspended.
 state="$(api "/v1/vms/${SRC}" | json_str state)"
 [[ "${state}" == suspended ]] || { echo "source must stay suspended after fork (got ${state})" >&2; exit 1; }
 
-# 9. Cleanup.
-C destroy "${CHILD}" --yes >/dev/null 2>&1 || true
-C destroy "${SRC}" --yes >/dev/null 2>&1 || true
-log "PASS: suspend + fork with a fresh network identity verified on real Firecracker"
+# A tmpfs value follows memory. A separate root disk value must survive cache eviction.
+write_values() {
+  C exec "$1" -- /bin/sh -ec 'printf "%s" "$1" > /fork-memory/value; printf "%s" "$1" > /fork-disk; sync' sh "$2" >/dev/null
+}
+check_values() {
+  C exec "$1" -- /bin/sh -ec 'sync; echo 3 > /proc/sys/vm/drop_caches; test "$(cat /fork-memory/value)" = "$1"; test "$(cat /fork-disk)" = "$1"' sh "$2" >/dev/null
+}
+
+C exec "${CHILD}" -- /bin/sh -ec 'mkdir /fork-memory && mount -t tmpfs tmpfs /fork-memory' >/dev/null
+write_values "${CHILD}" child
+C suspend "${CHILD}"
+C destroy "${SRC}" --yes
+for _ in 1 2; do
+  C resume "${CHILD}"
+  check_values "${CHILD}" child
+  C suspend "${CHILD}"
+done
+
+C fork "${CHILD}" "${GRANDCHILD}"
+check_values "${GRANDCHILD}" child
+write_values "${GRANDCHILD}" grandchild
+C suspend "${GRANDCHILD}"
+C resume "${CHILD}"
+check_values "${CHILD}" child
+C destroy "${CHILD}" --yes
+C resume "${GRANDCHILD}"
+check_values "${GRANDCHILD}" grandchild
+C destroy "${GRANDCHILD}" --yes
+log "PASS: forks and nested forks retain independent memory and root disk after source deletion"

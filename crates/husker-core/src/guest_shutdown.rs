@@ -60,7 +60,7 @@ impl<B: VmmBackend> HuskerCore<B> {
     pub(crate) async fn shut_down_guest(&self, record: &VmRecord) {
         let name = record.name.as_str();
         if record.state == VmLifecycleState::Paused
-            && let Err(error) = self.vmm.resume_vm(record.id).await
+            && let Err(error) = self.resume_paused_guest(record).await
         {
             debug!(%name, %error, "could not resume the paused guest for its shutdown");
             return;

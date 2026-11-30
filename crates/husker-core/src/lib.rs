@@ -3440,6 +3440,7 @@ mod tests {
                 vcpu_count,
                 mem_size_mib,
                 vsock_cid,
+                ..
             } = target
             else {
                 return Err(husker_vmm::VmmError::Unsupported(
@@ -3803,6 +3804,7 @@ mod tests {
     #[tokio::test]
     async fn agent_connect_resumes_suspended_auto_resume_vm() {
         let (core, tmp) = resume_mock_core(false).await;
+        let core = Arc::new(core);
         let mut rec = sample_vm_record("aw");
         rec.state = VmLifecycleState::Suspended;
         rec.vmm = BackendKind::Firecracker;
@@ -4324,6 +4326,7 @@ mod tests {
     #[tokio::test]
     async fn factory_launch_waits_for_guest_bind_within_the_original_deadline() {
         let (core, _tmp) = resume_mock_core(true).await;
+        let core = Arc::new(core);
         let rec = sample_vm_record("factory-boot-wait");
         core.state.insert_vm(&rec).unwrap();
         let deadline =

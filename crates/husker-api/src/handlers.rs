@@ -64,7 +64,7 @@ pub fn resolve_exec_connect_timeout(requested: Option<u64>, boot_kind: BootKind)
 /// slow-booting guest exactly as `exec` does, and a client has the same
 /// override on each of them.
 pub(crate) async fn agent_connection<B: VmmBackend + 'static>(
-    core: &HuskerCore<B>,
+    core: &SharedCore<B>,
     name: &str,
     requested_timeout: Option<u64>,
 ) -> Result<husker_core::AgentConnection<B::VsockStream>, Failure> {
@@ -1480,7 +1480,7 @@ pub(crate) async fn exec_vm<B: VmmBackend + 'static>(
     // Race-tolerant connect: exec callers often hit the agent within a second
     // or two of VM boot, before the guest has bound vsock port 52. A short
     // retry window eliminates the need for client-side polling.
-    let mut conn = agent_connection(core.as_ref(), &name, req.connect_timeout_secs).await?;
+    let mut conn = agent_connection(&core, &name, req.connect_timeout_secs).await?;
     let args: Vec<&str> = req.args.iter().map(String::as_str).collect();
     let env: Vec<(&str, &str)> = resolved_env
         .iter()
@@ -1648,7 +1648,7 @@ async fn exec_ws_session<B: VmmBackend + 'static>(
     name: String,
     mut ws: WebSocket,
 ) {
-    match run_exec_ws(core.as_ref(), &policy, &name, &mut ws).await {
+    match run_exec_ws(&core, &policy, &name, &mut ws).await {
         ExecWsEnd::Exited(exit_code) => {
             metrics().exec_total.fetch_add(1, Ordering::Relaxed);
             info!(audit = "exec_stream_result", vm = %name, exit_code);
@@ -1667,7 +1667,7 @@ async fn exec_ws_session<B: VmmBackend + 'static>(
 /// after which an agent that never answers ends the session with
 /// `exec_timeout` instead of holding the socket open.
 async fn run_exec_ws<B: VmmBackend + 'static>(
-    core: &HuskerCore<B>,
+    core: &SharedCore<B>,
     policy: &ApiPolicy,
     name: &str,
     ws: &mut WebSocket,
@@ -1909,7 +1909,7 @@ pub(crate) async fn read_file_handler<B: VmmBackend + 'static>(
         ));
     }
     info!(audit = "read_file_request", vm = %name, path = %req.path);
-    let mut conn = agent_connection(core.as_ref(), &name, req.connect_timeout_secs).await?;
+    let mut conn = agent_connection(&core, &name, req.connect_timeout_secs).await?;
     // The limit bounds one response, so the guest is asked for one byte past
     // it and no more: an oversized file then costs a single extra byte to
     // detect instead of a transfer up to the agent's own ceiling that is
@@ -2044,7 +2044,7 @@ pub(crate) async fn write_file_handler<B: VmmBackend + 'static>(
             ),
         ));
     }
-    let mut conn = agent_connection(core.as_ref(), &name, req.connect_timeout_secs).await?;
+    let mut conn = agent_connection(&core, &name, req.connect_timeout_secs).await?;
     let bytes_written = conn
         .write_file(&req.path, &data, req.mode, req.append)
         .await
@@ -2153,7 +2153,7 @@ async fn shell_ws_session<B: VmmBackend + 'static>(
 
     // Connect to the guest agent via bounded readiness wait so an interactive
     // shell opened immediately after VM creation does not race the agent bind.
-    let mut conn = match agent_connection(core.as_ref(), &name, connect_timeout_secs).await {
+    let mut conn = match agent_connection(&core, &name, connect_timeout_secs).await {
         Ok(conn) => conn,
         Err(failure) => {
             let _ = send_ws_output(&mut ws, &WsShellOutput::failure(failure)).await;
@@ -2305,7 +2305,7 @@ pub(crate) async fn get_guest_info<B: VmmBackend + 'static>(
     State(core): State<SharedCore<B>>,
     Path(name): Path<String>,
 ) -> Result<Json<GuestInfoResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let mut conn = agent_connection(core.as_ref(), &name, None).await?;
+    let mut conn = agent_connection(&core, &name, None).await?;
     let info = conn.guest_info().await.map_err(|e| map_error(e.into()))?;
     Ok(Json(GuestInfoResponse {
         ipv4: info.ipv4,

@@ -291,11 +291,11 @@ async fn collect_inner<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(store.finish_job(job.id, state, collection, &json)?)
 }
 
-impl<B: husker_vmm::VmmBackend> crate::HuskerCore<B> {
+impl<B: husker_vmm::VmmBackend + 'static> crate::HuskerCore<B> {
     /// Capture live logs under the VM-name lock, bounded to a short observation.
     /// The absolute deadline remains independent of observed activity.
     pub async fn capture_job_output(
-        &self,
+        self: &std::sync::Arc<Self>,
         id: Uuid,
     ) -> Result<husker_agent_proto::SessionInfo, JobCollectionError> {
         let job = self.state.get_job(id)?;
@@ -336,7 +336,10 @@ impl<B: husker_vmm::VmmBackend> crate::HuskerCore<B> {
         })?
     }
 
-    pub async fn collect_job_evidence(&self, id: Uuid) -> Result<JobRecord, JobCollectionError> {
+    pub async fn collect_job_evidence(
+        self: &std::sync::Arc<Self>,
+        id: Uuid,
+    ) -> Result<JobRecord, JobCollectionError> {
         let job = self.state.get_job(id)?;
         if job.state.terminal() {
             return Ok(job);

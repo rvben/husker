@@ -294,6 +294,15 @@ impl VmmBackend for LinuxDispatchBackend {
         }
     }
 
+    async fn bind_fork_rootfs(&self, id: Uuid, rootfs: &std::path::Path) -> Result<(), VmmError> {
+        match self.kind_of(id).await? {
+            VmmKind::Firecracker => self.firecracker.bind_fork_rootfs(id, rootfs).await,
+            VmmKind::Qemu => Err(VmmError::Unsupported(
+                "QEMU does not support VM forks".into(),
+            )),
+        }
+    }
+
     async fn restore_vm(
         &self,
         src: &SnapshotPaths,
@@ -574,6 +583,7 @@ mod tests {
             vcpu_count: 1,
             mem_size_mib: 128,
             vsock_cid: 3,
+            private_rootfs: None,
         };
         assert!(be.restore_vm(&src, target).await.is_err());
         assert_eq!(be.kind_of(id).await.unwrap(), VmmKind::Firecracker);

@@ -159,9 +159,12 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// lifetime, so the VM stays pinned active for as long as the connection
     /// is held.
     pub async fn agent_connect(
-        &self,
+        self: &Arc<Self>,
         name: &str,
-    ) -> Result<AgentConnection<B::VsockStream>, CoreError> {
+    ) -> Result<AgentConnection<B::VsockStream>, CoreError>
+    where
+        B: 'static,
+    {
         let record = self.lookup_vm(name)?;
         if record.state == VmLifecycleState::Suspended {
             if record.auto_resume {
@@ -221,10 +224,13 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// CONNECT rejected, agent not responding). State errors (VM destroyed or
     /// stopped) fail immediately.
     pub async fn agent_connect_ready(
-        &self,
+        self: &Arc<Self>,
         name: &str,
         timeout: std::time::Duration,
-    ) -> Result<AgentConnection<B::VsockStream>, CoreError> {
+    ) -> Result<AgentConnection<B::VsockStream>, CoreError>
+    where
+        B: 'static,
+    {
         // Resolve the VM and mint a session guard up front, held for the
         // entire wait. `agent_connect` only attaches its own guard once a
         // connection actually succeeds, so without this the VM would
@@ -326,7 +332,10 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// ping once with a short timeout. `Ok(true)` if the agent ponged, `Ok(false)`
     /// if not yet reachable (or timed out), and `Err` for state errors (VM
     /// stopped/destroyed) so callers can distinguish "not up yet" from "gone".
-    pub async fn probe_ready(&self, name: &str) -> Result<bool, CoreError> {
+    pub async fn probe_ready(self: &Arc<Self>, name: &str) -> Result<bool, CoreError>
+    where
+        B: 'static,
+    {
         let attempt = tokio::time::timeout(AGENT_PING_ATTEMPT_TIMEOUT, async {
             let mut conn = self.agent_connect(name).await?;
             conn.ping().await?;
@@ -348,10 +357,13 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// `/tmp/husker-userdata.sh`, executes it via `sh`, and updates
     /// `userdata_status` to `completed` or `failed`.
     async fn execute_claimed_userdata(
-        &self,
+        self: &Arc<Self>,
         record: VmRecord,
         script: String,
-    ) -> Result<(), CoreError> {
+    ) -> Result<(), CoreError>
+    where
+        B: 'static,
+    {
         let name = record.name.as_str();
         let mut run_guard = UserdataRunGuard::new(&self.state, record.id);
         let result: Result<(), CoreError> = async {

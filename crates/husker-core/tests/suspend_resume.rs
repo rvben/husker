@@ -22,6 +22,7 @@ struct Calls {
     paused: Vec<Uuid>,
     snapshot: Vec<Uuid>,
     restore: Vec<Uuid>,
+    legacy_disks: Vec<(std::path::PathBuf, std::path::PathBuf)>,
     destroyed: Vec<Uuid>,
 }
 
@@ -29,6 +30,7 @@ struct RecordingVmm {
     vms: Mutex<HashMap<Uuid, VmInfo>>,
     calls: Mutex<Calls>,
     snapshot_gate: Mutex<Option<Arc<SnapshotGate>>>,
+    restore_gate: Mutex<Option<Arc<SnapshotGate>>>,
     /// When set, `snapshot_vm` returns an error, to exercise capture-failure
     /// rollback in suspend.
     fail_snapshot: std::sync::atomic::AtomicBool,
@@ -49,6 +51,7 @@ impl RecordingVmm {
             vms: Mutex::new(HashMap::new()),
             calls: Mutex::new(Calls::default()),
             snapshot_gate: Mutex::new(None),
+            restore_gate: Mutex::new(None),
             fail_snapshot: std::sync::atomic::AtomicBool::new(false),
             fail_restore: std::sync::atomic::AtomicBool::new(false),
         })
@@ -186,6 +189,14 @@ impl VmmBackend for SharedRecordingVmm {
         Ok(())
     }
 
+    async fn bind_fork_rootfs(&self, id: Uuid, rootfs: &std::path::Path) -> Result<(), VmmError> {
+        assert_eq!(self.vm_info(id).await?.state, VmState::Paused);
+        if !rootfs.is_file() {
+            return Err(VmmError::InvalidConfig("missing private root disk".into()));
+        }
+        Ok(())
+    }
+
     async fn snapshot_vm(&self, id: Uuid, dst: &SnapshotPaths) -> Result<SnapshotMeta, VmmError> {
         self.0.calls.lock().unwrap().snapshot.push(id);
         let gate = { self.0.snapshot_gate.lock().unwrap().take() };
@@ -218,12 +229,32 @@ impl VmmBackend for SharedRecordingVmm {
             src.memory.exists(),
             "restore must see the captured memory file"
         );
+        let gate = self.0.restore_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+        if let RestoreTarget::Fork {
+            new_allocation: false,
+            source_rootfs,
+            fork_rootfs,
+            ..
+        } = &target
+        {
+            self.0
+                .calls
+                .lock()
+                .unwrap()
+                .legacy_disks
+                .push((source_rootfs.clone(), fork_rootfs.clone()));
+        }
         let (RestoreTarget::Resume {
             id,
             name,
             vcpu_count,
             mem_size_mib,
             vsock_cid,
+            ..
         }
         | RestoreTarget::Fork {
             id,
@@ -302,10 +333,23 @@ fn core_with_running_vm_backend(
     Uuid,
     tempfile::TempDir,
 ) {
+    core_with_lineage(name, vmm_kind, None)
+}
+
+fn core_with_lineage(
+    name: &str,
+    vmm_kind: &str,
+    forked_from: Option<Uuid>,
+) -> (
+    Arc<HuskerCore<SharedRecordingVmm>>,
+    Arc<RecordingVmm>,
+    Uuid,
+    tempfile::TempDir,
+) {
     let tmp = tempfile::tempdir().unwrap();
     let inner = RecordingVmm::new();
     let vmm = SharedRecordingVmm(Arc::clone(&inner));
-    let state_store = husker_state::StateStore::open_memory().unwrap();
+    let state_store = husker_state::StateStore::open(&tmp.path().join("test.db")).unwrap();
     let storage = husker_storage::StorageConfig {
         data_dir: tmp.path().to_path_buf(),
         state_dir: tmp.path().to_path_buf(),
@@ -345,7 +389,7 @@ fn core_with_running_vm_backend(
         idle_timeout_secs: None,
         suspend_ttl_secs: None,
         auto_resume: true,
-        forked_from: None,
+        forked_from,
     };
     state_store.insert_vm(&record).unwrap();
 
@@ -496,6 +540,115 @@ fn write_valid_suspend_slot(data_dir: &std::path::Path, id: Uuid) {
         .unwrap(),
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn legacy_resume_uses_the_original_generation_then_survives_parent_deletion() {
+    let parent_id = Uuid::new_v4();
+    let (core, vmm, id, tmp) = core_with_lineage("child", "firecracker", Some(parent_id));
+    let store = husker_state::StateStore::open(&tmp.path().join("test.db")).unwrap();
+    let mut parent = core.get_vm("child").unwrap();
+    parent.id = parent_id;
+    parent.name = "parent".into();
+    parent.forked_from = None;
+    parent.vsock_cid += 1;
+    parent.tap_device = Some("tap-parent".into());
+    parent.state = VmLifecycleState::Suspended;
+    store.insert_vm(&parent).unwrap();
+    let private_disk = tmp.path().join("vms/child/rootfs.ext4");
+    let source_disk = tmp.path().join("vms/parent/rootfs.ext4");
+    std::fs::create_dir_all(private_disk.parent().unwrap()).unwrap();
+    std::fs::write(&private_disk, b"child").unwrap();
+    core.suspend_vm("child").await.unwrap();
+    write_valid_suspend_slot(tmp.path(), id);
+    #[cfg(feature = "linux-net")]
+    assert!(
+        core.fork_vm("child", "grandchild")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("resume and suspend")
+    );
+    core.resume_vm("child").await.unwrap();
+    assert_eq!(
+        vmm.calls.lock().unwrap().legacy_disks,
+        [(source_disk, private_disk)]
+    );
+    core.suspend_vm("child").await.unwrap();
+    core.destroy_vm("parent").await.unwrap();
+    core.resume_vm("child").await.unwrap();
+    assert_eq!(vmm.calls.lock().unwrap().legacy_disks.len(), 1);
+    assert_eq!(core.get_vm("child").unwrap().forked_from, Some(parent_id));
+}
+
+#[tokio::test]
+async fn cancelled_resume_finishes_before_another_request_can_restore_the_same_child() {
+    let (core, vmm, id, tmp) = core_with_lineage("child", "firecracker", Some(Uuid::new_v4()));
+    let disk = tmp.path().join("vms/child/rootfs.ext4");
+    std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    std::fs::write(&disk, b"child").unwrap();
+    core.suspend_vm("child").await.unwrap();
+    let gate = Arc::new(SnapshotGate::default());
+    *vmm.restore_gate.lock().unwrap() = Some(gate.clone());
+    let caller = core.clone();
+    let request = tokio::spawn(async move { caller.resume_vm("child").await });
+    gate.entered.notified().await;
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    gate.release.notify_one();
+    assert!(
+        !core.resume_vm("child").await.unwrap(),
+        "first restore must finish"
+    );
+    assert_eq!(vmm.calls.lock().unwrap().restore, [id]);
+    assert_eq!(vm_state(&core, id), "running");
+}
+
+#[tokio::test]
+async fn fork_checkpoint_requires_its_private_disk_and_preserves_unverifiable_slots() {
+    let parent_id = Uuid::new_v4();
+    let (core, vmm, id, tmp) = core_with_lineage("child", "firecracker", Some(parent_id));
+    let disk = tmp.path().join("vms/child/rootfs.ext4");
+    let paths = SnapshotPaths::in_dir(tmp.path().join("suspend").join(id.to_string()));
+    let error = core.suspend_vm("child").await.unwrap_err();
+    assert!(error.to_string().contains("missing private root disk"));
+    assert_eq!(vmm.vms.lock().unwrap()[&id].state, VmState::Paused);
+    assert_eq!(vm_state(&core, id), "paused");
+    assert!(core.resume_vm("child").await.is_err());
+    assert_eq!(vmm.vms.lock().unwrap()[&id].state, VmState::Paused);
+    assert!(vmm.calls.lock().unwrap().snapshot.is_empty());
+    assert!(!paths.manifest.exists());
+
+    std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    std::fs::write(&disk, b"child's disk").unwrap();
+    core.resume_vm("child").await.unwrap();
+    core.suspend_vm("child").await.unwrap();
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&paths.manifest).unwrap()).unwrap();
+    assert_eq!(manifest["fork_rootfs_owner"], serde_json::json!(id));
+    for owner in [
+        Some(serde_json::json!(parent_id)),
+        Some(serde_json::Value::Null),
+        None,
+    ] {
+        let message = if let Some(owner) = owner {
+            manifest["fork_rootfs_owner"] = owner;
+            "owner does not match"
+        } else {
+            manifest
+                .as_object_mut()
+                .unwrap()
+                .remove("fork_rootfs_owner");
+            "requires original source"
+        };
+        std::fs::write(&paths.manifest, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let error = core.resume_vm("child").await.unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        assert!(vmm.calls.lock().unwrap().restore.is_empty());
+        assert_eq!(vm_state(&core, id), "suspended");
+        assert!(paths.memory.exists() && paths.vmstate.exists());
+        assert_eq!(std::fs::read(&disk).unwrap(), b"child's disk");
+    }
 }
 
 #[tokio::test]

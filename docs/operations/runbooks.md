@@ -153,3 +153,23 @@
 - Never delete `rootfs.ext4.fork-src-bak` to clear the error. That lifts the
   block while `rootfs.ext4` still points at the fork's disk, and the source VM
   then boots and writes the fork's clone.
+
+## 12. Resuming a legacy Firecracker fork
+
+A fork checkpoint created before Husker recorded the private root disk may
+still name its source VM's disk. Keep the original source until you resume
+the child and suspend it once with the updated daemon. A successful suspend
+records the child's disk ownership. The child can then resume and serve as a
+fork source after the original VM is deleted.
+
+If Husker reports that the source is busy, retry after its operation finishes.
+If it reports a missing source, restore the matching VM and disk from backup.
+Reusing the name creates a different VM identity. For an unverifiable nested
+checkpoint or an unavailable backup, keep the suspend slot and recover files
+from a read-only copy of the child's private disk at
+`<data_dir>/vms/<child>/rootfs.ext4`.
+
+If a running fork fails to verify its private disk during suspend, Husker leaves
+it paused. Preserve the child's disk and the original source disk before
+investigating which file received writes. Compare read-only copies with a
+known-good backup. Resume verifies the private disk again before starting vCPUs.
