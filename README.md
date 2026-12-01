@@ -170,10 +170,14 @@ husker pool create db /images/postgres.ext4 --ready-timeout 30 --ready-command p
 ```
 
 Husker waits for exit zero before capturing the template and again before
-returning each restored member. Supply a repeatable, side-effect-free command.
-The deadline applies separately to each check (1 to 300 seconds, default 30).
-The daemon's command policy applies at creation and checkout. A failed check
-rolls back that operation. Existing pools use guest-agent readiness.
+returning each restored member. The command therefore runs once at creation and
+once per checkout, so it must be idempotent, side-effect free and quick: a
+command that starts a service or blocks fails every checkout. The deadline
+applies separately to each check (1 to 300 seconds, default 30), but a checkout
+never waits longer than 30 seconds; it then fails with `pool_not_ready` and the
+member is rolled back. The daemon's command policy applies at creation and
+checkout. A failed check rolls back that operation. Existing pools use
+guest-agent readiness.
 
 Concurrent checkouts each get their own IP, vsock CID and private rootfs.
 Husker uses copy-on-write when the host filesystem supports it.

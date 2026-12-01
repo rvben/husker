@@ -196,12 +196,17 @@ impl<B: VmmBackend> HuskerCore<B> {
         };
         match timeout_at(deadline, poll).await {
             Ok(result) => result,
-            Err(_) => Err(last_failure.unwrap_or_else(|| {
-                CoreError::PoolNotReady(format!(
+            Err(_) => Err(match last_failure {
+                Some(error @ CoreError::PoolNotReady(_)) => error,
+                Some(error) => CoreError::PoolNotReady(format!(
+                    "deadline of {}s elapsed, last error: {error}",
+                    check.timeout_secs
+                )),
+                None => CoreError::PoolNotReady(format!(
                     "deadline of {}s elapsed waiting for a guest response",
                     check.timeout_secs
-                ))
-            })),
+                )),
+            }),
         }
     }
 

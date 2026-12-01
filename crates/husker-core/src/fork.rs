@@ -288,7 +288,9 @@ impl<B: VmmBackend> HuskerCore<B> {
             .await?;
 
         if let Some(check) = readiness {
-            self.wait_pool_workload(fork_id, check).await?;
+            self.wait_pool_workload(fork_id, &checkout_readiness(check))
+                .await
+                .map_err(explain_checkout_not_ready)?;
         }
 
         // Persist the fork as a running VM.
@@ -465,6 +467,36 @@ impl<B: VmmBackend> HuskerCore<B> {
     }
 }
 
+/// Longest a pool's readiness command may run on a checkout. The template
+/// already passed its check, so a restored member needs only a moment to
+/// answer again. A command that cannot, such as one that is not idempotent,
+/// must fail the checkout promptly rather than hold it for the template-time
+/// deadline of up to 300 seconds.
+const CHECKOUT_READINESS_MAX_SECS: u32 = 30;
+
+/// The readiness check as it applies to a checkout: the pool's own deadline,
+/// capped at [`CHECKOUT_READINESS_MAX_SECS`].
+#[cfg(any(feature = "linux-net", test))]
+fn checkout_readiness(check: &PoolReadiness) -> PoolReadiness {
+    PoolReadiness {
+        argv: check.argv.clone(),
+        timeout_secs: check.timeout_secs.min(CHECKOUT_READINESS_MAX_SECS),
+    }
+}
+
+/// Say why a checkout failed its readiness check and what the command must be.
+#[cfg(any(feature = "linux-net", test))]
+fn explain_checkout_not_ready(error: CoreError) -> CoreError {
+    match error {
+        CoreError::PoolNotReady(detail) => CoreError::PoolNotReady(format!(
+            "{detail}; the pool's readiness command re-runs on every checkout \
+             (at most {CHECKOUT_READINESS_MAX_SECS}s), so it must be idempotent, \
+             side-effect free and quick"
+        )),
+        other => other,
+    }
+}
+
 /// Agent text when the guest kernel has no bound VMGenID driver.
 const VMGENID_REFUSAL: &str = "bound VMGenID guest driver";
 
@@ -504,6 +536,37 @@ mod tests {
         assert!(message.contains("'template'"), "{message}");
         assert!(message.contains("CONFIG_VMGENID=y"), "{message}");
         assert!(message.contains("suspend the VM again"), "{message}");
+    }
+
+    #[test]
+    fn checkout_readiness_is_capped_but_never_extended() {
+        let long = PoolReadiness {
+            argv: vec!["pg_isready".into()],
+            timeout_secs: 300,
+        };
+        let short = PoolReadiness {
+            argv: vec!["pg_isready".into()],
+            timeout_secs: 5,
+        };
+        assert_eq!(checkout_readiness(&long).timeout_secs, 30);
+        assert_eq!(checkout_readiness(&short).timeout_secs, 5);
+        assert_eq!(checkout_readiness(&long).argv, long.argv);
+    }
+
+    #[test]
+    fn checkout_readiness_failure_explains_the_rerun() {
+        let CoreError::PoolNotReady(message) =
+            explain_checkout_not_ready(CoreError::PoolNotReady("deadline of 30s elapsed".into()))
+        else {
+            panic!("a readiness failure stays a readiness failure");
+        };
+        assert!(message.contains("deadline of 30s elapsed"), "{message}");
+        assert!(message.contains("re-runs on every checkout"), "{message}");
+        assert!(message.contains("idempotent"), "{message}");
+        assert!(matches!(
+            explain_checkout_not_ready(CoreError::InvalidArgument("x".into())),
+            CoreError::InvalidArgument(_)
+        ));
     }
 
     #[test]
