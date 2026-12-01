@@ -1,5 +1,42 @@
 use super::*;
 
+/// Everything a fork needs beyond its source and name, resolved before any host
+/// resource is allocated.
+#[cfg(feature = "linux-net")]
+struct ForkPlan<'a> {
+    readiness: Option<&'a PoolReadiness>,
+    expiration: Option<&'a PendingVmExpiration>,
+    network: &'a ForkNetwork,
+}
+
+/// The network a fork runs on, decided before it is restored.
+#[cfg(feature = "linux-net")]
+#[derive(Debug)]
+enum ForkNetwork {
+    /// Its own address on the NAT bridge, behind `egress_policy` if any.
+    Nat { egress_policy: Option<String> },
+    /// A TAP that is never attached to a bridge: no route to the internet, the
+    /// host's other guests or the LAN. The agent and vsock still work.
+    Isolated,
+}
+
+#[cfg(feature = "linux-net")]
+impl ForkNetwork {
+    fn mode(&self) -> NetworkMode {
+        match self {
+            Self::Nat { .. } => NetworkMode::Nat,
+            Self::Isolated => NetworkMode::Isolated,
+        }
+    }
+
+    fn egress_policy(&self) -> Option<&str> {
+        match self {
+            Self::Nat { egress_policy } => egress_policy.as_deref(),
+            Self::Isolated => None,
+        }
+    }
+}
+
 impl<B: VmmBackend> HuskerCore<B> {
     /// Fork a suspended VM into a new running VM with a fresh host identity.
     ///
@@ -66,6 +103,10 @@ impl<B: VmmBackend> HuskerCore<B> {
         // must too.
         validate_resource_name("vm", fork_name)?;
         let expiration = options.pending_expiration()?;
+        crate::validate_egress_network_contract(
+            options.network.as_deref(),
+            !options.egress.is_empty(),
+        )?;
         if source_name == fork_name {
             return Err(CoreError::InvalidArgument(
                 "fork name must differ from the source name".into(),
@@ -135,6 +176,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         if let Some(serialized) = source.egress_policy.as_deref() {
             crate::egress::parse_persisted_rules(serialized)?;
         }
+        let network = self.resolve_fork_network(&source, options).await?;
 
         let mut resources = AllocatedResources::default();
         match self
@@ -143,8 +185,11 @@ impl<B: VmmBackend> HuskerCore<B> {
                 fork_name,
                 &mut resources,
                 src_guard,
-                pool.and_then(|p| p.readiness.as_ref()),
-                expiration.as_ref(),
+                ForkPlan {
+                    readiness: pool.and_then(|p| p.readiness.as_ref()),
+                    expiration: expiration.as_ref(),
+                    network: &network,
+                },
             )
             .await
         {
@@ -167,6 +212,41 @@ impl<B: VmmBackend> HuskerCore<B> {
         }
     }
 
+    /// Decide the fork's network from the request and its source, before any
+    /// host resource exists. Hostnames in `egress` are resolved here, so the
+    /// policy is pinned to addresses before the restored guest can run.
+    #[cfg(feature = "linux-net")]
+    async fn resolve_fork_network(
+        &self,
+        source: &VmRecord,
+        options: &ForkOptions,
+    ) -> Result<ForkNetwork, CoreError> {
+        match validate_network_mode(options.network.as_deref())? {
+            NetworkMode::Isolated => Ok(ForkNetwork::Isolated),
+            NetworkMode::Bridged => Err(CoreError::InvalidArgument(
+                "a fork cannot use bridged networking; choose nat, filtered or none".into(),
+            )),
+            NetworkMode::Nat if options.egress.is_empty() => Ok(ForkNetwork::Nat {
+                egress_policy: source.egress_policy.clone(),
+            }),
+            NetworkMode::Nat => {
+                if source.egress_policy.is_some() {
+                    return Err(CoreError::InvalidArgument(
+                        "the source already carries an egress policy, which every fork inherits; \
+                         it cannot be replaced at fork time"
+                            .into(),
+                    ));
+                }
+                let resolved = crate::egress::resolve_egress_rules(&options.egress).await?;
+                Ok(ForkNetwork::Nat {
+                    egress_policy: Some(
+                        serde_json::to_string(&resolved).expect("egress rules serialize"),
+                    ),
+                })
+            }
+        }
+    }
+
     /// Inner fork logic that tracks allocated resources for rollback.
     #[cfg(feature = "linux-net")]
     async fn try_fork_vm(
@@ -175,9 +255,13 @@ impl<B: VmmBackend> HuskerCore<B> {
         fork_name: &str,
         resources: &mut AllocatedResources,
         src_guard: tokio::sync::OwnedMutexGuard<()>,
-        readiness: Option<&PoolReadiness>,
-        expiration: Option<&PendingVmExpiration>,
+        plan: ForkPlan<'_>,
     ) -> Result<VmRecord, CoreError> {
+        let ForkPlan {
+            readiness,
+            expiration,
+            network,
+        } = plan;
         // Fresh host identity for the fork. `cid` is the fork's host-side id: it
         // names the TAP (`husker{cid}`) and derives the MAC, and is what we
         // persist. The guest's internal vsock CID stays the source's (baked in
@@ -186,8 +270,16 @@ impl<B: VmmBackend> HuskerCore<B> {
         // PERF-1 measurement: split the source-lock-serialized disk work
         // (allocate/clone/restore) from the fork-only tail (reconfigure/attach).
         let t_start = std::time::Instant::now();
-        let guest_ip = self.ip_allocator.allocate()?;
-        resources.guest_ip = Some(guest_ip);
+        // An isolated fork keeps the address baked into its snapshot, which no
+        // bridge ever sees, so it takes none from the pool.
+        let guest_ip = match network {
+            ForkNetwork::Nat { .. } => {
+                let ip = self.ip_allocator.allocate()?;
+                resources.guest_ip = Some(ip);
+                Some(ip)
+            }
+            ForkNetwork::Isolated => None,
+        };
         let fork_id = Uuid::new_v4();
         let lease = self
             .state
@@ -202,7 +294,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         self.state.set_host_resource_lease_network(
             lease.id,
             Some(&tap_name),
-            Some(&guest_ip.to_string()),
+            guest_ip.map(|ip| ip.to_string()).as_deref(),
         )?;
 
         // Create the TAP (Firecracker binds it during restore) but do NOT attach it
@@ -210,10 +302,18 @@ impl<B: VmmBackend> HuskerCore<B> {
         // bridging it before the guest is re-homed would put a duplicate identity on
         // the shared L2. It joins the bridge only after ReconfigureNetwork below.
         resources.tap_name = Some(tap_name.clone());
+        // An isolated fork's TAP is dropped on the host before it exists, so no
+        // address the link might later acquire can ever reach a host service.
+        // The rule is keyed by name and stays until the TAP is deleted.
+        if let ForkNetwork::Isolated = network {
+            self.host_network.isolate_tap(&tap_name).await?;
+        }
         self.host_network.create_tap(&tap_name).await?;
-        if self.guest_source_binding {
+        if self.guest_source_binding
+            && let Some(ip) = guest_ip
+        {
             self.host_network
-                .bind_guest_source(&tap_name, guest_ip, &mac, gateway)
+                .bind_guest_source(&tap_name, ip, &mac, gateway)
                 .await?;
         }
 
@@ -231,6 +331,25 @@ impl<B: VmmBackend> HuskerCore<B> {
         self.storage_driver
             .clone_rootfs(&source_rootfs, &fork_rootfs)
             .await?;
+
+        // A filtered fork's policy goes in before the guest can run: the
+        // restore resumes the workload, and the TAP is still unbridged, so a
+        // firewall failure rolls the fork back without ever exposing it.
+        if let ForkNetwork::Nat {
+            egress_policy: Some(serialized),
+        } = network
+        {
+            self.apply_persisted_egress_policy(&tap_name, serialized)
+                .await?;
+        }
+
+        // The restore resumes the workload, so a lifetime that ran out while
+        // waiting for the source lock or cloning the disk ends the fork here,
+        // before the guest runs. Past this point the deadline only bounds what
+        // follows the restore.
+        if expiry_remaining(expiration).is_some_and(|left| left.is_zero()) {
+            return Err(lifetime_elapsed());
+        }
 
         // Restore the fork from the source's snapshot, bound to its own TAP and
         // its own vsock UDS path (via FC `vsock_override`), so the source can be
@@ -271,26 +390,44 @@ impl<B: VmmBackend> HuskerCore<B> {
         // restoring the source path. The network re-home below touches the fork
         // alone; ambiguous loads retain the source lock until backend cleanup.
 
-        // Re-home the guest's network identity (new MAC + IP + gateway + DNS) live.
-        self.reconfigure_fork_network(source, info.id, &guest_ip, prefix_len, gateway, &mac)
-            .await?;
+        // Everything between the restore and publication shares the lifetime
+        // the caller asked for: a fork that outlives it before the reaper can
+        // see it would be handed back already expired.
+        let deadline = expiry_remaining(expiration).map(|left| tokio::time::Instant::now() + left);
+        // Re-home the guest's network identity (new MAC + IP + gateway + DNS)
+        // live. Only the wait on the guest is bounded: abandoning it holds no
+        // host resource.
+        let identity = guest_ip.map(|ip| (ip, prefix_len, gateway, mac.as_str()));
+        within_deadline(
+            deadline,
+            self.reconfigure_fork_network(source, info.id, identity),
+        )
+        .await??;
 
-        if let Some(serialized) = source.egress_policy.as_deref() {
-            self.apply_persisted_egress_policy(&tap_name, serialized)
+        // An isolated fork's TAP is never bridged: it is the guest's only link
+        // and leads nowhere, so there is no network to join. Now that the guest
+        // carries its own MAC and IP, a NAT fork joins the bridge; its egress
+        // policy has been in place since before the guest ran. The attach runs
+        // to completion even past the deadline: it spawns `ip` against this
+        // TAP's name, and rollback must not release the TAP and its CID while
+        // that helper may still be pending, because the next fork to lease the
+        // CID would receive the stale attach.
+        if let ForkNetwork::Nat { .. } = network {
+            self.host_network
+                .attach_to_bridge(&tap_name, &self.bridge_name)
                 .await?;
         }
 
-        // Install inherited restrictions while the TAP is still disconnected.
-        // A firewall failure rolls back the fork without exposing it to the LAN.
-        // Now that the guest carries its own MAC and IP, join it to the bridge.
-        self.host_network
-            .attach_to_bridge(&tap_name, &self.bridge_name)
-            .await?;
-
         if let Some(check) = readiness {
-            self.wait_pool_workload(fork_id, &checkout_readiness(check))
-                .await
-                .map_err(explain_checkout_not_ready)?;
+            within_deadline(
+                deadline,
+                self.wait_pool_workload(fork_id, &checkout_readiness(check)),
+            )
+            .await?
+            .map_err(explain_checkout_not_ready)?;
+        }
+        if expiry_remaining(expiration).is_some_and(|left| left.is_zero()) {
+            return Err(lifetime_elapsed());
         }
 
         // Persist the fork as a running VM.
@@ -304,8 +441,8 @@ impl<B: VmmBackend> HuskerCore<B> {
             mem_size_mib: source.mem_size_mib,
             vsock_cid: cid,
             tap_device: Some(tap_name),
-            host_ip: Some(gateway.to_string()),
-            guest_ip: Some(guest_ip.to_string()),
+            host_ip: guest_ip.map(|_| gateway.to_string()),
+            guest_ip: guest_ip.map(|ip| ip.to_string()),
             kernel_path: source.kernel_path.clone(),
             rootfs_path: source.rootfs_path.clone(),
             created_at: now,
@@ -319,8 +456,8 @@ impl<B: VmmBackend> HuskerCore<B> {
             boot_mode: source.boot_mode,
             balloon: false,
             volume: None,
-            network: NetworkMode::Nat,
-            egress_policy: source.egress_policy.clone(),
+            network: network.mode(),
+            egress_policy: network.egress_policy().map(str::to_owned),
             last_activity_at: now,
             suspended_at: None,
             idle_timeout_secs: None,
@@ -363,10 +500,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         &self,
         source: &VmRecord,
         fork_id: Uuid,
-        guest_ip: &std::net::Ipv4Addr,
-        prefix_len: u8,
-        gateway: std::net::Ipv4Addr,
-        mac: &str,
+        identity: Option<(std::net::Ipv4Addr, u8, std::net::Ipv4Addr, &str)>,
     ) -> Result<(), CoreError> {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
@@ -377,15 +511,17 @@ impl<B: VmmBackend> HuskerCore<B> {
                     .await?;
                 let mut conn = crate::agent_client::AgentConnection::new(stream);
                 conn.restore_guest(true).await?;
-                conn.reconfigure_network(
-                    "eth0",
-                    &guest_ip.to_string(),
-                    prefix_len,
-                    &gateway.to_string(),
-                    Some(mac),
-                    &self.dns_servers,
-                )
-                .await?;
+                if let Some((guest_ip, prefix_len, gateway, mac)) = identity {
+                    conn.reconfigure_network(
+                        "eth0",
+                        &guest_ip.to_string(),
+                        prefix_len,
+                        &gateway.to_string(),
+                        Some(mac),
+                        &self.dns_servers,
+                    )
+                    .await?;
+                }
                 Ok::<(), CoreError>(())
             })
             .await
@@ -467,11 +603,52 @@ impl<B: VmmBackend> HuskerCore<B> {
     }
 }
 
+/// Time left before `expiration`, or `None` for a fork without a lifetime.
+/// Zero once the deadline has passed.
+#[cfg(feature = "linux-net")]
+fn expiry_remaining(expiration: Option<&PendingVmExpiration>) -> Option<std::time::Duration> {
+    expiration.map(|pending| {
+        let left = pending.expires_at.duration_since(jiff::Timestamp::now());
+        if left.is_negative() {
+            std::time::Duration::ZERO
+        } else {
+            left.unsigned_abs()
+        }
+    })
+}
+
+/// Await `work` until `deadline` (no bound without one). Only for work whose
+/// abandonment leaves nothing running against host resources: the future is
+/// dropped when the deadline passes.
+#[cfg(feature = "linux-net")]
+async fn within_deadline<T>(
+    deadline: Option<tokio::time::Instant>,
+    work: impl std::future::Future<Output = T>,
+) -> Result<T, CoreError> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, work)
+            .await
+            .map_err(|_| lifetime_elapsed()),
+        None => Ok(work.await),
+    }
+}
+
+/// The refusal for a fork whose requested lifetime ran out before it was ready.
+#[cfg(feature = "linux-net")]
+fn lifetime_elapsed() -> CoreError {
+    CoreError::InvalidArgument(
+        "expires_after_secs elapsed before the fork was ready; the lifetime must cover \
+         the restore and the pool's readiness check"
+            .into(),
+    )
+}
+
 /// Longest a pool's readiness command may run on a checkout. The template
 /// already passed its check, so a restored member needs only a moment to
 /// answer again. A command that cannot, such as one that is not idempotent,
 /// must fail the checkout promptly rather than hold it for the template-time
 /// deadline of up to 300 seconds.
+#[cfg(any(feature = "linux-net", test))]
 const CHECKOUT_READINESS_MAX_SECS: u32 = 30;
 
 /// The readiness check as it applies to a checkout: the pool's own deadline,
@@ -498,6 +675,7 @@ fn explain_checkout_not_ready(error: CoreError) -> CoreError {
 }
 
 /// Agent text when the guest kernel has no bound VMGenID driver.
+#[cfg(any(feature = "linux-net", test))]
 const VMGENID_REFUSAL: &str = "bound VMGenID guest driver";
 
 /// Add what the operator needs to act on to an agent's fork refusal. The agent

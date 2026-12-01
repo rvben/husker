@@ -369,6 +369,14 @@ impl PendingVmExpiration {
 /// The default inherits everything from the source and never expires.
 #[derive(Debug, Clone, Default)]
 pub struct ForkOptions {
+    /// Network mode of the fork, spelled like `network` on create: `nat`
+    /// (default, inherits the source's egress policy), `filtered` (needs
+    /// `egress`) or `none`. `bridged` is refused.
+    pub network: Option<String>,
+    /// Outbound destinations for `filtered`, resolved and pinned before the
+    /// restored guest runs. A source that already carries a policy cannot be
+    /// given a different one.
+    pub egress: Vec<EgressRuleRequest>,
     /// Hard lifetime in seconds: the VM is destroyed at the deadline even if
     /// it is busy, exactly like an ephemeral create.
     pub expires_after_secs: Option<u64>,

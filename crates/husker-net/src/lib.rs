@@ -58,7 +58,36 @@ pub trait HostNetwork: Send + Sync {
     fn unbind_guest_source<'a>(&'a self, _tap: &'a str) -> NetworkFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
+    /// Drop every packet that enters or leaves the TAP `name` on the host: the
+    /// host's own input and output paths as well as forwarding. An isolated
+    /// fork's TAP leads nowhere by design, so this is the one rule that keeps
+    /// it so even if a sysctl, a hotplug script or a network manager gives the
+    /// link an address. It is keyed by name, so it can be installed before the
+    /// TAP exists, and it stays until `delete_tap` removes the TAP.
+    ///
+    /// A driver that cannot enforce it refuses: running an isolated guest
+    /// without it would silently leave the boundary to the TAP's address state.
+    fn isolate_tap<'a>(&'a self, _name: &'a str) -> NetworkFuture<'a, ()> {
+        Box::pin(async {
+            Err(NetError::CommandFailed {
+                cmd: "isolate tap".into(),
+                message: "TAP isolation is not implemented by this network driver".into(),
+            })
+        })
+    }
+
     fn create_tap<'a>(&'a self, name: &'a str) -> NetworkFuture<'a, ()>;
+
+    /// Make sure the isolated TAP `name` exists, is not on any bridge and has
+    /// no IPv6 stack of its own. Returns whether it had to be created. A
+    /// suspended isolated fork keeps a TAP that no bridge owns, so a host
+    /// reboot removes it with nothing to re-enslave.
+    fn restore_tap<'a>(&'a self, name: &'a str) -> NetworkFuture<'a, bool> {
+        Box::pin(async move {
+            self.create_tap(name).await?;
+            Ok(true)
+        })
+    }
 
     fn delete_tap<'a>(&'a self, name: &'a str) -> NetworkFuture<'a, ()>;
 
@@ -172,8 +201,16 @@ impl HostNetwork for SystemHostNetwork {
             Ok(())
         })
     }
+    fn isolate_tap<'a>(&'a self, name: &'a str) -> NetworkFuture<'a, ()> {
+        Box::pin(isolate_tap(name))
+    }
+
     fn create_tap<'a>(&'a self, name: &'a str) -> NetworkFuture<'a, ()> {
         Box::pin(create_tap(name))
+    }
+
+    fn restore_tap<'a>(&'a self, name: &'a str) -> NetworkFuture<'a, bool> {
+        Box::pin(restore_tap(name))
     }
 
     fn delete_tap<'a>(&'a self, name: &'a str) -> NetworkFuture<'a, ()> {
@@ -632,18 +669,61 @@ pub async fn attach_to_bridge(tap_name: &str, bridge_name: &str) -> Result<(), N
 
 // ── TAP Devices ────────────────────────────────────────────────────────
 
+/// Path of the switch that turns a TAP's own IPv6 stack off.
+fn tap_ipv6_switch(proc_sys_net: &Path, tap: &str) -> std::path::PathBuf {
+    proc_sys_net
+        .join("ipv6")
+        .join("conf")
+        .join(tap)
+        .join("disable_ipv6")
+}
+
+/// Turn off the host's own IPv6 stack on a TAP. A TAP is a plain L2 port: with
+/// IPv6 enabled the kernel gives it a link-local address, and the guest could
+/// then reach any host service bound to `::` over that address even when the
+/// TAP never joins a bridge. A kernel without IPv6 has nothing to turn off.
+fn disable_tap_ipv6(name: &str) -> Result<(), NetError> {
+    let root = Path::new(PROC_SYS_NET);
+    match std::fs::write(tap_ipv6_switch(root, name), "1") {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound && !root.join("ipv6").exists() =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(NetError::CommandFailed {
+            cmd: format!("disable IPv6 on {name}"),
+            message: error.to_string(),
+        }),
+    }
+}
+
+/// Whether `ip -o link show` output says the device is enslaved to a bridge.
+fn link_is_enslaved(show: &str) -> bool {
+    show.split_whitespace().any(|word| word == "master")
+}
+
 /// Create a TAP device.
 ///
-/// The TAP is a plain L2 port (no IP address) — it gets its connectivity
-/// by being attached to the bridge. Requires root or `CAP_NET_ADMIN`.
+/// The TAP is a plain L2 port (no IP address, IPv4 or IPv6) - it gets its
+/// connectivity by being attached to the bridge. Requires root or
+/// `CAP_NET_ADMIN`.
 pub async fn create_tap(name: &str) -> Result<(), NetError> {
     validate_interface_name(name)?;
     info!(tap = name, "creating TAP device");
 
     run_cmd("ip", &["tuntap", "add", "dev", name, "mode", "tap"]).await?;
 
-    if let Err(e) = run_cmd("ip", &["link", "set", "dev", name, "up"]).await {
-        warn!(tap = name, "TAP link-up failed, cleaning up device");
+    // IPv6 goes off before the link comes up, so no link-local address is ever
+    // assigned.
+    let prepared = match disable_tap_ipv6(name) {
+        Ok(()) => run_cmd("ip", &["link", "set", "dev", name, "up"])
+            .await
+            .map(drop),
+        Err(error) => Err(error),
+    };
+    if let Err(e) = prepared {
+        warn!(tap = name, "TAP setup failed, cleaning up device");
         if let Err(cleanup) = run_cmd("ip", &["tuntap", "del", "dev", name, "mode", "tap"]).await {
             warn!(tap = name, error = %cleanup, "failed to delete TAP during rollback");
         }
@@ -651,6 +731,35 @@ pub async fn create_tap(name: &str) -> Result<(), NetError> {
     }
 
     Ok(())
+}
+
+/// Make sure the TAP `name` exists and is isolated; returns whether it was
+/// created. An existing TAP is released from any bridge, loses any IPv4
+/// address and has its IPv6 stack turned off, because the caller needs a port
+/// that leads nowhere.
+pub async fn restore_tap(name: &str) -> Result<bool, NetError> {
+    validate_interface_name(name)?;
+    match run_cmd("ip", &["-o", "link", "show", "dev", name]).await {
+        Ok(show) => {
+            if link_is_enslaved(&show) {
+                warn!(
+                    tap = name,
+                    "isolated TAP was enslaved to a bridge; releasing it"
+                );
+                run_cmd("ip", &["link", "set", "dev", name, "nomaster"]).await?;
+            }
+            disable_tap_ipv6(name)?;
+            // A preserved TAP may have been given an IPv4 address since it was
+            // last used; the isolated link carries none.
+            run_cmd("ip", &["-4", "addr", "flush", "dev", name]).await?;
+            Ok(false)
+        }
+        Err(error) if error.is_missing_interface(name) => {
+            create_tap(name).await?;
+            Ok(true)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Delete a TAP device.
@@ -666,6 +775,54 @@ pub async fn delete_tap(name: &str) -> Result<(), NetError> {
         }
         Err(error) => return Err(error),
     }
+    // The name is reused by later VMs, so a drop rule outliving its TAP would
+    // silence a NAT guest that happens to get the same name. A failure is
+    // reported so the cleanup is retried.
+    release_tap_isolation(name).await
+}
+
+fn tap_isolation_table(tap: &str) -> String {
+    format!(
+        "husker_iso_{}",
+        tap.as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )
+}
+
+/// The nft script that drops all host traffic of `tap`. `flush table` after the
+/// idempotent `add`s makes a repeated install replace the rules instead of
+/// stacking them.
+pub fn tap_isolation_script(tap: &str) -> Result<String, NetError> {
+    validate_interface_name(tap)?;
+    let table = tap_isolation_table(tap);
+    Ok(format!(
+        r#"add table inet {table}
+add chain inet {table} input {{ type filter hook input priority -300; policy accept; }}
+add chain inet {table} output {{ type filter hook output priority -300; policy accept; }}
+add chain inet {table} forward {{ type filter hook forward priority -300; policy accept; }}
+flush table inet {table}
+add rule inet {table} input iifname "{tap}" counter drop
+add rule inet {table} output oifname "{tap}" counter drop
+add rule inet {table} forward iifname "{tap}" counter drop
+add rule inet {table} forward oifname "{tap}" counter drop
+"#
+    ))
+}
+
+/// Install the packet drop for `tap`; see [`HostNetwork::isolate_tap`].
+pub async fn isolate_tap(tap: &str) -> Result<(), NetError> {
+    let script = tap_isolation_script(tap)?;
+    run_cmd_with_input("nft", &["-f", "-"], script.as_bytes()).await?;
+    Ok(())
+}
+
+async fn release_tap_isolation(tap: &str) -> Result<(), NetError> {
+    validate_interface_name(tap)?;
+    let table = tap_isolation_table(tap);
+    let script = format!("add table inet {table}\ndelete table inet {table}\n");
+    run_cmd_with_input("nft", &["-f", "-"], script.as_bytes()).await?;
     Ok(())
 }
 
@@ -1966,6 +2123,60 @@ pub async fn check_subnet_conflict(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tap_ipv6_is_switched_off_through_its_own_sysctl() {
+        assert_eq!(
+            tap_ipv6_switch(Path::new("/proc/sys/net"), "husker60002"),
+            Path::new("/proc/sys/net/ipv6/conf/husker60002/disable_ipv6")
+        );
+    }
+
+    #[test]
+    fn an_enslaved_link_is_recognised_by_its_master() {
+        let enslaved = "7: husker60002: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel master hpg0 state UP mode DEFAULT group default qlen 1000\\    link/ether 02:00:00:00:00:01 brd ff:ff:ff:ff:ff:ff";
+        let free = "7: husker60002: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000\\    link/ether 02:00:00:00:00:01 brd ff:ff:ff:ff:ff:ff";
+        assert!(link_is_enslaved(enslaved));
+        assert!(!link_is_enslaved(free));
+    }
+
+    #[test]
+    fn tap_isolation_drops_both_directions_on_every_host_path() {
+        let script = tap_isolation_script("husker60002").unwrap();
+        let lines: Vec<&str> = script.lines().collect();
+        let flush = lines
+            .iter()
+            .position(|l| l.starts_with("flush table inet husker_iso_"))
+            .expect("a repeated install replaces the rules");
+        let rule = |chain: &str, dir: &str| {
+            lines
+                .iter()
+                .position(|l| {
+                    l.starts_with("add rule inet ")
+                        && l.contains(&format!(" {chain} {dir} \"husker60002\" "))
+                        && l.ends_with(" drop")
+                })
+                .unwrap_or_else(|| panic!("no {dir} drop in the {chain} chain:\n{script}"))
+        };
+        for (chain, dir) in [
+            ("input", "iifname"),
+            ("output", "oifname"),
+            ("forward", "iifname"),
+            ("forward", "oifname"),
+        ] {
+            assert!(rule(chain, dir) > flush, "{chain} {dir} precedes the flush");
+        }
+        assert_eq!(
+            lines.iter().filter(|l| l.contains(" hook ")).count(),
+            3,
+            "input, output and forward are hooked"
+        );
+        assert_ne!(
+            tap_isolation_table("husker60002"),
+            tap_isolation_table("husker60003")
+        );
+        assert!(tap_isolation_script("bad name").is_err());
+    }
+
     use super::*;
     use proptest::prelude::*;
 

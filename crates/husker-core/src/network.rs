@@ -505,7 +505,7 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// under its persisted name so the restore can open it.
     ///
     /// Returns whether the TAP had to be recreated (`false` for an isolated
-    /// VM, which has no host network). An error means the guest must not run:
+    /// VM without a TAP, which has no host network). An error means the guest must not run:
     /// the policy is applied before the attach, so a policy failure leaves the
     /// TAP disconnected instead of connected and unfiltered.
     #[cfg(feature = "linux-net")]
@@ -519,7 +519,17 @@ impl<B: VmmBackend> HuskerCore<B> {
             ));
         }
         let Some(bridge) = self.suspended_vm_bridge(vm)? else {
-            return Ok(false);
+            // An isolated fork keeps the TAP its snapshot was taken with, but
+            // no bridge ever owned it, so only its existence needs restoring.
+            return match vm.tap_device.as_deref() {
+                Some(tap) => {
+                    // The drop goes in first and stays for the TAP's life, so a
+                    // resumed fork is isolated whatever state the link is in.
+                    self.host_network.isolate_tap(tap).await?;
+                    Ok(self.host_network.restore_tap(tap).await?)
+                }
+                None => Ok(false),
+            };
         };
         let tap = vm
             .tap_device
@@ -589,7 +599,9 @@ impl<B: VmmBackend> HuskerCore<B> {
     ) -> Result<SuspendedNetworkRestore, CoreError> {
         let mut summary = SuspendedNetworkRestore::default();
         for vm in self.state.list_vms()? {
-            if vm.state != VmLifecycleState::Suspended || vm.network == NetworkMode::Isolated {
+            if vm.state != VmLifecycleState::Suspended
+                || (vm.network == NetworkMode::Isolated && vm.tap_device.is_none())
+            {
                 continue;
             }
             match self.restore_suspended_vm_network(&vm).await {

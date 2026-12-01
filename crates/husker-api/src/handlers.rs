@@ -1427,6 +1427,8 @@ pub(crate) async fn fork_vm<B: VmmBackend + 'static>(
     let options = husker_core::ForkOptions {
         expires_after_secs: req.expires_after_secs,
         owner: req.owner,
+        network: None,
+        egress: Vec::new(),
     };
     let record = core
         .fork_vm_with(&name, &req.fork_name, options)
@@ -2717,6 +2719,8 @@ pub(crate) async fn checkout_pool<B: VmmBackend + 'static>(
     let options = husker_core::ForkOptions {
         expires_after_secs: req.expires_after_secs,
         owner: req.owner,
+        network: None,
+        egress: Vec::new(),
     };
     let vm = core
         .checkout_pool_record(pool, req.vm_name.as_deref(), options)

@@ -29,10 +29,26 @@ struct TestHostNetwork {
     fail_next_forward: std::sync::atomic::AtomicBool,
     fail_next_remove_forward: std::sync::atomic::AtomicBool,
     fail_next_egress: std::sync::atomic::AtomicBool,
+    fail_next_isolate: std::sync::atomic::AtomicBool,
+    /// TAP names whose host traffic is currently dropped.
+    isolated: Mutex<HashSet<String>>,
+    /// Milliseconds `isolate_tap` waits before it installs anything.
+    isolate_delay_ms: std::sync::atomic::AtomicU64,
+    /// Milliseconds `attach_to_bridge` takes to finish; logs `attach_done`.
+    attach_delay_ms: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(feature = "linux-net")]
 impl TestHostNetwork {
+    fn fail_next_isolate(&self) {
+        self.fail_next_isolate
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    async fn is_isolated(&self, name: &str) -> bool {
+        self.isolated.lock().await.contains(name)
+    }
+
     fn fail_next_create_tap(&self) {
         self.fail_next_create_tap
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -70,6 +86,39 @@ impl TestHostNetwork {
 
 #[cfg(feature = "linux-net")]
 impl husker_net::HostNetwork for TestHostNetwork {
+    fn isolate_tap<'a>(&'a self, name: &'a str) -> husker_net::NetworkFuture<'a, ()> {
+        Box::pin(async move {
+            let delay = self
+                .isolate_delay_ms
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            // Isolation precedes the TAP: a drop installed afterwards leaves a
+            // window in which the link exists unprotected.
+            let late = self.taps.lock().await.contains(name);
+            self.operations.lock().await.push(format!(
+                "{}:{name}",
+                if late {
+                    "isolate_after_create"
+                } else {
+                    "isolate"
+                }
+            ));
+            if self
+                .fail_next_isolate
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(husker_net::NetError::CommandFailed {
+                    cmd: "nft -f -".into(),
+                    message: "injected isolation failure".into(),
+                });
+            }
+            self.isolated.lock().await.insert(name.to_string());
+            Ok(())
+        })
+    }
+
     fn create_tap<'a>(&'a self, name: &'a str) -> husker_net::NetworkFuture<'a, ()> {
         Box::pin(async move {
             self.taps.lock().await.insert(name.to_string());
@@ -98,6 +147,8 @@ impl husker_net::HostNetwork for TestHostNetwork {
                 });
             }
             self.taps.lock().await.remove(name);
+            // Like the real driver, removing the TAP removes its isolation.
+            self.isolated.lock().await.remove(name);
             Ok(())
         })
     }
@@ -128,6 +179,17 @@ impl husker_net::HostNetwork for TestHostNetwork {
                     cmd: "ip link set master".into(),
                     message: "injected attach failure".into(),
                 });
+            }
+            let delay = self
+                .attach_delay_ms
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                let present = self.taps.lock().await.contains(tap_name);
+                self.operations.lock().await.push(format!(
+                    "attach_done:{tap_name}:{}",
+                    if present { "tap_present" } else { "tap_gone" }
+                ));
             }
             Ok(())
         })
@@ -399,6 +461,10 @@ struct FailingVmm {
     /// proceeds (and before any injected failure), which holds a creation open
     /// at the VMM step for as long as a test needs.
     create_gate: Option<Arc<tokio::sync::Notify>>,
+    /// When set, every restore appends `restore` to this host network's
+    /// operation log, which orders it against the firewall and bridge steps.
+    #[cfg(feature = "linux-net")]
+    restore_log: Option<Arc<TestHostNetwork>>,
 }
 
 impl FailingVmm {
@@ -407,7 +473,15 @@ impl FailingVmm {
             vms: Mutex::new(HashMap::new()),
             fail_ops: fail_ops.iter().copied().collect(),
             create_gate: None,
+            #[cfg(feature = "linux-net")]
+            restore_log: None,
         }
+    }
+
+    #[cfg(feature = "linux-net")]
+    fn logging_restores_to(mut self, network: Arc<TestHostNetwork>) -> Self {
+        self.restore_log = Some(network);
+        self
     }
 
     fn gated(fail_ops: &[&'static str], gate: Arc<tokio::sync::Notify>) -> Self {
@@ -532,6 +606,10 @@ impl VmmBackend for FailingVmm {
         _src: &SnapshotPaths,
         target: RestoreTarget,
     ) -> Result<VmInfo, VmmError> {
+        #[cfg(feature = "linux-net")]
+        if let Some(network) = &self.restore_log {
+            network.operations.lock().await.push("restore".into());
+        }
         // A fork is restored without a pid so `vsock_connect` serves the
         // fake agent its network re-home needs; a resume carries a pid so the
         // guest clock reconciliation sees "no agent" and moves on at once.
@@ -2391,4 +2469,489 @@ async fn fork_refusal_for_a_kernel_without_vmgenid_names_the_kernel_and_the_fix(
     );
     assert!(message.contains("CONFIG_VMGENID=y"), "{message}");
     assert!(core.get_vm("clone").is_err());
+}
+
+#[cfg(feature = "linux-net")]
+fn fork_network_options(network: &str, egress: &[(&str, u16)]) -> husker_core::ForkOptions {
+    husker_core::ForkOptions {
+        network: Some(network.into()),
+        egress: egress
+            .iter()
+            .map(|(host, port)| husker_core::EgressRuleRequest {
+                host: (*host).into(),
+                port: *port,
+                protocol: "tcp".into(),
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn none_fork_is_never_bridged_and_carries_no_address() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = husker_state::StateStore::open_memory().unwrap();
+    suspended_fork_source(tmp.path(), &state);
+    let network = Arc::new(TestHostNetwork::default());
+    let core = fresh_linux_core_with_state(tmp.path(), state, network.clone());
+
+    let fork = core
+        .fork_vm_with("source", "clone", fork_network_options("none", &[]))
+        .await
+        .unwrap();
+
+    assert_eq!(fork.network, husker_core::NetworkMode::Isolated);
+    assert!(fork.guest_ip.is_none(), "an isolated fork has no address");
+    let tap = fork
+        .tap_device
+        .clone()
+        .expect("the TAP the snapshot expects");
+    assert!(network.has_tap(&tap).await);
+    let operations = network.operations.lock().await.clone();
+    assert!(
+        operations.iter().all(|op| !op.starts_with("attach:")),
+        "an isolated fork must never join the bridge: {operations:?}"
+    );
+    assert!(
+        network.is_isolated(&tap).await,
+        "an isolated fork's TAP stays dropped on the host while it lives"
+    );
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_none_fork_is_dropped_on_the_host_before_the_guest_is_restored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = husker_state::StateStore::open_memory().unwrap();
+    suspended_fork_source(tmp.path(), &state);
+    let network = Arc::new(TestHostNetwork::default());
+    let core = fresh_linux_core_with_vmm(
+        tmp.path(),
+        state,
+        network.clone(),
+        FailingVmm::new(&[]).logging_restores_to(network.clone()),
+    );
+
+    let fork = core
+        .fork_vm_with("source", "clone", fork_network_options("none", &[]))
+        .await
+        .unwrap();
+
+    let tap = fork.tap_device.clone().unwrap();
+    assert_eq!(
+        network.operations.lock().await.clone(),
+        vec![format!("isolate:{tap}"), "restore".to_owned()],
+        "the drop is installed before the TAP exists and before the guest runs"
+    );
+    core.destroy_vm("clone").await.unwrap();
+    assert!(
+        !network.is_isolated(&tap).await,
+        "destroying the fork releases the name for the next guest"
+    );
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_none_fork_whose_tap_cannot_be_isolated_never_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = husker_state::StateStore::open_memory().unwrap();
+    suspended_fork_source(tmp.path(), &state);
+    let network = Arc::new(TestHostNetwork::default());
+    network.fail_next_isolate();
+    let core = fresh_linux_core_with_vmm(
+        tmp.path(),
+        state,
+        network.clone(),
+        FailingVmm::new(&[]).logging_restores_to(network.clone()),
+    );
+
+    let error = core
+        .fork_vm_with("source", "clone", fork_network_options("none", &[]))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, CoreError::Network(_)), "got {error:?}");
+    let operations = network.operations.lock().await.clone();
+    assert!(
+        !operations.contains(&"restore".to_owned()),
+        "the guest must not have run unisolated: {operations:?}"
+    );
+    assert!(network.taps.lock().await.is_empty());
+    assert!(core.get_vm("clone").is_err());
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn filtered_fork_applies_its_policy_before_attaching() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = husker_state::StateStore::open_memory().unwrap();
+    suspended_fork_source(tmp.path(), &state);
+    let network = Arc::new(TestHostNetwork::default());
+    let core = fresh_linux_core_with_state(tmp.path(), state, network.clone());
+
+    let fork = core
+        .fork_vm_with(
+            "source",
+            "clone",
+            fork_network_options("filtered", &[("203.0.113.7", 443)]),
+        )
+        .await
+        .unwrap();
+
+    let tap = fork.tap_device.clone().unwrap();
+    assert_eq!(
+        network.operations.lock().await.clone(),
+        vec![format!("egress:{tap}"), format!("attach:{tap}")],
+        "the policy is installed while the TAP is still disconnected"
+    );
+    assert!(
+        fork.egress_policy
+            .as_deref()
+            .unwrap()
+            .contains("203.0.113.7")
+    );
+    assert_eq!(fork.network, husker_core::NetworkMode::Nat);
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn invalid_fork_networks_are_refused_before_any_host_resource() {
+    for (options, needle) in [
+        (fork_network_options("bridged", &[]), "bridged"),
+        (fork_network_options("filtered", &[]), "egress"),
+        (
+            fork_network_options("none", &[("203.0.113.7", 443)]),
+            "egress",
+        ),
+        (fork_network_options("bogus", &[]), "bogus"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = husker_state::StateStore::open_memory().unwrap();
+        suspended_fork_source(tmp.path(), &state);
+        let network = Arc::new(TestHostNetwork::default());
+        let core = fresh_linux_core_with_state(tmp.path(), state, network.clone());
+        let error = core
+            .fork_vm_with("source", "clone", options)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, CoreError::InvalidArgument(m) if m.contains(needle)),
+            "{needle}: {error:?}"
+        );
+        assert!(network.taps.lock().await.is_empty(), "{needle}");
+        assert!(core.get_vm("clone").is_err(), "{needle}");
+    }
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn fork_cannot_replace_the_sources_egress_policy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = husker_state::StateStore::open_memory().unwrap();
+    let mut source = core_with_vm("source", "suspended", &[])
+        .get_vm("source")
+        .unwrap();
+    source.egress_policy = Some("[]".into());
+    state.insert_vm(&source).unwrap();
+    std::fs::create_dir_all(tmp.path().join("vms/source")).unwrap();
+    std::fs::write(tmp.path().join("vms/source/rootfs.ext4"), b"source disk").unwrap();
+    let network = Arc::new(TestHostNetwork::default());
+    let core = fresh_linux_core_with_state(tmp.path(), state, network.clone());
+    let error = core
+        .fork_vm_with(
+            "source",
+            "clone",
+            fork_network_options("filtered", &[("203.0.113.7", 443)]),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CoreError::InvalidArgument(_)), "{error:?}");
+    assert!(network.taps.lock().await.is_empty());
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn startup_recreates_the_tap_of_a_suspended_isolated_fork_without_bridging_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = husker_state::StateStore::open_memory().unwrap();
+    let mut source = core_with_vm("source", "suspended", &[])
+        .get_vm("source")
+        .unwrap();
+    source.network = husker_core::NetworkMode::Isolated;
+    source.guest_ip = None;
+    source.tap_device = Some("husker9".into());
+    state.insert_vm(&source).unwrap();
+    let network = Arc::new(TestHostNetwork::default());
+    let core = fresh_linux_core_with_state(tmp.path(), state, network.clone());
+
+    let summary = core.restore_suspended_vm_networks().await.unwrap();
+
+    assert_eq!(
+        (summary.restored, summary.recreated, summary.failed),
+        (1, 1, 0)
+    );
+    assert!(network.has_tap("husker9").await);
+    assert!(
+        network
+            .operations
+            .lock()
+            .await
+            .iter()
+            .all(|op| !op.starts_with("attach:")),
+        "an isolated fork's TAP must stay off the bridge"
+    );
+    assert!(
+        network.is_isolated("husker9").await,
+        "a resumed isolated fork is dropped on the host again"
+    );
+    assert_eq!(
+        network.operations.lock().await.first().map(String::as_str),
+        Some("isolate:husker9"),
+        "the drop precedes the TAP"
+    );
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_filtered_fork_has_its_policy_before_the_guest_is_restored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = husker_state::StateStore::open_memory().unwrap();
+    suspended_fork_source(tmp.path(), &state);
+    let network = Arc::new(TestHostNetwork::default());
+    let core = fresh_linux_core_with_vmm(
+        tmp.path(),
+        state,
+        network.clone(),
+        FailingVmm::new(&[]).logging_restores_to(network.clone()),
+    );
+
+    let fork = core
+        .fork_vm_with(
+            "source",
+            "clone",
+            fork_network_options("filtered", &[("203.0.113.7", 443)]),
+        )
+        .await
+        .unwrap();
+
+    let tap = fork.tap_device.clone().unwrap();
+    assert_eq!(
+        network.operations.lock().await.clone(),
+        vec![
+            format!("egress:{tap}"),
+            "restore".to_owned(),
+            format!("attach:{tap}")
+        ],
+        "restore resumes the workload, so the firewall must already be in place"
+    );
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_firewall_failure_means_the_guest_is_never_restored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = husker_state::StateStore::open_memory().unwrap();
+    suspended_fork_source(tmp.path(), &state);
+    let network = Arc::new(TestHostNetwork::default());
+    network.fail_next_egress();
+    let core = fresh_linux_core_with_vmm(
+        tmp.path(),
+        state,
+        network.clone(),
+        FailingVmm::new(&[]).logging_restores_to(network.clone()),
+    );
+
+    let error = core
+        .fork_vm_with(
+            "source",
+            "clone",
+            fork_network_options("filtered", &[("203.0.113.7", 443)]),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, CoreError::Network(_)), "got {error:?}");
+    assert!(
+        !network
+            .operations
+            .lock()
+            .await
+            .contains(&"restore".to_owned()),
+        "the guest must not have run without its policy"
+    );
+    assert!(network.taps.lock().await.is_empty());
+    assert!(core.get_vm("clone").is_err());
+}
+
+/// A pool whose readiness command can never succeed against the fake agent,
+/// which drops the connection on any exec.
+#[cfg(feature = "linux-net")]
+fn pool_with_unanswerable_readiness(
+    tmp: &std::path::Path,
+    timeout_secs: u32,
+) -> Arc<HuskerCore<FailingVmm>> {
+    let state = husker_state::StateStore::open_memory().unwrap();
+    let source = suspended_fork_source(tmp, &state);
+    let now = jiff::Timestamp::now();
+    state
+        .insert_pool(&husker_state::PoolRecord {
+            id: Uuid::new_v4(),
+            name: "warm".into(),
+            template_vm_id: source.id,
+            readiness: Some(husker_state::PoolReadiness {
+                argv: vec!["ready".into()],
+                timeout_secs,
+            }),
+            rootfs_path: source.rootfs_path.clone(),
+            kernel_path: source.kernel_path.clone(),
+            initrd_path: None,
+            vcpu_count: None,
+            mem_size_mib: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+    fresh_linux_core_with_state(tmp, state, Arc::new(TestHostNetwork::default()))
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_readiness_deadline_lost_to_transport_errors_is_pool_not_ready() {
+    let tmp = tempfile::tempdir().unwrap();
+    let core = pool_with_unanswerable_readiness(tmp.path(), 2);
+
+    let error = core
+        .checkout_pool("warm", Some("member"), Default::default())
+        .await
+        .unwrap_err();
+
+    let CoreError::PoolNotReady(detail) = error else {
+        panic!("expected pool_not_ready, got {error:?}");
+    };
+    assert!(detail.contains("last error"), "{detail}");
+    assert!(detail.contains("re-runs on every checkout"), "{detail}");
+    assert!(core.get_vm("member").is_err());
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_checkout_cannot_outlive_its_requested_lifetime_while_becoming_ready() {
+    let tmp = tempfile::tempdir().unwrap();
+    // The readiness would keep retrying for 30 s; the lifetime is 1 s.
+    let core = pool_with_unanswerable_readiness(tmp.path(), 30);
+
+    let started = std::time::Instant::now();
+    let error = core
+        .checkout_pool(
+            "warm",
+            Some("member"),
+            husker_core::ForkOptions {
+                expires_after_secs: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "checkout ran {:?} past a 1 s lifetime",
+        started.elapsed()
+    );
+    let CoreError::InvalidArgument(message) = error else {
+        panic!("expected the lifetime refusal, got {error:?}");
+    };
+    assert!(message.contains("expires_after_secs elapsed"), "{message}");
+    assert!(core.get_vm("member").is_err(), "the fork is rolled back");
+    assert!(
+        core.list_vms()
+            .unwrap()
+            .iter()
+            .all(|vm| vm.name != "member")
+    );
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_lifetime_spent_before_the_restore_ends_the_fork_before_the_guest_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = husker_state::StateStore::open_memory().unwrap();
+    suspended_fork_source(tmp.path(), &state);
+    let network = Arc::new(TestHostNetwork::default());
+    // Preparing the TAP outlasts the 1 s lifetime.
+    network
+        .isolate_delay_ms
+        .store(1_300, std::sync::atomic::Ordering::SeqCst);
+    let core = fresh_linux_core_with_vmm(
+        tmp.path(),
+        state,
+        network.clone(),
+        FailingVmm::new(&[]).logging_restores_to(network.clone()),
+    );
+
+    let error = core
+        .fork_vm_with(
+            "source",
+            "clone",
+            husker_core::ForkOptions {
+                expires_after_secs: Some(1),
+                network: Some("none".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+
+    let CoreError::InvalidArgument(message) = error else {
+        panic!("expected the lifetime refusal, got {error:?}");
+    };
+    assert!(message.contains("expires_after_secs elapsed"), "{message}");
+    assert!(
+        !network
+            .operations
+            .lock()
+            .await
+            .contains(&"restore".to_owned()),
+        "an expired allocation must not resume the guest"
+    );
+    assert!(network.taps.lock().await.is_empty());
+    assert!(core.get_vm("clone").is_err());
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_bridge_attach_still_running_at_the_deadline_settles_before_rollback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = husker_state::StateStore::open_memory().unwrap();
+    suspended_fork_source(tmp.path(), &state);
+    let network = Arc::new(TestHostNetwork::default());
+    // The attach is still pending when the 1 s lifetime runs out.
+    network
+        .attach_delay_ms
+        .store(1_500, std::sync::atomic::Ordering::SeqCst);
+    let core = fresh_linux_core_with_state(tmp.path(), state, network.clone());
+
+    let error = core
+        .fork_vm_with(
+            "source",
+            "clone",
+            husker_core::ForkOptions {
+                expires_after_secs: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, CoreError::InvalidArgument(_)),
+        "got {error:?}"
+    );
+    let operations = network.operations.lock().await.clone();
+    assert!(
+        operations.iter().any(|op| op.ends_with(":tap_present")),
+        "the attach must run to completion while its TAP still exists: {operations:?}"
+    );
+    assert!(network.taps.lock().await.is_empty());
 }
