@@ -88,7 +88,7 @@ base64 stdout/stderr events, `next_cursor`, and `has_more`. Cursors start at 1;
 pass the last consumed sequence to reconnect without replaying earlier output.
 
 An active session pins the VM against idle suspension while the daemon can monitor
-it. An explicit Firecracker suspend still pauses it; monitoring waits for resume
+it. An explicit suspend (Firecracker or Apple VZ) still pauses it; monitoring waits for resume
 and releases its idle guard while suspended so the configured suspend TTL applies.
 If the guest stays unreachable for 30 seconds while the VM reports running, the
 monitor releases its idle guard and emits a warning. Accepted starts transfer the start/monitor handoff to the daemon, so cancelling
@@ -248,24 +248,27 @@ establish a local forward explicitly and pass its HTTP origin to `Client`.
 ## Restore and backend guarantees
 
 An image and a suspended VM serve different purposes. A prepared image stores
-installed tools and project files for a fresh boot. Suspending a Firecracker VM
+installed tools and project files for a fresh boot. Suspending a Firecracker or Apple VZ VM
 preserves that machine's RAM and disk, including running guest processes, while
 releasing its VMM process. A warm pool forks independent machines from a captured
 template; it does not resume the template as a new task.
 
 Keep scheduling, agent choice, and task retries in the orchestration layer.
 For lifecycle retries, reconcile the existing VM's state and `id` before acting.
-On Firecracker, repeating suspend on a suspended VM or resume on a running VM
+On Firecracker and Apple VZ, repeating suspend on a suspended VM or resume on a running VM
 succeeds without replacing the machine. A stopped VM is not a suspended VM and
 cannot recover its former in-memory state. Do not destroy and recreate it
-automatically to handle a failed resume. Treat only a typed `vm_not_found`
+automatically to handle a failed resume. `resume()` returns a dict whose `outcome` is
+`already_running`, `unpaused`, `restored` or `cold_booted` (saved memory discarded,
+with a `warning`). A daemon that predates the report answers 204 and `resume()`
+returns `None`: the VM resumed, how is unknown. Any other answer raises `TransportError`. Treat only a typed `vm_not_found`
 response as evidence that a VM is absent; another HTTP 404 can describe a missing
 endpoint or guest resource.
 
 | Capability | Linux / Firecracker | Linux / QEMU | macOS / Apple VZ |
 | --- | --- | --- | --- |
 | Development image, sessions, private previews | Available with guest agent v5+ | Available with guest agent v5+ | Available with guest agent v5+ |
-| Full-state suspend/resume | Available | Unsupported | Unsupported |
+| Full-state suspend/resume | Available | Unsupported | Available per VM; host mounts, volumes, EFI and macOS guests are refused with the reason |
 | Warm fork and pools | Available | Unsupported | Unsupported |
 | Fork disk isolation | Own rootfs clone; attached volumes refused | — | — |
 | TCP/vsock continuity through suspend | Clients must reconnect | — | — |

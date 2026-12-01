@@ -1368,15 +1368,22 @@ async fn run(cli: Cli) -> Result<()> {
                 .await?;
 
             if resp.status().is_success() {
-                print_output(
-                    output,
-                    &serde_json::json!({
-                        "status": "ok",
-                        "action": "resume",
-                        "vm": name,
-                    }),
-                    format!("Resumed VM: {name}"),
-                );
+                let status = resp.status();
+                let bytes = resp.bytes().await.unwrap_or_default();
+                let reported = match parse_resume_reply(status, &bytes) {
+                    Ok(reported) => reported,
+                    Err(message) => exit_with_error(output, message),
+                };
+                let body = resume_body(&name, &reported);
+                if let Some(warning) = &reported.warning {
+                    eprintln!("warning: {warning}");
+                }
+                let text = match reported.outcome.as_deref() {
+                    Some("cold_booted") => format!("Cold booted VM: {name} (saved state lost)"),
+                    Some(_) => format!("Resumed VM: {name}"),
+                    None => format!("Resumed VM: {name} (the daemon did not report how)"),
+                };
+                print_output(output, &body, text);
             } else {
                 let mut msg = client.error(resp, &format!("VM '{name}'")).await;
                 add_state_remedy(&mut msg, &name);
@@ -3893,6 +3900,67 @@ fn state_remedy(name: &str, state: &str) -> Option<String> {
     }
 }
 
+/// The JSON the CLI prints for a successful resume. `outcome` is `null` for a
+/// legacy daemon that does not report one.
+fn resume_body(name: &str, report: &ResumeReport) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "status": "ok",
+        "action": "resume",
+        "vm": name,
+        "outcome": report.outcome,
+    });
+    if let Some(warning) = &report.warning {
+        body["warning"] = warning.as_str().into();
+    }
+    body
+}
+
+/// The outcomes a daemon reports for a successful resume.
+const RESUME_OUTCOMES: [&str; 4] = ["already_running", "unpaused", "restored", "cold_booted"];
+
+/// What a successful resume answer says. `outcome` is `None` only for the
+/// legacy 204 of a daemon that predates the report: the resume succeeded but
+/// how is not known.
+#[derive(Debug, PartialEq, Eq)]
+struct ResumeReport {
+    outcome: Option<String>,
+    warning: Option<String>,
+}
+
+/// Read the answer to a successful resume. A daemon that predates the outcome
+/// report answers 204 with no body. Every other success must name one of
+/// [`RESUME_OUTCOMES`], because an unreadable or unrecognized 200 does not say
+/// whether the guest woke or was rebuilt from a cold boot.
+fn parse_resume_reply(status: reqwest::StatusCode, body: &[u8]) -> Result<ResumeReport, String> {
+    if status == reqwest::StatusCode::NO_CONTENT {
+        return Ok(ResumeReport {
+            outcome: None,
+            warning: None,
+        });
+    }
+    let unknown = |why: String| {
+        format!(
+            "the daemon accepted the resume but its answer ({status}) {why}; the outcome is unknown, check the VM with `husker get`"
+        )
+    };
+    let value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|error| unknown(format!("could not be read ({error})")))?;
+    let outcome = value
+        .get("outcome")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| unknown("carries no outcome".into()))?;
+    if !RESUME_OUTCOMES.contains(&outcome) {
+        return Err(unknown(format!("reports the unknown outcome '{outcome}'")));
+    }
+    Ok(ResumeReport {
+        outcome: Some(outcome.to_owned()),
+        warning: value
+            .get("warning")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
 /// Add the remedy for a lifecycle command the daemon refused because of the
 /// VM's state. The state comes from the refusal's details, never from the
 /// words of its message, so a VM whose name mentions a state gets no wrong
@@ -4967,7 +5035,8 @@ pub(crate) async fn extract_archive_over(
 /// Human-facing phrase describing what backend a capability requires.
 fn capability_requirement(cap: &str) -> &'static str {
     match cap {
-        "fork" | "snapshot" => "a Firecracker backend (Linux)",
+        "fork" => "a Firecracker backend (Linux)",
+        "snapshot" => "a Firecracker or Apple VZ backend",
         "oci_import" => "a Linux daemon",
         "port_forward" => {
             "a daemon with port forwarding (nftables on Linux, or the userspace proxy on macOS)"
@@ -5155,6 +5224,54 @@ mod tests {
                 ),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn resume_output_of_a_legacy_daemon_satisfies_the_json_contract() {
+        let legacy = ResumeReport {
+            outcome: None,
+            warning: None,
+        };
+        let body = resume_body("dev", &legacy);
+        assert_eq!(command_path_for_output(&body), Some("resume"));
+        structured_output("resume", &body).expect("a null outcome is part of the contract");
+        let reported = ResumeReport {
+            outcome: Some("cold_booted".into()),
+            warning: Some("lost".into()),
+        };
+        structured_output("resume", &resume_body("dev", &reported)).unwrap();
+    }
+
+    #[test]
+    fn resume_accepts_an_empty_body_only_on_204() {
+        use reqwest::StatusCode;
+        let legacy = parse_resume_reply(StatusCode::NO_CONTENT, b"").unwrap();
+        assert_eq!(legacy.outcome, None, "a legacy 204 invents no outcome");
+        let reported = parse_resume_reply(
+            StatusCode::OK,
+            br#"{"outcome":"cold_booted","warning":"lost"}"#,
+        )
+        .unwrap();
+        assert_eq!(reported.outcome.as_deref(), Some("cold_booted"));
+        assert_eq!(reported.warning.as_deref(), Some("lost"));
+        for outcome in RESUME_OUTCOMES {
+            let body = format!(r#"{{"outcome":"{outcome}"}}"#);
+            assert!(parse_resume_reply(StatusCode::OK, body.as_bytes()).is_ok());
+        }
+        for body in [
+            &b""[..],
+            b"<html>",
+            b"{\"outcome\":",
+            b"{}",
+            b"null",
+            br#"{"outcome":null}"#,
+            br#"{"outcome":3}"#,
+            br#"{"outcome":"resumed"}"#,
+            br#"{"outcome":""}"#,
+        ] {
+            let error = parse_resume_reply(StatusCode::OK, body).unwrap_err();
+            assert!(error.contains("outcome is unknown"), "{body:?}: {error}");
         }
     }
 

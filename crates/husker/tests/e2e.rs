@@ -437,7 +437,7 @@ async fn vm_suspend_resume() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 200);
 
     let resp = client
         .get(format!("{base}/v1/vms/e2e-suspend"))
@@ -970,7 +970,7 @@ async fn pause_resume_cycle_macos() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 200);
 
     // Verify VM is functional after resume
     poll_until_agent_ready(&client, base, name).await;
@@ -1024,7 +1024,7 @@ async fn shell_after_pause_resume_macos() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 200);
 
     // Shell should still work
     let mut child = spawn_shell_with_pty(name);
@@ -1152,7 +1152,7 @@ async fn vm_lifecycle_macos() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 204);
+    assert_eq!(resp.status(), 200);
 
     // 8. Verify VM is functional after resume
     poll_until_agent_ready(&client, base, name).await;

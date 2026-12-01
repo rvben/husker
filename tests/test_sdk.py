@@ -146,7 +146,23 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(vm.write_file("/workspace/binary", b"\x00\xff", mode=0o600), 2)
         self.assertEqual(vm.read_file("/workspace/binary"), b"\x00\xff")
         vm.suspend()
-        vm.resume()
+        self.server.override = (200, dict(outcome="cold_booted", warning="state lost"))
+        self.assertEqual(vm.resume(), dict(outcome="cold_booted", warning="state lost"))
+        self.server.override = (204, None)
+        self.assertIsNone(vm.resume())
+        for bad in (
+            dict(name="dev", state="running"),
+            {},
+            None,
+            dict(outcome=None),
+            dict(outcome=5),
+            dict(outcome="resumed"),
+            dict(outcome=""),
+        ):
+            self.server.override = (200, bad)
+            with self.assertRaises(TransportError, msg=repr(bad)):
+                vm.resume()
+        self.server.override = None
         fork = vm.fork("child")
         self.assertEqual(fork.name, "child")
         fork.destroy()

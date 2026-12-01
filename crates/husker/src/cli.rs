@@ -266,12 +266,12 @@ pub(crate) enum Commands {
         #[arg(long)]
         balloon: bool,
 
-        /// Enable idle auto-suspend using the daemon default window (Firecracker only).
+        /// Enable idle auto-suspend using the daemon default window (Firecracker and Apple VZ only).
         /// Conflicts with --idle-timeout.
         #[arg(long, conflicts_with = "idle_timeout")]
         idle: bool,
 
-        /// Auto-suspend after this many seconds idle (Firecracker only, 0 = suspend as
+        /// Auto-suspend after this many seconds idle (Firecracker and Apple VZ only, 0 = suspend as
         /// soon as idle).
         #[arg(long)]
         idle_timeout: Option<u64>,
@@ -336,13 +336,17 @@ pub(crate) enum Commands {
         name: String,
     },
 
-    /// Resume a paused VM
+    /// Resume a paused or suspended VM. If a suspended VM's saved state cannot
+    /// be restored it is cold booted from its disk (memory and running
+    /// processes are lost) and the output says so
     Resume {
         /// VM name
         name: String,
     },
 
-    /// Suspend a VM to disk (full-state snapshot, frees memory; resume to restore)
+    /// Suspend a VM to disk (full-state snapshot, frees memory; resume to restore).
+    /// Firecracker and Apple VZ; on Apple VZ, VMs with host mounts or a
+    /// volume, and EFI or macOS guests, are refused with the reason
     Suspend {
         /// VM name
         name: String,
@@ -507,12 +511,12 @@ pub(crate) enum Commands {
         #[arg(long)]
         balloon: bool,
 
-        /// Enable idle auto-suspend using the daemon default window (Firecracker only).
+        /// Enable idle auto-suspend using the daemon default window (Firecracker and Apple VZ only).
         /// Conflicts with --idle-timeout.
         #[arg(long, conflicts_with = "idle_timeout")]
         idle: bool,
 
-        /// Auto-suspend after this many seconds idle (Firecracker only, 0 = suspend as
+        /// Auto-suspend after this many seconds idle (Firecracker and Apple VZ only, 0 = suspend as
         /// soon as idle).
         #[arg(long)]
         idle_timeout: Option<u64>,
@@ -1340,6 +1344,13 @@ const VM_ACTION: &[F] = &[
     F::required("action", T::String),
     F::required("vm", T::String),
 ];
+const RESUME_OUTPUT: &[F] = &[
+    F::required("status", T::String),
+    F::required("action", T::String),
+    F::required("vm", T::String),
+    F::required("outcome", T::NullableString),
+    F::optional("warning", T::String),
+];
 const NAMED_ACTION: &[F] = &[
     F::required("status", T::String),
     F::required("action", T::String),
@@ -1766,7 +1777,7 @@ pub(crate) const COMMAND_CONTRACTS: &[CommandContract] = &[
     CommandContract::object("info", Effects::ReadOnly, INFO_OUTPUT),
     CommandContract::object("stop", Effects::Idempotent, VM_ACTION),
     CommandContract::object("pause", Effects::Idempotent, VM_ACTION),
-    CommandContract::object("resume", Effects::Idempotent, VM_ACTION),
+    CommandContract::object("resume", Effects::Idempotent, RESUME_OUTPUT),
     CommandContract::object("suspend", Effects::Idempotent, VM_ACTION),
     CommandContract::object("fork", Effects::NonIdempotent, FORK_OUTPUT),
     CommandContract::object("destroy", Effects::Idempotent, VM_ACTION),

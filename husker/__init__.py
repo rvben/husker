@@ -142,7 +142,8 @@ class Client:
         self._token = token
         self._opener = build_opener(_NoRedirect())
 
-    def _request(self, method, path, body=None, *, timeout=None, max_response_bytes=None):
+    def _request(self, method, path, body=None, *, timeout=None, max_response_bytes=None,
+                 with_status=False):
         # Factory endpoints pass their own bound. Others return agent output
         # whose escaped JSON has no fixed size, so they read to the end.
         if max_response_bytes is not None and (type(max_response_bytes) is not int
@@ -160,7 +161,8 @@ class Client:
                 raw = response.read() if max_response_bytes is None else response.read(max_response_bytes + 1)
                 if max_response_bytes is not None and len(raw) > max_response_bytes:
                     raise TransportError("Husker response exceeded the bounded read limit")
-                return json.loads(raw) if raw else None
+                parsed = json.loads(raw) if raw else None
+                return (response.status, parsed) if with_status else parsed
         except HTTPError as error:
             with error:
                 raw = error.read(64 * 1024 + 1)
@@ -224,6 +226,9 @@ class Client:
         sandbox = Sandbox(self, name)
         sandbox.info()
         return sandbox
+
+
+RESUME_OUTCOMES = ("already_running", "unpaused", "restored", "cold_booted")
 
 
 class Sandbox:
@@ -362,7 +367,22 @@ class Sandbox:
         return self.client._request("POST", self._path + "/suspend")
 
     def resume(self):
-        return self.client._request("POST", self._path + "/resume")
+        """Resume the VM and report how: a dict with ``outcome`` (``already_running``,
+        ``unpaused``, ``restored`` or ``cold_booted``) and, when memory could not be
+        restored, a ``warning``. ``cold_booted`` means the saved state was discarded.
+        A daemon that predates the report answers 204 and yields ``None``: the VM
+        resumed but how is unknown. Any other answer, including one without an
+        outcome or with an unrecognized one, raises ``TransportError``.
+        """
+        status, reported = self.client._request("POST", self._path + "/resume", with_status=True)
+        if status == 204 and reported is None:
+            return None
+        outcome = reported.get("outcome") if isinstance(reported, dict) else None
+        if status != 200 or outcome not in RESUME_OUTCOMES:
+            raise TransportError(
+                "Husker resume answer carries no recognized outcome; the result is unknown"
+            )
+        return reported
 
     def fork(self, name):
         _segment(name)

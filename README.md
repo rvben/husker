@@ -215,7 +215,9 @@ Or pass `--config /path/to/config.toml` explicitly. See `config.example.toml` fo
 | macOS ARM64 | Apple Virtualization.framework | Shared NAT (VZ-managed), port forwarding (userspace proxy) | Experimental |
 | Linux x86_64 | QEMU/KVM | TAP + nftables NAT, port forwarding | Experimental |
 
-Intel macOS and Windows are not supported (Windows: use WSL2). Linux also
+macOS 13 (Ventura) or later is required on Apple Silicon; Apple VZ suspend and
+resume need macOS 14 or later. Intel macOS and Windows are not supported
+(Windows: use WSL2). Linux also
 supports aarch64 (agent-less build - see below).
 
 ### Feature support by backend
@@ -236,13 +238,20 @@ supports aarch64 (agent-less build - see below).
 | Per-VM egress allowlist (API `network: filtered`) | ✓ | ✓ | — |
 | Snapshots | ✓ | — | — |
 | Fork / pool checkout | ✓ | — | — |
-| Idle suspend / resume | ✓ | — | — |
+| Suspend / resume, idle suspend | ✓ | — | ✓ ⁵ |
 
 Notes:
 1. Cloud-image boot needs UEFI; Firecracker does direct-kernel boot only, so use `--vmm qemu` on Linux for cloud images.
 2. On macOS, `--volume` and services are not yet supported together with `--cloud-image` (both work with the default rootfs).
 3. Bridged networking requires a cloud-image VM (so `--vmm qemu`) plus the `lan_bridge` config option, and is Linux-only.
 4. Apple Silicon only. See [macOS guests](#macos-guests) below.
+5. Apple VZ saves memory and device state with Virtualization.framework, so
+   running processes survive `husker suspend` and `husker resume`. Each VM is
+   checked individually and refused with the reason when it has host mounts, a
+   persistent volume, or an EFI or macOS guest. If a saved state cannot be
+   restored, `husker resume` boots the VM from its disk and says so (memory and
+   running processes are lost). Fork and pools stay Firecracker-only. A VM is
+   suspendable once it has booted under a daemon that includes this support.
 
 Only the two primary targets (Linux x86_64 and macOS ARM64) ship with the
 embedded guest agent. The Linux ARM64 and Intel-macOS builds are agent-less:

@@ -251,7 +251,7 @@ pub(crate) async fn health<B: VmmBackend + 'static>(
     #[cfg(not(feature = "linux-net"))]
     checks.insert("network_backend".into(), "n/a".into());
     let backend = core.backend_kind();
-    let base = husker_vmm::Capabilities::for_backend(backend);
+    let base = core.backend_capabilities();
     let capabilities = DaemonCapabilities {
         fork: base.fork,
         snapshot: base.snapshot,
@@ -1350,7 +1350,7 @@ pub(crate) async fn pause_vm<B: VmmBackend + 'static>(
     tag = "vms",
     params(("name" = String, Path, description = "VM name")),
     responses(
-        (status = 204, description = "VM resumed"),
+        (status = 200, description = "VM resumed; `outcome` says how, and `warning` explains a cold boot", body = ResumeResponse),
         (status = 404, description = "VM not found", body = ErrorResponse),
         (status = 409, description = "Invalid VM state", body = ErrorResponse),
         (status = 429, description = "Host memory reserve would be exceeded", body = ErrorResponse)
@@ -1359,9 +1359,29 @@ pub(crate) async fn pause_vm<B: VmmBackend + 'static>(
 pub(crate) async fn resume_vm<B: VmmBackend + 'static>(
     State(core): State<SharedCore<B>>,
     Path(name): Path<String>,
-) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
-    core.resume_vm(&name).await.map_err(map_error)?;
-    Ok(StatusCode::NO_CONTENT)
+) -> Result<Json<ResumeResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let response = match core.resume_vm_reported(&name).await.map_err(map_error)? {
+        husker_core::ResumeOutcome::AlreadyRunning => ResumeResponse {
+            outcome: "already_running".into(),
+            warning: None,
+        },
+        husker_core::ResumeOutcome::Unpaused => ResumeResponse {
+            outcome: "unpaused".into(),
+            warning: None,
+        },
+        husker_core::ResumeOutcome::Restored => ResumeResponse {
+            outcome: "restored".into(),
+            warning: None,
+        },
+        husker_core::ResumeOutcome::ColdBooted { reason } => ResumeResponse {
+            outcome: "cold_booted".into(),
+            warning: Some(format!(
+                "the saved state could not be restored, so the VM was booted from its disk \
+                 and its memory and running processes were lost: {reason}"
+            )),
+        },
+    };
+    Ok(Json(response))
 }
 
 #[utoipa::path(

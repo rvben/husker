@@ -346,6 +346,7 @@ pub(crate) static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
         WriteFileRequest,
         WriteFileResponse,
         HealthResponse,
+        ResumeResponse,
         VmCounts,
         ReadyResponse,
         GuestInfoResponse,
@@ -1642,6 +1643,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn resume_of_a_running_vm_reports_the_outcome() {
+        let state = husker_state::StateStore::open_memory().unwrap();
+        let now = jiff::Timestamp::now();
+        state
+            .insert_vm(&husker_state::VmRecord {
+                id: uuid::Uuid::new_v4(),
+                name: "already-up".into(),
+                state: VmLifecycleState::Running,
+                pid: Some(42),
+                vcpu_count: 1,
+                mem_size_mib: 256,
+                vsock_cid: 10,
+                tap_device: None,
+                host_ip: None,
+                guest_ip: None,
+                kernel_path: "/tmp/vmlinux".into(),
+                rootfs_path: "/tmp/rootfs.ext4".into(),
+                created_at: now,
+                updated_at: now,
+                userdata: None,
+                userdata_status: None,
+                userdata_env: None,
+                service_id: None,
+                service_ordinal: None,
+                vmm: BackendKind::Firecracker,
+                boot_mode: BootKind::DirectKernel,
+                balloon: false,
+                volume: None,
+                network: NetworkMode::Nat,
+                last_activity_at: now,
+                suspended_at: None,
+                idle_timeout_secs: None,
+                suspend_ttl_secs: None,
+                auto_resume: true,
+                forked_from: None,
+                egress_policy: None,
+            })
+            .unwrap();
+        let core = make_core(
+            state,
+            husker_storage::StorageConfig {
+                data_dir: std::path::PathBuf::from("/tmp/husker-test"),
+                state_dir: std::path::PathBuf::from("/tmp/husker-test"),
+            },
+            std::path::PathBuf::from("/tmp/husker-test/run"),
+        );
+        let response = router(core)
+            .oneshot(
+                Request::post("/v1/vms/already-up/resume")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = response_json(response).await;
+        assert_eq!(json["outcome"], "already_running");
+        assert!(json.get("warning").is_none(), "{json}");
     }
 
     // ── balloon handler tests ─────────────────────────────────────────

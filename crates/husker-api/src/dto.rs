@@ -695,6 +695,19 @@ impl WsShellOutput {
     }
 }
 
+/// How `POST /v1/vms/{name}/resume` brought the VM back.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct ResumeResponse {
+    /// `already_running` (no-op), `unpaused`, `restored` (suspended VM restored
+    /// with its memory and processes) or `cold_booted` (the saved state could
+    /// not be loaded, so the VM booted from its disk and its memory and
+    /// running processes were lost).
+    pub outcome: String,
+    /// Present for `cold_booted`: why the saved state could not be restored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct HealthResponse {
     pub status: String,
@@ -724,7 +737,10 @@ pub struct VmCounts {
 pub struct DaemonCapabilities {
     /// `husker fork` (fork a suspended VM). Firecracker only.
     pub fork: bool,
-    /// `husker suspend` (full-state snapshot to disk). Firecracker only.
+    /// `husker suspend` (full-state snapshot to disk). Firecracker and Apple
+    /// VZ. On Apple VZ each VM is checked individually: shapes the framework
+    /// cannot save (host mounts, volumes, EFI and macOS guests) are refused
+    /// with the reason when suspended.
     pub snapshot: bool,
     /// `husker image import-oci` (import OCI/Docker images). Linux builds only.
     pub oci_import: bool,

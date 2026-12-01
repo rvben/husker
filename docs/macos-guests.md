@@ -114,8 +114,8 @@ reported). The first boot of a VM takes longer than a Linux microVM;
 - Commands run as root. Skipping Setup Assistant means the guest has no user
   account; create one with `sysadminctl` through `husker exec` if you need it.
 - Not combinable with `--macos`: `--cloud-image`, a kernel, rootfs or initrd,
-  `--volume`, `--mount`, `--disk-size` and SSH keys. Pools, snapshots, fork and
-  idle suspend are not available on the Apple VZ backend.
+  `--volume`, `--mount`, `--disk-size` and SSH keys. Pools, snapshots, fork,
+  suspend and idle suspend are not available for macOS guests.
 - A macOS guest has no serial console, so `husker logs --source serial` is
   empty. Inside the guest the agent logs to `/var/log/husker-guest-agent.log`.
 - Virtualization.framework runs at most two macOS VMs at a time on one Mac
