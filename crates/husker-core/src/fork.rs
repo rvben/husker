@@ -26,11 +26,26 @@ impl<B: VmmBackend> HuskerCore<B> {
     where
         B: 'static,
     {
+        self.fork_vm_with(source_name, fork_name, ForkOptions::default())
+            .await
+    }
+
+    /// [`Self::fork_vm`] with per-fork options (lifetime and owner).
+    #[cfg(feature = "linux-net")]
+    pub async fn fork_vm_with(
+        self: &Arc<Self>,
+        source_name: &str,
+        fork_name: &str,
+        options: ForkOptions,
+    ) -> Result<VmRecord, CoreError>
+    where
+        B: 'static,
+    {
         let core = Arc::clone(self);
         let source = source_name.to_string();
         let fork = fork_name.to_string();
         crate::run_to_completion("fork", fork_name, async move {
-            core.fork_vm_inner(&source, &fork, None).await
+            core.fork_vm_inner(&source, &fork, None, &options).await
         })
         .await
     }
@@ -41,6 +56,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         source_name: &str,
         fork_name: &str,
         pool: Option<&PoolRecord>,
+        options: &ForkOptions,
     ) -> Result<VmRecord, CoreError> {
         info!(%source_name, %fork_name, "forking VM");
         // Validate the caller-supplied fork name before it is used to build any
@@ -49,6 +65,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         // the data dir. Every other resource-creation path validates its name; fork
         // must too.
         validate_resource_name("vm", fork_name)?;
+        let expiration = options.pending_expiration()?;
         if source_name == fork_name {
             return Err(CoreError::InvalidArgument(
                 "fork name must differ from the source name".into(),
@@ -127,6 +144,7 @@ impl<B: VmmBackend> HuskerCore<B> {
                 &mut resources,
                 src_guard,
                 pool.and_then(|p| p.readiness.as_ref()),
+                expiration.as_ref(),
             )
             .await
         {
@@ -158,6 +176,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         resources: &mut AllocatedResources,
         src_guard: tokio::sync::OwnedMutexGuard<()>,
         readiness: Option<&PoolReadiness>,
+        expiration: Option<&PendingVmExpiration>,
     ) -> Result<VmRecord, CoreError> {
         // Fresh host identity for the fork. `cid` is the fork's host-side id: it
         // names the TAP (`husker{cid}`) and derives the MAC, and is what we
@@ -307,8 +326,17 @@ impl<B: VmmBackend> HuskerCore<B> {
             auto_resume: true,
             forked_from: Some(source.id),
         };
+        let expiration = expiration.map(|value| VmExpirationRecord {
+            vm_id: record.id,
+            owner: value.owner.clone(),
+            expires_at: value.expires_at,
+        });
         self.state
-            .commit_vm_from_host_resource_lease(&record, lease.id)
+            .commit_vm_from_host_resource_lease_with_expiration(
+                &record,
+                lease.id,
+                expiration.as_ref(),
+            )
             .map_err(|e| match e {
                 husker_state::StateError::VmAlreadyExists(name) => CoreError::VmAlreadyExists(name),
                 other => CoreError::State(other),
@@ -409,11 +437,20 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// Fork is only available on Linux (Firecracker); the macOS/Apple VZ build
     /// has no snapshot support, so this rejects rather than silently no-opping.
     #[cfg(not(feature = "linux-net"))]
-    pub async fn fork_vm(
+    pub async fn fork_vm(&self, source_name: &str, fork_name: &str) -> Result<VmRecord, CoreError> {
+        self.fork_vm_with(source_name, fork_name, ForkOptions::default())
+            .await
+    }
+
+    /// [`Self::fork_vm`] with per-fork options; rejected like every fork here.
+    #[cfg(not(feature = "linux-net"))]
+    pub async fn fork_vm_with(
         &self,
         _source_name: &str,
         fork_name: &str,
+        options: ForkOptions,
     ) -> Result<VmRecord, CoreError> {
+        options.pending_expiration()?;
         // Reject unsafe fork names identically to the Linux path, so the
         // name-validation contract does not depend on the build feature set.
         validate_resource_name("vm", fork_name)?;

@@ -227,6 +227,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         self: &Arc<Self>,
         pool_name: &str,
         vm_name: Option<&str>,
+        options: ForkOptions,
     ) -> Result<VmRecord, CoreError>
     where
         B: 'static,
@@ -234,7 +235,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         // Resolve the source by the durable identity stored in the pool. Pool
         // and template names may legitimately diverge across legacy state or a
         // future rename; the UUID is the aggregate ownership key.
-        self.checkout_pool_record(self.get_pool(pool_name)?, vm_name)
+        self.checkout_pool_record(self.get_pool(pool_name)?, vm_name, options)
             .await
     }
 
@@ -243,6 +244,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         self: &Arc<Self>,
         pool: PoolRecord,
         vm_name: Option<&str>,
+        options: ForkOptions,
     ) -> Result<VmRecord, CoreError>
     where
         B: 'static,
@@ -264,7 +266,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             let core = Arc::clone(self);
             let member = name.to_owned();
             run_to_completion("pool checkout", name, async move {
-                core.fork_vm_inner(&template.name, &member, Some(&pool))
+                core.fork_vm_inner(&template.name, &member, Some(&pool), &options)
                     .await
             })
             .await
@@ -272,7 +274,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         #[cfg(not(feature = "linux-net"))]
         {
             let _ = pool;
-            self.fork_vm(&template.name, name).await
+            self.fork_vm_with(&template.name, name, options).await
         }
     }
 

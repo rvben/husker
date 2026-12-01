@@ -1424,11 +1424,19 @@ pub(crate) async fn fork_vm<B: VmmBackend + 'static>(
     Path(name): Path<String>,
     Json(req): Json<ForkRequest>,
 ) -> Result<(StatusCode, Json<VmResponse>), (StatusCode, Json<ErrorResponse>)> {
+    let options = husker_core::ForkOptions {
+        expires_after_secs: req.expires_after_secs,
+        owner: req.owner,
+    };
     let record = core
-        .fork_vm(&name, &req.fork_name)
+        .fork_vm_with(&name, &req.fork_name, options)
         .await
         .map_err(map_error)?;
-    Ok((StatusCode::CREATED, Json(record_to_response(record, None))))
+    let expiration = core.get_vm_expiration(record.id).map_err(map_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(record_to_response(record, expiration)),
+    ))
 }
 
 #[utoipa::path(
@@ -2706,11 +2714,19 @@ pub(crate) async fn checkout_pool<B: VmmBackend + 'static>(
 ) -> Result<(StatusCode, Json<VmResponse>), (StatusCode, Json<ErrorResponse>)> {
     let pool = core.get_pool(&name).map_err(map_error)?;
     authorize_pool_readiness(pool.readiness.as_ref(), &policy).map_err(|e| *e)?;
+    let options = husker_core::ForkOptions {
+        expires_after_secs: req.expires_after_secs,
+        owner: req.owner,
+    };
     let vm = core
-        .checkout_pool_record(pool, req.vm_name.as_deref())
+        .checkout_pool_record(pool, req.vm_name.as_deref(), options)
         .await
         .map_err(map_error)?;
-    Ok((StatusCode::CREATED, Json(record_to_response(vm, None))))
+    let expiration = core.get_vm_expiration(vm.id).map_err(map_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(record_to_response(vm, expiration)),
+    ))
 }
 
 fn pool_to_response(r: PoolRecord) -> PoolResponse {

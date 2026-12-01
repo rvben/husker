@@ -2218,3 +2218,137 @@ async fn destroy_failure_keeps_vm_record_present() {
     assert!(matches!(err, CoreError::Vmm(VmmError::ApiError(_))));
     assert_eq!(core.get_vm("vm-destroy-fail").unwrap().state, "running");
 }
+
+#[cfg(feature = "linux-net")]
+fn suspended_fork_source(
+    data_dir: &std::path::Path,
+    state: &husker_state::StateStore,
+) -> husker_state::VmRecord {
+    let source = core_with_vm("source", "suspended", &[])
+        .get_vm("source")
+        .unwrap();
+    state.insert_vm(&source).unwrap();
+    std::fs::create_dir_all(data_dir.join("vms/source")).unwrap();
+    std::fs::write(data_dir.join("vms/source/rootfs.ext4"), b"source disk").unwrap();
+    source
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn fork_honours_expiration_and_owner_like_create() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = husker_state::StateStore::open_memory().unwrap();
+    suspended_fork_source(tmp.path(), &state);
+    let core = fresh_linux_core_with_state(tmp.path(), state, Arc::new(TestHostNetwork::default()));
+
+    let before = jiff::Timestamp::now();
+    let fork = core
+        .fork_vm_with(
+            "source",
+            "clone",
+            husker_core::ForkOptions {
+                expires_after_secs: Some(60),
+                owner: Some("ci-run-7".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let expiration = core
+        .get_vm_expiration(fork.id)
+        .unwrap()
+        .expect("a fork with expires_after_secs must persist an expiration");
+    assert_eq!(expiration.owner.as_deref(), Some("ci-run-7"));
+    let ttl = expiration.expires_at.as_second() - before.as_second();
+    assert!(
+        (59..=62).contains(&ttl),
+        "deadline is {ttl}s from the request"
+    );
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn fork_without_options_never_expires() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = husker_state::StateStore::open_memory().unwrap();
+    suspended_fork_source(tmp.path(), &state);
+    let core = fresh_linux_core_with_state(tmp.path(), state, Arc::new(TestHostNetwork::default()));
+    let fork = core.fork_vm("source", "clone").await.unwrap();
+    assert!(core.get_vm_expiration(fork.id).unwrap().is_none());
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn invalid_fork_expiration_is_rejected_before_any_host_resource() {
+    for (expires_after_secs, owner) in [
+        (Some(0), None),
+        (None, Some("owner without a deadline".to_string())),
+        (Some(60), Some(String::new())),
+        (Some(60), Some("bad\nowner".to_string())),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = husker_state::StateStore::open_memory().unwrap();
+        suspended_fork_source(tmp.path(), &state);
+        let network = Arc::new(TestHostNetwork::default());
+        let core = fresh_linux_core_with_state(tmp.path(), state, network.clone());
+        let error = core
+            .fork_vm_with(
+                "source",
+                "clone",
+                husker_core::ForkOptions {
+                    expires_after_secs,
+                    owner: owner.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CoreError::InvalidArgument(_)),
+            "{expires_after_secs:?}/{owner:?}: {error:?}"
+        );
+        assert!(network.taps.lock().await.is_empty());
+        assert!(core.get_vm("clone").is_err());
+    }
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn pool_checkout_honours_expiration_and_owner() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = husker_state::StateStore::open_memory().unwrap();
+    let source = suspended_fork_source(tmp.path(), &state);
+    let now = jiff::Timestamp::now();
+    let pool = husker_state::PoolRecord {
+        id: Uuid::new_v4(),
+        name: "warm".into(),
+        template_vm_id: source.id,
+        readiness: None,
+        rootfs_path: source.rootfs_path.clone(),
+        kernel_path: source.kernel_path.clone(),
+        initrd_path: None,
+        vcpu_count: None,
+        mem_size_mib: None,
+        created_at: now,
+        updated_at: now,
+    };
+    state.insert_pool(&pool).unwrap();
+    let core = fresh_linux_core_with_state(tmp.path(), state, Arc::new(TestHostNetwork::default()));
+
+    let member = core
+        .checkout_pool(
+            "warm",
+            Some("member"),
+            husker_core::ForkOptions {
+                expires_after_secs: Some(30),
+                owner: Some("agent-3".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let expiration = core.get_vm_expiration(member.id).unwrap().unwrap();
+    assert_eq!(expiration.owner.as_deref(), Some("agent-3"));
+}

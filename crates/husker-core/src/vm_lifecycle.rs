@@ -116,30 +116,9 @@ impl<B: VmmBackend> HuskerCore<B> {
     where
         B: 'static,
     {
-        if expires_after_secs == 0 {
-            return Err(CoreError::InvalidArgument(
-                "expires_after_secs must be greater than zero".into(),
-            ));
-        }
-        if owner.as_ref().is_some_and(|value| {
-            value.is_empty() || value.len() > 255 || value.chars().any(char::is_control)
-        }) {
-            return Err(CoreError::InvalidArgument(
-                "expiration owner must be 1-255 printable characters".into(),
-            ));
-        }
-        let seconds = i64::try_from(expires_after_secs)
-            .map_err(|_| CoreError::InvalidArgument("expires_after_secs is too large".into()))?;
-        let expires_at = jiff::Timestamp::now()
-            .checked_add(jiff::SignedDuration::from_secs(seconds))
-            .map_err(|_| CoreError::InvalidArgument("expiration deadline overflows".into()))?;
-        self.create_to_completion(
-            req,
-            None,
-            true,
-            Some(PendingVmExpiration { owner, expires_at }),
-        )
-        .await
+        let expiration = PendingVmExpiration::new(expires_after_secs, owner)?;
+        self.create_to_completion(req, None, true, Some(expiration))
+            .await
     }
 
     /// Resolve a `run`/`job` rootfs argument to a host path. Accepts a literal

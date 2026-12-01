@@ -164,11 +164,25 @@ pub struct PoolResponse {
     pub updated_at: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+/// Body for `POST /v1/pools/{name}/checkout`.
+///
+/// Unknown fields are rejected: a lifetime or network restriction that the
+/// daemon silently dropped would hand out a VM without the bound the caller
+/// asked for.
+#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CheckoutPoolRequest {
     /// Name for the checked-out VM. Generated from the pool name if omitted.
     #[serde(default)]
     pub vm_name: Option<String>,
+    /// Hard lifetime in seconds. The VM is destroyed at the deadline even if
+    /// busy, exactly like `expires_after_secs` on VM creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_after_secs: Option<u64>,
+    /// Informational correlation key stored with the expiration; requires
+    /// `expires_after_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -260,9 +274,19 @@ pub struct BalloonRequest {
 }
 
 /// Body for `POST /v1/vms/{name}/fork`. `fork_name` is the new VM's name.
-#[derive(Debug, Deserialize, ToSchema)]
+///
+/// Unknown fields are rejected so a dropped restriction cannot go unnoticed.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ForkRequest {
     pub fork_name: String,
+    /// Hard lifetime in seconds, exactly like `expires_after_secs` on VM creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_after_secs: Option<u64>,
+    /// Informational correlation key stored with the expiration; requires
+    /// `expires_after_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// Body for `POST /v1/images/import-oci`: pull an OCI image and register it.
@@ -681,5 +705,29 @@ mod tests {
         .unwrap();
         let legacy: LegacyWsExecOutput = serde_json::from_str(&current).unwrap();
         assert!(matches!(legacy, LegacyWsExecOutput::Started));
+    }
+
+    #[test]
+    fn fork_and_checkout_requests_carry_a_lifetime_and_owner() {
+        let fork: ForkRequest =
+            serde_json::from_str(r#"{"fork_name":"f","expires_after_secs":30,"owner":"agent"}"#)
+                .unwrap();
+        assert_eq!(fork.expires_after_secs, Some(30));
+        assert_eq!(fork.owner.as_deref(), Some("agent"));
+
+        let checkout: CheckoutPoolRequest =
+            serde_json::from_str(r#"{"expires_after_secs":30,"owner":"agent"}"#).unwrap();
+        assert_eq!(checkout.expires_after_secs, Some(30));
+        assert_eq!(checkout.owner.as_deref(), Some("agent"));
+    }
+
+    #[test]
+    fn fork_and_checkout_requests_reject_fields_they_do_not_know() {
+        // A silently dropped lifetime or restriction would hand out an
+        // unbounded VM, so a misspelled or unsupported field is an error.
+        assert!(
+            serde_json::from_str::<ForkRequest>(r#"{"fork_name":"f","expires_in":30}"#).is_err()
+        );
+        assert!(serde_json::from_str::<CheckoutPoolRequest>(r#"{"ttl":30}"#).is_err());
     }
 }

@@ -338,6 +338,56 @@ struct PendingVmExpiration {
     expires_at: jiff::Timestamp,
 }
 
+impl PendingVmExpiration {
+    /// Validate a caller-supplied lifetime and owner and anchor the deadline
+    /// at the current instant. Shared by create, fork and pool checkout so a
+    /// bound is judged identically on every path that mints a VM.
+    fn new(expires_after_secs: u64, owner: Option<String>) -> Result<Self, CoreError> {
+        if expires_after_secs == 0 {
+            return Err(CoreError::InvalidArgument(
+                "expires_after_secs must be greater than zero".into(),
+            ));
+        }
+        if owner.as_ref().is_some_and(|value| {
+            value.is_empty() || value.len() > 255 || value.chars().any(char::is_control)
+        }) {
+            return Err(CoreError::InvalidArgument(
+                "expiration owner must be 1-255 printable characters".into(),
+            ));
+        }
+        let seconds = i64::try_from(expires_after_secs)
+            .map_err(|_| CoreError::InvalidArgument("expires_after_secs is too large".into()))?;
+        let expires_at = jiff::Timestamp::now()
+            .checked_add(jiff::SignedDuration::from_secs(seconds))
+            .map_err(|_| CoreError::InvalidArgument("expiration deadline overflows".into()))?;
+        Ok(Self { owner, expires_at })
+    }
+}
+
+/// Per-VM choices for a fork or pool checkout, matching the create request.
+///
+/// The default inherits everything from the source and never expires.
+#[derive(Debug, Clone, Default)]
+pub struct ForkOptions {
+    /// Hard lifetime in seconds: the VM is destroyed at the deadline even if
+    /// it is busy, exactly like an ephemeral create.
+    pub expires_after_secs: Option<u64>,
+    /// Label stored with the expiration; requires `expires_after_secs`.
+    pub owner: Option<String>,
+}
+
+impl ForkOptions {
+    fn pending_expiration(&self) -> Result<Option<PendingVmExpiration>, CoreError> {
+        match (self.expires_after_secs, self.owner.as_ref()) {
+            (Some(secs), _) => PendingVmExpiration::new(secs, self.owner.clone()).map(Some),
+            (None, Some(_)) => Err(CoreError::InvalidArgument(
+                "owner requires expires_after_secs".into(),
+            )),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
 /// Parameters for creating a host group.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

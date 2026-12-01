@@ -1798,6 +1798,92 @@ mod tests {
         }
     }
 
+    /// A router whose store holds a suspended pool template, so a checkout
+    /// reaches the core's request validation instead of a missing pool.
+    fn router_with_pool(pool: &str) -> axum::Router {
+        let state = husker_state::StateStore::open_memory().unwrap();
+        let mut template = sample_vm_record(pool);
+        template.state = VmLifecycleState::Suspended;
+        state.insert_vm(&template).unwrap();
+        let now = jiff::Timestamp::now();
+        state
+            .insert_pool(&husker_state::PoolRecord {
+                id: uuid::Uuid::new_v4(),
+                name: pool.into(),
+                template_vm_id: template.id,
+                readiness: None,
+                rootfs_path: template.rootfs_path.clone(),
+                kernel_path: template.kernel_path.clone(),
+                initrd_path: None,
+                vcpu_count: None,
+                mem_size_mib: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        let storage = husker_storage::StorageConfig {
+            data_dir: PathBuf::from("/tmp/husker-test"),
+            state_dir: PathBuf::from("/tmp/husker-test"),
+        };
+        router(make_core(
+            state,
+            storage,
+            PathBuf::from("/tmp/husker-test/run"),
+        ))
+    }
+
+    async fn post_json(
+        app: &axum::Router,
+        path: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        (status, response_json(response).await)
+    }
+
+    /// Both endpoints must hand the request's lifetime to the core. An invalid
+    /// lifetime is rejected there before the source is looked up, so a handler
+    /// that drops the field answers 404 or a state error instead of 400.
+    #[tokio::test]
+    async fn fork_and_checkout_forward_the_lifetime_to_the_core() {
+        let app = router_with_pool("tpl");
+        for (path, body) in [
+            (
+                "/v1/vms/tpl/fork",
+                serde_json::json!({ "fork_name": "f", "expires_after_secs": 0 }),
+            ),
+            (
+                "/v1/vms/tpl/fork",
+                serde_json::json!({ "fork_name": "f", "owner": "ci" }),
+            ),
+            (
+                "/v1/pools/tpl/checkout",
+                serde_json::json!({ "vm_name": "f", "expires_after_secs": 0 }),
+            ),
+            (
+                "/v1/pools/tpl/checkout",
+                serde_json::json!({ "vm_name": "f", "owner": "ci" }),
+            ),
+        ] {
+            let (status, json) = post_json(&app, path, body.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{path} {body}: the core must see the lifetime fields: {json}"
+            );
+        }
+    }
+
     #[test]
     fn vm_response_includes_policy_fields() {
         let mut r = sample_vm_record("r");

@@ -369,6 +369,24 @@ async fn openapi_ports_tag_is_cross_platform() {
 }
 
 #[tokio::test]
+async fn openapi_documents_fork_and_checkout_lifetime_contract() {
+    let doc = fetch_openapi().await;
+    for schema_name in ["ForkRequest", "CheckoutPoolRequest"] {
+        let schema = &doc["components"]["schemas"][schema_name];
+        for field in ["expires_after_secs", "owner"] {
+            assert!(
+                schema["properties"].get(field).is_some(),
+                "{field} is missing from {schema_name}: {schema}"
+            );
+        }
+        assert_eq!(
+            schema["additionalProperties"], false,
+            "{schema_name} must reject unknown fields"
+        );
+    }
+}
+
+#[tokio::test]
 async fn openapi_documents_ephemeral_vm_creation_contract() {
     let doc = fetch_openapi().await;
     let request_schema =

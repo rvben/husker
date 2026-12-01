@@ -195,6 +195,7 @@ pub(crate) async fn plan_vm_creation(
                 pool,
                 request: husker_api::CheckoutPoolRequest {
                     vm_name: Some(intent.name),
+                    ..Default::default()
                 },
             },
             diagnostics: Vec::new(),
