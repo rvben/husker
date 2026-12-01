@@ -275,10 +275,94 @@ can coexist. Persisted egress restrictions are validated before allocation and
 installed while the fork's TAP is disconnected; a failure rolls back without
 network exposure. An explicitly persisted empty policy stays deny-all.
 
+A fork or pool checkout chooses its network like a created VM does, through
+`network` (and `egress` for `filtered`) in the API or `--net nat|none` on the CLI.
+The default inherits the source's egress policy. `filtered` installs the given
+rules on the fork's TAP before it joins the bridge, and is refused for a source
+that already has a policy, because every fork inherits that one. `none` keeps the
+NIC the snapshot was taken with but never attaches its TAP to any bridge and
+gives it no address: the guest reaches neither the internet, the LAN nor sibling
+VMs, while exec, file transfer and the agent keep working over vsock. `bridged`
+is refused. A request that cannot be honoured is rejected before any host
+resource is allocated, never answered with NAT. A filtered fork's policy is installed before the guest is restored, so the
+workload never runs unfiltered. Forks also take
+`expires_after_secs` and `owner` with the same meaning as on create; the
+restore, network re-home and a pool's readiness check must all finish within
+that lifetime, or the fork is rolled back. Both request bodies, and the egress
+rules inside them, reject fields they do not know.
+
+A daemon from before this feature ignores `network`, `egress`,
+`expires_after_secs` and `owner` and would give the fork NAT with no lifetime.
+The API therefore has a separate route for a request that carries any of those
+fields, `POST /v1/vms/{name}/fork-restricted` and
+`POST /v1/pools/{name}/checkout-restricted`. Only they accept the four fields;
+the plain routes keep their original body (`fork_name`, `vm_name`) and answer
+422 `invalid_request_body` to any other field. A daemon without the restricted routes answers "no such route"
+(404 `route_not_found` or an empty 404, or 405) before it creates anything. The CLI sends every
+`--net` other than `nat` to the restricted route and reports that answer as an
+outdated daemon (`nothing was created`). It sends no health probe first: a
+probe followed by the request leaves a window in which the daemon can change,
+whereas the route itself is the check. `capabilities.fork_network` in
+`GET /v1/health` still reports whether a daemon can apply a network mode, for
+clients that want to know without sending a request. A client that posts
+`network` to the plain route of an old daemon gets NAT, so use the restricted
+routes for anything that is a boundary.
+
+As defence behind that, the CLI checks the returned record: for `--net none` it
+must say `network: none` and carry no `guest_ip`, otherwise the CLI destroys that
+exact VM and fails. The delete names the id the daemon returned
+(`DELETE /v1/vms/{name}/generation/{id}`), and the daemon compares it under the
+name lock, so a VM that took over the name in the meantime is never destroyed
+(the daemon answers 404 `vm_not_found` and the CLI reports the VM gone). The
+guarded delete is its own route because an older daemon ignores a query string
+on `DELETE /v1/vms/{name}` and would destroy by name; that route now refuses any
+query (400), and an older daemon answers "no such route" on the generation
+route, which the CLI reports as "destroy it manually", never as gone. A
+`filtered` request cannot be checked this way, because the record does not show the egress policy.
+
+An isolated fork's TAP is isolated in two layers. IPv6 is switched off before
+the link comes up, and husker's own nftables table `husker_iso_<tap>` (inet
+family, priority -300) drops every packet the host would receive from, send to
+or forward for the TAP. Without them the host would give the TAP a link-local
+address, and the guest could reach any host service listening on `::` over
+`fe80::...%eth0` even though the TAP leads to no bridge; the table keeps that
+closed if a network manager or hotplug script re-enables IPv6 or adds an address
+later. The table is installed before the TAP exists and before the guest is
+restored, and is removed only when the TAP is deleted (a failed removal fails
+the destroy so it is retried, because TAP names are reused and a stale drop
+table would silence the next guest). On resume the table is installed again, and
+the TAP is recreated or, if it exists, released from any bridge, stripped of
+IPv4 addresses and has IPv6 switched off again. This applies to isolated forks,
+which keep a TAP; `husker run --net none` has no TAP at all.
+
+The fork's lifetime is checked right before the guest is restored, so a lifetime
+spent waiting for the source lock or cloning the disk never resumes the guest.
+The restore itself is not interrupted, so the lifetime can still run out between
+that check and the resume; the final check before the fork is published
+catches it and rolls the fork back. A bridge attach still running at the
+deadline finishes before the TAP and CID are released.
+
+A fork gets the fork's name as its hostname (current guest agents; older ones
+keep the source's). The kernel command line recorded in the snapshot still shows
+the source's boot-time `ip=` address in `/proc/cmdline`; the live address is the
+one the agent configures, so read it from the interface, not the command line.
+
+A suspend or pool template writes the guest's memory to disk, owner-only (mode
+0600 files in a 0700 directory), and every fork starts from that same memory.
+Do not put secrets, tokens or credentials into a VM before suspending it or
+building a pool template from it: they would sit in the memory file and in every
+checkout. Inject them into the fork after it starts.
+
+A pool template's readiness command runs again on every checkout, bounded to 30
+seconds there, and a deadline lost to guest transport errors is `pool_not_ready`
+with the last error in the detail; keep it quick and idempotent (see the README's Hot Pools section).
+
 Forks require guest agent v5 or newer and a **bound VMGenID kernel driver**. The microVM
 kernel build enables `CONFIG_VIRT_DRIVERS=y` and `CONFIG_VMGENID=y`, and rejects a
 configuration that drops VMGenID. Rebuild existing kernels as well as guest images
-before using the stricter fork path. Firecracker emits a new generation identifier
+before using the stricter fork path. A fork from a kernel without it is refused
+with an error that names the kernel file in use and the `CONFIG_VMGENID=y` fix;
+husker never swaps the kernel on its own. Firecracker emits a new generation identifier
 on restore; the Linux driver reseeds the kernel CRNG. This does not reset random
 state, cached credentials, IDs, or external connections inside user applications.
 Warm templates should establish application readiness before capture and avoid

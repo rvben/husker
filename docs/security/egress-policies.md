@@ -32,7 +32,9 @@ recognize `filtered`.
   IPv6 are denied.
 - Input and forwarding rules are replaced atomically in nftables before guest
   boot. The concrete policy is persisted and reconciled at daemon startup.
-- Forked VMs inherit the source VM's pinned policy.
+- Forked VMs inherit the source VM's pinned policy. A source without a policy
+  can be forked with `filtered` rules of its own or with `none`; a source with
+  one cannot be given a different policy at fork time.
 
 The request accepts at most 32 entries and at most 128 resolved concrete rules.
 Wildcards, URLs, CIDRs, port zero, IPv6-only destinations, and non-unicast IPv4
