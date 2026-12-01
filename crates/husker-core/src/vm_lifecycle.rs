@@ -764,6 +764,7 @@ impl<B: VmmBackend> HuskerCore<B> {
                 "backend returned a different prepared VM UUID".into(),
             ));
         }
+        self.require_idle_vm_can_suspend(&idle, info.id).await?;
 
         let userdata_status = req.userdata.as_ref().map(|_| UserdataStatus::Pending);
         let now = jiff::Timestamp::now();
@@ -1064,6 +1065,7 @@ impl<B: VmmBackend> HuskerCore<B> {
                     "backend returned a different prepared VM UUID".into(),
                 ));
             }
+            self.require_idle_vm_can_suspend(&idle, info.id).await?;
 
             let userdata_status = req.userdata.as_ref().map(|_| UserdataStatus::Pending);
             let now = jiff::Timestamp::now();
@@ -1209,6 +1211,7 @@ impl<B: VmmBackend> HuskerCore<B> {
                 "backend returned a different prepared VM UUID".into(),
             ));
         }
+        self.require_idle_vm_can_suspend(&idle, info.id).await?;
 
         let userdata_status = req.userdata.as_ref().map(|_| UserdataStatus::Pending);
         let now = jiff::Timestamp::now();
@@ -1363,8 +1366,28 @@ impl<B: VmmBackend> HuskerCore<B> {
         // Stop competes with suspend/resume/destroy and port-forward mutation
         // on every platform, so resolve the generation only after holding the
         // same per-name mutation lock used by those operations.
+        // A save or restore the backend never completed holds the name lock
+        // indefinitely; interrupt it so this stop does not queue behind it.
+        let stuck = self.lookup_vm(name).ok().and_then(|vm| {
+            self.take_over_stuck_operation(vm.id)
+                .map(|kind| (vm.id, kind))
+        });
         let _stop_guard = self.vm_name_lock(name).lock_owned().await;
-        let record = self.lookup_vm(name)?;
+        let mut record = self.lookup_vm(name)?;
+        let pending = stuck
+            .filter(|(id, _)| *id == record.id)
+            .map(|(_, kind)| kind)
+            .or_else(|| self.wedged_operation(record.id));
+        if let Some(kind) = pending {
+            let cleaned = self.finish_taken_over(&record, kind).await?;
+            if cleaned && kind == crate::long_ops::OperationKind::Restore {
+                // The abandoned restore is gone and the VM is back to what it
+                // was before it: suspended, with its checkpoint intact for a
+                // retry. Stopping it would discard that checkpoint.
+                return Ok(());
+            }
+            record = self.lookup_vm(name)?;
+        }
         self.require_reconciled_fork_source(&record)?;
         self.ensure_vm_is_not_pool_template(&record)?;
         match record.state {
@@ -1467,7 +1490,17 @@ impl<B: VmmBackend> HuskerCore<B> {
         B: 'static,
     {
         let record = self.lookup_vm(name)?;
+        // See `stop_vm`: do not queue behind a save or restore that the
+        // backend never completed.
+        let stuck = self.take_over_stuck_operation(record.id);
         let _name_guard = self.vm_name_lock(name).lock_owned().await;
+        let record = match stuck.or_else(|| self.wedged_operation(record.id)) {
+            Some(kind) => {
+                self.finish_taken_over(&record, kind).await?;
+                self.state.get_vm(record.id)?
+            }
+            None => record,
+        };
         self.destroy_vm_recoverable_locked(&record).await
     }
 
@@ -1853,6 +1886,11 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// capabilities over the API.
     pub fn backend_kind(&self) -> &'static str {
         self.vmm.backend_kind()
+    }
+
+    /// What this daemon's backend can actually do, for advertising over the API.
+    pub fn backend_capabilities(&self) -> husker_vmm::Capabilities {
+        self.vmm.capabilities()
     }
 
     /// List one page of VMs, in creation order, with the state of each

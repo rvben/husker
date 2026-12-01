@@ -1,4 +1,5 @@
 use super::*;
+use crate::long_ops::{Abandoned, OperationKind};
 
 impl<B: VmmBackend> HuskerCore<B> {
     /// Durable per-VM suspend slot: `<data_dir>/suspend/<vm_id>/`.
@@ -40,7 +41,15 @@ impl<B: VmmBackend> HuskerCore<B> {
                 });
             }
         }
-        self.suspend_vm_locked(&record).await
+        // The save waits on the framework with no deadline of its own, so a
+        // client that disconnects must not abandon it between the pause and
+        // the published state.
+        let core = Arc::clone(self);
+        crate::run_to_completion("suspend", name, async move {
+            let _guard = _guard;
+            core.suspend_vm_locked(&record).await
+        })
+        .await
     }
 
     async fn bind_paused_fork(&self, record: &VmRecord) -> Result<(), CoreError> {
@@ -71,6 +80,14 @@ impl<B: VmmBackend> HuskerCore<B> {
     {
         let name = &record.name;
 
+        // Registered before anything is touched, so the daemon's shutdown
+        // either waits for this save or refuses it.
+        let Some(_pass) = self.suspend_gate.enter() else {
+            return Err(CoreError::Io(format!(
+                "daemon is shutting down; '{name}' was not suspended"
+            )));
+        };
+
         // Fail fast before pausing: only backends with full-state snapshot can be
         // suspended. Otherwise a QEMU/Apple VZ VM would be paused, hit
         // `Unsupported` at snapshot time, and have to be un-paused again.
@@ -80,6 +97,10 @@ impl<B: VmmBackend> HuskerCore<B> {
                 record.vmm
             ))));
         }
+        // The backend kind supports snapshots, but a particular VM may not
+        // (Apple VZ refuses shapes and configurations it cannot save). Ask
+        // before pausing so the caller learns why and the guest is untouched.
+        self.vmm.suspend_support(record.id).await?;
 
         // A manual suspend can race startup execution even though the idle
         // policy is shielded by the agent session. End that session before
@@ -111,6 +132,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         // resume the original state unless disk ownership is uncertain. In that
         // case keep vCPUs paused so an operator can preserve and inspect the disks.
         let mut binding_failed = false;
+        let mut abandoned = false;
         let capture = async {
             if paused_by_us {
                 self.vmm.pause_vm(record.id).await?;
@@ -122,7 +144,25 @@ impl<B: VmmBackend> HuskerCore<B> {
                 binding_failed = true;
                 return Err(error);
             }
-            let meta = self.vmm.snapshot_vm(record.id, &paths).await?;
+            // The framework's completion handler is awaited without a
+            // deadline, so an operator's stop or destroy may take the save over.
+            let saved = self
+                .long_ops
+                .run(
+                    record.id,
+                    OperationKind::Save,
+                    self.vmm.snapshot_vm(record.id, &paths),
+                )
+                .await;
+            let meta = match saved {
+                Ok(saved) => saved?,
+                Err(Abandoned) => {
+                    abandoned = true;
+                    return Err(CoreError::Io(format!(
+                        "the save of '{name}' was taken over by a stop or destroy"
+                    )));
+                }
+            };
             let mut manifest = serde_json::json!({
                 "kind": "full",
                 "backend": meta.backend,
@@ -135,15 +175,21 @@ impl<B: VmmBackend> HuskerCore<B> {
             if record.forked_from.is_some() {
                 manifest["fork_rootfs_owner"] = serde_json::json!(record.id);
             }
-            write_file_atomic(
+            // No await between the saved state and the finished manifest: see
+            // `write_private_file_atomic`.
+            write_private_file_atomic(
                 &paths.manifest,
                 &serde_json::to_vec_pretty(&manifest).expect("manifest serializes"),
             )
-            .await
             .map_err(|e| CoreError::Io(format!("write suspend manifest: {e}")))?;
             Ok::<(), CoreError>(())
         };
         if let Err(e) = capture.await {
+            if abandoned {
+                // The taker owns the VM now: no rollback, and the files stay.
+                self.finish_userdata_interruption(record.id);
+                return Err(e);
+            }
             let _ = tokio::fs::remove_dir_all(&slot).await;
             if binding_failed {
                 self.state
@@ -153,8 +199,16 @@ impl<B: VmmBackend> HuskerCore<B> {
                     "fork disk binding failed; '{name}' stays paused to preserve its disks: {e}"
                 )));
             }
-            if paused_by_us {
-                let _ = self.vmm.resume_vm(record.id).await;
+            if paused_by_us && let Err(resume) = self.vmm.resume_vm(record.id).await {
+                // The guest may still be paused. Recording it as running would
+                // hide that, so it stays paused for an explicit resume.
+                let _ = self
+                    .state
+                    .update_vm_state(record.id, VmLifecycleState::Paused);
+                self.finish_userdata_interruption(record.id);
+                return Err(CoreError::Io(format!(
+                    "suspend of '{name}' failed ({e}) and the guest could not be resumed ({resume}); it stays paused"
+                )));
             }
             let _ = self.state.update_vm_state(record.id, original_state);
             self.recover_userdata_after_lifecycle_failure_locked(record, interrupted)
@@ -168,28 +222,76 @@ impl<B: VmmBackend> HuskerCore<B> {
         // public `destroy_vm`, which also takes `vm_name_lock` and would deadlock
         // re-entering it here.
         if let Err(error) = self.vmm.destroy_vm(record.id).await {
-            let _ = tokio::fs::remove_dir_all(&slot).await;
-            if paused_by_us {
-                let _ = self.vmm.resume_vm(record.id).await;
+            // The checkpoint is the only copy of the guest's memory, and a
+            // teardown error does not say what became of the VM: a backend can
+            // fail after it confirmed the guest stopped. Keep the slot unless
+            // the original VM is confirmed running again.
+            match self.vmm.vm_info(record.id).await {
+                Ok(info)
+                    if !matches!(
+                        info.state,
+                        husker_vmm::VmState::Stopped | husker_vmm::VmState::Failed
+                    ) =>
+                {
+                    // Still alive: undo the suspend and drop the checkpoint
+                    // only once the guest runs again.
+                    if paused_by_us && let Err(resume) = self.vmm.resume_vm(record.id).await {
+                        // The row stays "suspending" with the complete slot:
+                        // startup turns a "paused" row into "stopped" before
+                        // reconciliation and would orphan the checkpoint, while
+                        // reconciliation publishes a "suspending" one as
+                        // suspended.
+                        self.finish_userdata_interruption(record.id);
+                        return Err(CoreError::Io(format!(
+                            "suspend of '{name}' failed ({error}) and the guest could not be resumed ({resume}); it stays suspending with its checkpoint kept, which the next daemon start publishes as suspended"
+                        )));
+                    }
+                    let _ = tokio::fs::remove_dir_all(&slot).await;
+                    let _ = self.state.update_vm_state(record.id, original_state);
+                    self.recover_userdata_after_lifecycle_failure_locked(record, interrupted)
+                        .await;
+                    return Err(error.into());
+                }
+                Err(husker_vmm::VmmError::VmNotFound(_)) => {
+                    // The backend no longer tracks the VM: the teardown
+                    // completed and the checkpoint is complete.
+                    warn!(%name, %error, "VM is gone although its teardown reported an error; keeping the checkpoint");
+                }
+                Ok(_) => {
+                    // A backend reports a VM that is still stopping as
+                    // stopped, so the teardown must be confirmed by finishing
+                    // it. While VZ may still own the machine, publishing
+                    // "suspended" would let an immediate resume collide with
+                    // it.
+                    warn!(%name, %error, "VM stopped but its teardown reported an error; finishing it");
+                    match self.vmm.abort_create(record.id).await {
+                        Ok(()) | Err(husker_vmm::VmmError::VmNotFound(_)) => {}
+                        Err(abort) => {
+                            self.finish_userdata_interruption(record.id);
+                            return Err(CoreError::Io(format!(
+                                "suspend of '{name}' saved its state but teardown is unconfirmed ({error}; retry: {abort}); the checkpoint is kept and the VM stays suspending until the daemon restarts"
+                            )));
+                        }
+                    }
+                }
+                Err(unknown) => {
+                    self.finish_userdata_interruption(record.id);
+                    return Err(CoreError::Io(format!(
+                        "suspend of '{name}' saved its state but teardown failed ({error}) and the VM could not be inspected ({unknown}); the checkpoint is kept and the VM stays suspending until the daemon restarts"
+                    )));
+                }
             }
-            let _ = self.state.update_vm_state(record.id, original_state);
-            self.recover_userdata_after_lifecycle_failure_locked(record, interrupted)
-                .await;
-            return Err(error.into());
         }
-        if let Err(error) =
-            self.state
-                .update_vm_runtime(record.id, VmLifecycleState::Suspended, None)
+        // State and the reap anchor go in one statement: a crash between two
+        // writes would leave a suspended row whose TTL never runs.
+        if let Err(error) = self
+            .state
+            .mark_vm_suspended(record.id, jiff::Timestamp::now())
         {
             self.finish_userdata_interruption(record.id);
             return Err(error.into());
         }
         self.finish_userdata_interruption(record.id);
-
-        // Stamp the reap anchor before the network transition, so a crash mid
-        // transition still leaves a suspended VM whose TTL clock is running.
-        self.state
-            .set_suspended_at(record.id, Some(jiff::Timestamp::now()))?;
 
         #[cfg(feature = "linux-net")]
         {
@@ -297,6 +399,91 @@ impl<B: VmmBackend> HuskerCore<B> {
         self.resume_listeners.lock().contains_key(&id)
     }
 
+    /// Take over a save or restore of `id` that has been waiting on the
+    /// backend past the stuck threshold. The caller then takes the name lock,
+    /// which the interrupted operation releases, and calls
+    /// [`Self::finish_taken_over`] under it.
+    pub(crate) fn take_over_stuck_operation(&self, id: Uuid) -> Option<OperationKind> {
+        let kind = self.long_ops.take_over(id)?;
+        warn!(%id, ?kind, "taking over an operation that the backend never completed");
+        Some(kind)
+    }
+
+    /// Tear down what an interrupted `kind` of operation left behind. Runs
+    /// under the VM's name lock; returns whether anything was torn down. The
+    /// checkpoint files stay on disk. A save leaves the VM stopped; a restore
+    /// leaves it suspended, as a failed restore does, so the caller must not
+    /// treat the VM as stopped.
+    ///
+    /// A backend whose framework still holds the machine inside the operation
+    /// cannot be torn down. The VM then stays in the state the operation left,
+    /// is remembered as wedged so a later stop or destroy retries the
+    /// teardown and every other operation refuses, and the error says that
+    /// only a daemon restart ends it. The record is never marked stopped
+    /// while the machine still exists.
+    pub(crate) async fn finish_taken_over(
+        &self,
+        record: &VmRecord,
+        kind: OperationKind,
+    ) -> Result<bool, CoreError> {
+        // The operation may have completed between the interruption and the
+        // lock, so only the state the interrupted operation leaves behind is
+        // cleaned up.
+        let expected = match kind {
+            OperationKind::Save => VmLifecycleState::Suspending,
+            OperationKind::Restore => VmLifecycleState::Suspended,
+        };
+        if record.state != expected {
+            self.wedged.lock().remove(&record.id);
+            return Ok(false);
+        }
+        match self.vmm.abort_create(record.id).await {
+            Ok(()) | Err(husker_vmm::VmmError::VmNotFound(_)) => {}
+            Err(husker_vmm::VmmError::Wedged(detail)) => {
+                warn!(id = %record.id, name = %record.name, %detail, "VM is wedged in an operation the framework never completed");
+                self.wedged.lock().insert(record.id, kind);
+                return Err(wedged_error(record));
+            }
+            Err(error) => {
+                return Err(CoreError::Io(format!(
+                    "could not tear down '{}' after taking over its stuck operation: {error}",
+                    record.name
+                )));
+            }
+        }
+        self.wedged.lock().remove(&record.id);
+        if kind == OperationKind::Save {
+            self.state.mark_vm_stopped(record.id)?;
+            self.finish_userdata_interruption(record.id);
+        }
+        Ok(true)
+    }
+
+    /// The operation a VM was found wedged in by an earlier take-over, if any.
+    pub(crate) fn wedged_operation(&self, id: Uuid) -> Option<OperationKind> {
+        self.wedged.lock().get(&id).copied()
+    }
+
+    /// Refuse an operation on a VM that is wedged until the daemon restarts.
+    pub(crate) fn ensure_not_wedged(&self, record: &VmRecord) -> Result<(), CoreError> {
+        if self.wedged_operation(record.id).is_some() {
+            return Err(wedged_error(record));
+        }
+        Ok(())
+    }
+
+    /// Stop admitting saves for the daemon's shutdown.
+    pub fn quiesce_suspends(&self) {
+        self.suspend_gate.close();
+    }
+
+    /// Wait for the saves in flight, at most `grace`, and return how many are
+    /// still running. A save that outlives the grace leaves its VM
+    /// `suspending` with whatever it wrote; the next start reconciles it.
+    pub async fn wait_for_suspends(&self, grace: std::time::Duration) -> usize {
+        self.suspend_gate.wait_idle(grace).await
+    }
+
     /// Recover VMs interrupted mid-suspend on a previous daemon run.
     ///
     /// A VM in the transient `"suspending"` state was past its snapshot + manifest
@@ -325,7 +512,7 @@ impl<B: VmmBackend> HuskerCore<B> {
                 warn!(pid, vm = %vm.name, "reaped firecracker orphaned by an interrupted suspend");
             }
             let paths = SnapshotPaths::in_dir(self.suspend_slot_dir(vm.id));
-            let slot_complete = match inspect_suspend_slot(&paths).await {
+            let slot_complete = match inspect_suspend_slot(&paths, vm.vmm).await {
                 Ok(complete) => complete,
                 Err(error) => {
                     warn!(vm = %vm.name, %error, "preserving unreadable suspend slot");
@@ -334,8 +521,12 @@ impl<B: VmmBackend> HuskerCore<B> {
                 }
             };
             let recovered_to = if slot_complete {
-                self.state
-                    .update_vm_runtime(vm.id, VmLifecycleState::Suspended, None)?;
+                // One statement, keeping an existing anchor: the TTL clock
+                // must start with the state change or never.
+                self.state.mark_vm_suspended(
+                    vm.id,
+                    vm.suspended_at.unwrap_or_else(jiff::Timestamp::now),
+                )?;
                 "suspended"
             } else {
                 let _ = tokio::fs::remove_dir_all(self.suspend_slot_dir(vm.id)).await;
@@ -476,7 +667,17 @@ impl<B: VmmBackend> HuskerCore<B> {
     }
 
     /// Restore a suspended VM in place (same id/IP/CID/MAC).
-    async fn restore_from_suspend(&self, record: &VmRecord) -> Result<(), CoreError> {
+    ///
+    /// When the backend confirms that it cannot load the saved state and the
+    /// caller allows it (`allow_cold_boot`), it boots the VM from its disk
+    /// instead (reported as [`ResumeOutcome::ColdBooted`]). Every other failure,
+    /// and every failure for a caller that may not cold boot, keeps the VM
+    /// suspended with its slot and the original error.
+    async fn restore_from_suspend(
+        &self,
+        record: &VmRecord,
+        allow_cold_boot: bool,
+    ) -> Result<ResumeOutcome, CoreError> {
         self.require_reconciled_fork_source(record)?;
         let slot = self.suspend_slot_dir(record.id);
         let paths = SnapshotPaths::in_dir(&slot);
@@ -510,43 +711,140 @@ impl<B: VmmBackend> HuskerCore<B> {
                 private_rootfs: bound.then_some(rootfs),
             }
         };
-        let restored = match self.vmm.restore_vm(&paths, target).await {
-            Ok(restored) => restored,
-            Err(error) => {
+        let cold_boot_target = match &target {
+            RestoreTarget::Resume { .. } => Some(target.clone()),
+            _ => None,
+        };
+        let restore = self
+            .long_ops
+            .run(
+                record.id,
+                OperationKind::Restore,
+                self.vmm.restore_vm(&paths, target),
+            )
+            .await;
+        let restored = match restore {
+            Err(Abandoned) => {
+                return Err(CoreError::Io(format!(
+                    "the restore of '{}' was taken over by a stop or destroy",
+                    record.name
+                )));
+            }
+            Ok(Ok(restored)) => restored,
+            Ok(Err(error)) => {
                 // A failed restore can retain the process it spawned, which
                 // would refuse every later resume of this UUID. Release it;
-                // the VM stays suspended with its snapshot for a retry.
+                // the VM stays suspended with its snapshot for a retry unless
+                // the backend can boot it from its disk.
                 if let Err(abort) = self.vmm.abort_create(record.id).await {
                     return Err(CoreError::Io(format!(
                         "resume failed ({error}); restore attempt cleanup pending: {abort}"
                     )));
                 }
-                return Err(error.into());
+                // Only the backend's own refusal of the saved state justifies
+                // discarding it. A timeout, a registry that still holds the
+                // earlier attempt or any other error says nothing about the
+                // state, which a later resume may still load.
+                let state_is_unusable =
+                    matches!(error, husker_vmm::VmmError::SavedStateUnusable(_));
+                let Some(target) =
+                    cold_boot_target.filter(|_| allow_cold_boot && state_is_unusable)
+                else {
+                    return Err(error.into());
+                };
+                return self
+                    .cold_boot_after_failed_restore(record, &paths, target, error)
+                    .await;
             }
         };
+        // The vCPUs already run and the guest may write to its disk, so the
+        // row says running before anything else can delay or fail.
+        self.publish_running_or_abort(record, restored.pid).await?;
+
         // A restored realtime clock can retain the snapshot's old wall time.
         // Current agents reconcile it from the host without altering monotonic
         // timers. Keep old snapshots resumable and report unavailable hooks.
+        // The agent may not be listening yet right after a restore, so retry
+        // the connection until it answers or the window closes.
         let correction = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let stream = self
-                .vmm
-                .vsock_connect(record.id, husker_agent_proto::AGENT_VSOCK_PORT)
-                .await?;
-            let mut connection = crate::agent_client::AgentConnection::new(stream);
-            connection
-                .restore_guest(false, None)
-                .await
-                .map_err(CoreError::Agent)
+            loop {
+                let attempt = async {
+                    let stream = self
+                        .vmm
+                        .vsock_connect(record.id, husker_agent_proto::AGENT_VSOCK_PORT)
+                        .await?;
+                    let mut connection = crate::agent_client::AgentConnection::new(stream);
+                    connection
+                        .restore_guest(false, None)
+                        .await
+                        .map_err(CoreError::Agent)
+                }
+                .await;
+                // A VM the backend does not know will never answer, so only
+                // other failures are retried.
+                match &attempt {
+                    Err(CoreError::Vmm(husker_vmm::VmmError::VmNotFound(_))) | Ok(_) => {
+                        break attempt;
+                    }
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                }
+            }
         })
         .await;
         if !matches!(correction, Ok(Ok(true))) {
             warn!(vm = %record.name, ?correction, "guest wall-clock reconciliation unavailable; use a current guest agent");
         }
-        self.state
-            .update_vm_runtime(record.id, VmLifecycleState::Running, restored.pid)?;
 
         let _ = tokio::fs::remove_dir_all(&slot).await;
+        Ok(ResumeOutcome::Restored)
+    }
+
+    /// Record a VM that the backend just brought up as running. If the write
+    /// fails the guest is torn down again: a running guest behind a
+    /// `suspended` row would write to its disk while the daemon still
+    /// advertises, and may later restore, the old checkpoint.
+    async fn publish_running_or_abort(
+        &self,
+        record: &VmRecord,
+        pid: Option<u32>,
+    ) -> Result<(), CoreError> {
+        if let Err(error) = self
+            .state
+            .update_vm_runtime(record.id, VmLifecycleState::Running, pid)
+        {
+            if let Err(abort) = self.vmm.abort_create(record.id).await {
+                warn!(vm = %record.name, %abort, "could not tear down a VM whose running state was not recorded");
+            }
+            return Err(error.into());
+        }
         Ok(())
+    }
+
+    /// Boot a VM from its disk after its saved state failed to load. The
+    /// failed attempt was already aborted. Applications and in-memory state of
+    /// the suspended guest are lost; the caller is told why.
+    async fn cold_boot_after_failed_restore(
+        &self,
+        record: &VmRecord,
+        paths: &SnapshotPaths,
+        target: RestoreTarget,
+        restore_error: husker_vmm::VmmError,
+    ) -> Result<ResumeOutcome, CoreError> {
+        let booted = match self.vmm.cold_boot_from_snapshot(paths, target).await {
+            Ok(booted) => booted,
+            Err(husker_vmm::VmmError::Unsupported(_)) => return Err(restore_error.into()),
+            Err(boot_error) => {
+                let _ = self.vmm.abort_create(record.id).await;
+                return Err(CoreError::Io(format!(
+                    "resume failed ({restore_error}); cold boot also failed: {boot_error}"
+                )));
+            }
+        };
+        let reason = restore_error.to_string();
+        warn!(vm = %record.name, %reason, "saved state could not be restored; cold booted from disk");
+        self.publish_running_or_abort(record, booted.pid).await?;
+        let _ = tokio::fs::remove_dir_all(self.suspend_slot_dir(record.id)).await;
+        Ok(ResumeOutcome::ColdBooted { reason })
     }
 
     /// Resume a paused or suspended VM.
@@ -566,7 +864,36 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// `false`. Callers that bump an "auto-resumed from idle-suspend" metric
     /// should gate on `true` so neither an already-running race nor an
     /// unrelated pause/unpause cycle is miscounted as an idle auto-resume.
+    ///
+    /// This is the implicit wake used by agent connects, readiness probes and
+    /// connection-triggered resumes. It restores the saved state or fails: a
+    /// cold boot discards guest memory, which only a caller that can tell the
+    /// user (see [`Self::resume_vm_reported`]) may do.
     pub async fn resume_vm(self: &Arc<Self>, name: &str) -> Result<bool, CoreError>
+    where
+        B: 'static,
+    {
+        Ok(self.resume_with(name, false).await?.transitioned())
+    }
+
+    /// The explicit resume: says how the VM came back, and boots a VM from its
+    /// disk when the backend confirms its saved state cannot be loaded (a
+    /// [`ResumeOutcome::ColdBooted`] the caller reports to the user).
+    pub async fn resume_vm_reported(
+        self: &Arc<Self>,
+        name: &str,
+    ) -> Result<ResumeOutcome, CoreError>
+    where
+        B: 'static,
+    {
+        self.resume_with(name, true).await
+    }
+
+    async fn resume_with(
+        self: &Arc<Self>,
+        name: &str,
+        allow_cold_boot: bool,
+    ) -> Result<ResumeOutcome, CoreError>
     where
         B: 'static,
     {
@@ -577,14 +904,19 @@ impl<B: VmmBackend> HuskerCore<B> {
         // the restored process or an aliased legacy source disk.
         crate::run_to_completion("resume", name, async move {
             let _guard = guard;
-            core.resume_vm_locked(&owned_name).await
+            core.resume_vm_locked(&owned_name, allow_cold_boot).await
         })
         .await
     }
 
-    async fn resume_vm_locked(&self, name: &str) -> Result<bool, CoreError> {
+    async fn resume_vm_locked(
+        &self,
+        name: &str,
+        allow_cold_boot: bool,
+    ) -> Result<ResumeOutcome, CoreError> {
         info!(%name, "resuming VM");
         let record = self.lookup_vm(name)?;
+        self.ensure_not_wedged(&record)?;
         self.require_reconciled_fork_source(&record)?;
         self.ensure_vm_is_not_pool_template(&record)?;
         // Only a "suspended" restore removed DNAT and installed resume
@@ -593,6 +925,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         // the idle-suspend lifecycle (no `suspended_at` to clear, no idle
         // timers to reset).
         let restoring_from_suspend = record.state == VmLifecycleState::Suspended;
+        let mut outcome = ResumeOutcome::Unpaused;
         match record.state {
             VmLifecycleState::Paused => {
                 self.resume_paused_guest(&record).await?;
@@ -606,11 +939,11 @@ impl<B: VmmBackend> HuskerCore<B> {
                 // the network first; a failure keeps the VM suspended.
                 #[cfg(feature = "linux-net")]
                 self.restore_suspended_vm_network(&record).await?;
-                self.restore_from_suspend(&record).await?;
+                outcome = self.restore_from_suspend(&record, allow_cold_boot).await?;
             }
             VmLifecycleState::Running => {
                 debug!(%name, "VM already running; resume is a no-op");
-                return Ok(false);
+                return Ok(ResumeOutcome::AlreadyRunning);
             }
             _ => {
                 return Err(CoreError::InvalidState {
@@ -678,17 +1011,64 @@ impl<B: VmmBackend> HuskerCore<B> {
             self.state.set_suspended_at(record.id, None)?;
         }
 
-        Ok(restoring_from_suspend)
+        Ok(outcome)
+    }
+}
+
+/// How a resume brought the VM back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeOutcome {
+    /// The VM was already running; nothing changed.
+    AlreadyRunning,
+    /// A paused VM was un-paused.
+    Unpaused,
+    /// A suspended VM was restored from its saved state.
+    Restored,
+    /// The saved state could not be loaded, so the VM was booted from its
+    /// disk. Guest memory and running processes were lost.
+    ColdBooted {
+        /// Why the saved state could not be restored.
+        reason: String,
+    },
+}
+
+impl ResumeOutcome {
+    /// True when the VM left the `suspended` state (restored or cold booted).
+    pub fn transitioned(&self) -> bool {
+        matches!(self, Self::Restored | Self::ColdBooted { .. })
     }
 }
 
 /// Only confirmed absence permits recovery to discard an incomplete capture.
-async fn inspect_suspend_slot(paths: &SnapshotPaths) -> Result<bool, CoreError> {
+///
+/// The files a complete slot holds follow from the VM's backend as recorded in
+/// the state database, never from the manifest: an unreadable manifest must not
+/// make a complete slot of one layout look incomplete under another.
+async fn inspect_suspend_slot(
+    paths: &SnapshotPaths,
+    vmm: husker_vmm::BackendKind,
+) -> Result<bool, CoreError> {
+    let exists = |path: &PathBuf| {
+        let path = path.clone();
+        async move {
+            tokio::fs::try_exists(&path)
+                .await
+                .map_err(|e| CoreError::Io(format!("inspect suspend slot {}: {e}", path.display())))
+        }
+    };
+    if !exists(&paths.manifest).await? {
+        return Ok(false);
+    }
+    // Apple VZ saves one state file plus its configuration; the others save
+    // guest memory and device state separately.
+    let required = if vmm == husker_vmm::BackendKind::AppleVz {
+        [&paths.vmstate, &paths.config]
+    } else {
+        [&paths.memory, &paths.vmstate]
+    };
     let mut complete = true;
-    for path in [&paths.manifest, &paths.memory, &paths.vmstate] {
-        complete &= tokio::fs::try_exists(path)
-            .await
-            .map_err(|e| CoreError::Io(format!("inspect suspend slot {}: {e}", path.display())))?;
+    for path in required {
+        complete &= exists(path).await?;
     }
     Ok(complete)
 }
@@ -713,5 +1093,15 @@ pub(super) fn checkpoint_binds_fork(
         Some(_) => Err(CoreError::InvalidArgument(
             "suspend manifest's fork root disk owner does not match the VM".into(),
         )),
+    }
+}
+
+/// The error for a VM that a hypervisor operation holds until the daemon
+/// restarts.
+fn wedged_error(record: &VmRecord) -> CoreError {
+    CoreError::InvalidState {
+        name: record.name.clone(),
+        actual: "held by a save or restore that the hypervisor never completed; restart the daemon to end it".into(),
+        expected: "a VM the host can tear down".into(),
     }
 }

@@ -891,18 +891,17 @@ pub(crate) async fn start_daemon(
     }
 }
 
+/// The macOS core with every configured setting applied, including the idle
+/// policy that drives idle suspend and the TTL reaper.
 #[cfg(all(not(feature = "linux-net"), target_os = "macos"))]
-async fn run_mac_daemon<B: husker_vmm::VmmBackend + 'static>(
-    config: Config,
-    listen: SocketAddr,
-    auth: DaemonAuth,
+fn build_mac_core<B: husker_vmm::VmmBackend + 'static>(
+    config: &Config,
+    vmm: B,
     state: husker_state::StateStore,
     storage: husker_storage::StorageConfig,
-    vmm: B,
-) -> Result<()> {
-    let runtime_config = DaemonRuntimeConfig::from_config(&config, auth, listen);
+) -> Arc<husker_core::HuskerCore<B>> {
     let runtime_dir = storage.runtime_dir();
-    let core = Arc::new(
+    Arc::new(
         husker_core::HuskerCore::new(vmm, state, storage, runtime_dir)
             .with_embedded_agent(husker::EMBEDDED_AGENT)
             .with_storage_volume(config.storage_volume)
@@ -920,8 +919,22 @@ async fn run_mac_daemon<B: husker_vmm::VmmBackend + 'static>(
                     .iter()
                     .map(|(k, v)| (k.clone(), profile_to_daemon(v)))
                     .collect(),
-            ),
-    );
+            )
+            .with_idle_policy(config.idle_policy.clone().into()),
+    )
+}
+
+#[cfg(all(not(feature = "linux-net"), target_os = "macos"))]
+async fn run_mac_daemon<B: husker_vmm::VmmBackend + 'static>(
+    config: Config,
+    listen: SocketAddr,
+    auth: DaemonAuth,
+    state: husker_state::StateStore,
+    storage: husker_storage::StorageConfig,
+    vmm: B,
+) -> Result<()> {
+    let runtime_config = DaemonRuntimeConfig::from_config(&config, auth, listen);
+    let core = build_mac_core(&config, vmm, state, storage);
     run_daemon_runtime(core, runtime_config).await
 }
 
@@ -1351,12 +1364,13 @@ async fn run_daemon_runtime<B: husker_vmm::VmmBackend + 'static>(
             config.reclaim_grace_secs,
             workers.shutdown_signal(),
         ));
-        workers.supervise(Some(spawn_idle_policy_loop(
-            Arc::clone(&core),
-            core.idle_policy().poll_interval_secs,
-            workers.shutdown_signal(),
-        )));
     }
+
+    workers.supervise(Some(spawn_idle_policy_loop(
+        Arc::clone(&core),
+        core.idle_policy().poll_interval_secs,
+        workers.shutdown_signal(),
+    )));
 
     let serve = async {
         husker_api::serve_with_auth(
@@ -1370,6 +1384,7 @@ async fn run_daemon_runtime<B: husker_vmm::VmmBackend + 'static>(
     };
     let drain = async {
         core.quiesce_shutdown_ingress();
+        wait_for_suspends_on_shutdown(&core).await;
         match core
             .shutdown_factory_jobs(std::time::Duration::from_secs(15))
             .await
@@ -1499,13 +1514,13 @@ fn spawn_service_reconcile_loop<B: husker_vmm::VmmBackend + 'static>(
     }))
 }
 
-/// Spawn the periodic idle-policy evaluation loop: one `idle_policy_tick` per
+/// Spawn the periodic idle-policy evaluation loop: one `idle_policy_sweep` per
 /// poll interval, suspending idle VMs and reaping expired suspends.
 ///
-/// Only called from the `LinuxNet` daemon runtime: suspend/resume relies on the
-/// nftables DNAT removal and userspace resume listeners that `linux-net`
-/// provides, so the idle policy loop has no basic-runtime counterpart.
-#[cfg(feature = "linux-net")]
+/// Runs on every platform: a VM only carries an idle policy when its backend
+/// can suspend it. On Linux the tick also reads port-forward counters; on macOS
+/// only control-plane activity counts, and a suspended VM wakes through the
+/// control plane (no connect-triggered resume listener).
 fn spawn_idle_policy_loop<B: husker_vmm::VmmBackend + 'static>(
     core: Arc<husker_core::HuskerCore<B>>,
     poll_interval_secs: u64,
@@ -1519,7 +1534,11 @@ fn spawn_idle_policy_loop<B: husker_vmm::VmmBackend + 'static>(
             tokio::select! {
                 biased;
                 () = wait_for_runtime_shutdown(&mut shutdown) => break,
-                _ = ticker.tick() => core.idle_policy_tick().await,
+                _ = ticker.tick() => {
+                    // The actions run as their own tasks: a slow save must not
+                    // delay the next sweep or the other VMs' reaps.
+                    drop(core.idle_policy_sweep().await);
+                }
             }
         }
     })
@@ -1585,6 +1604,27 @@ fn spawn_expiration_loop<B: husker_vmm::VmmBackend + 'static>(
 const DRAIN_DEADLINE: std::time::Duration =
     husker_core::DRAIN_STOP_TIMEOUT.saturating_add(std::time::Duration::from_secs(15));
 
+/// How long shutdown waits for a save already in flight. Saves wait on the
+/// platform without a deadline, so this only bounds the daemon's exit.
+const SUSPEND_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Let saves in flight finish before the VMs are drained. New saves are
+/// already refused. A save still running afterwards leaves its VM
+/// `suspending`, never deleted: startup publishes it as suspended if its
+/// checkpoint was completed and as stopped otherwise.
+async fn wait_for_suspends_on_shutdown<B: husker_vmm::VmmBackend>(
+    core: &husker_core::HuskerCore<B>,
+) {
+    let remaining = core.wait_for_suspends(SUSPEND_SHUTDOWN_GRACE).await;
+    if remaining > 0 {
+        tracing::warn!(
+            remaining,
+            grace_secs = SUSPEND_SHUTDOWN_GRACE.as_secs(),
+            "saves still running at shutdown; their VMs stay suspending until the next start"
+        );
+    }
+}
+
 /// Drain all running/paused VMs before the daemon exits.
 async fn drain_vms_on_shutdown<B: husker_vmm::VmmBackend>(core: &husker_core::HuskerCore<B>) {
     tracing::info!("shutting down, draining VMs");
@@ -1613,6 +1653,27 @@ async fn drain_vms_on_shutdown<B: husker_vmm::VmmBackend>(core: &husker_core::Hu
 #[cfg(test)]
 mod runtime_tests {
     use super::*;
+
+    #[cfg(all(not(feature = "linux-net"), target_os = "macos"))]
+    #[test]
+    fn the_macos_core_applies_the_configured_idle_policy() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.idle_policy.poll_interval_secs = 7;
+        config.idle_policy.default_idle_timeout_secs = 11;
+        config.idle_policy.default_suspend_ttl_secs = 13;
+        let storage = husker_storage::StorageConfig {
+            data_dir: temp.path().to_path_buf(),
+            state_dir: temp.path().to_path_buf(),
+        };
+        let vmm = husker_vmm::apple_vz::AppleVzBackend::new(storage.runtime_dir());
+        let state = husker_state::StateStore::open_memory().unwrap();
+        let core = build_mac_core(&config, vmm, state, storage);
+        let policy = core.idle_policy();
+        assert_eq!(policy.poll_interval_secs, 7);
+        assert_eq!(policy.default_idle_timeout_secs, 11);
+        assert_eq!(policy.default_suspend_ttl_secs, 13);
+    }
 
     #[tokio::test]
     async fn worker_config_errors_prevent_startup_resource_creation_and_fallback() {

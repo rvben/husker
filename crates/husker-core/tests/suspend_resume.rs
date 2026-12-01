@@ -17,11 +17,14 @@ use husker_vmm::{
 };
 use uuid::Uuid;
 
+const DEFAULT_STUCK_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(300);
+
 #[derive(Default)]
 struct Calls {
     paused: Vec<Uuid>,
     snapshot: Vec<Uuid>,
     restore: Vec<Uuid>,
+    cold_boot: Vec<Uuid>,
     legacy_disks: Vec<(std::path::PathBuf, std::path::PathBuf)>,
     destroyed: Vec<Uuid>,
 }
@@ -30,6 +33,14 @@ struct RecordingVmm {
     vms: Mutex<HashMap<Uuid, VmInfo>>,
     calls: Mutex<Calls>,
     snapshot_gate: Mutex<Option<Arc<SnapshotGate>>>,
+    /// VMs whose save never completes, as when a completion handler is lost.
+    hung_snapshots: Mutex<std::collections::HashSet<Uuid>>,
+    /// VMs the hypervisor still holds inside an operation: teardown refuses
+    /// with `Wedged` and leaves them registered, as VZ does while saving.
+    wedged_vms: Mutex<std::collections::HashSet<Uuid>>,
+    /// Called when core connects to the guest agent, to observe what core had
+    /// recorded by then.
+    vsock_observer: Mutex<Option<Box<dyn Fn() + Send>>>,
     restore_gate: Mutex<Option<Arc<SnapshotGate>>>,
     /// When set, `snapshot_vm` returns an error, to exercise capture-failure
     /// rollback in suspend.
@@ -37,6 +48,25 @@ struct RecordingVmm {
     /// When set, `restore_vm` fails after registering the attempt, as
     /// Firecracker does when its snapshot load fails after spawning a child.
     fail_restore: std::sync::atomic::AtomicBool,
+    /// When set, the backend can cold boot a VM from a suspend slot.
+    cold_boot_supported: std::sync::atomic::AtomicBool,
+    /// When set, the cold boot itself fails.
+    fail_cold_boot: std::sync::atomic::AtomicBool,
+    /// Per-VM refusal returned by `suspend_support`.
+    suspend_refusal: Mutex<Option<String>>,
+    /// Slot layout of a single-state-file backend (Apple VZ): a `vmstate` and
+    /// a `config`, no `memory` file.
+    single_file_slot: std::sync::atomic::AtomicBool,
+    /// When set, a failed restore is ambiguous (a timeout) instead of the
+    /// backend's confirmed refusal of the saved state.
+    restore_failure_is_ambiguous: std::sync::atomic::AtomicBool,
+    /// Number of upcoming `destroy_vm` calls that fail after the VM was
+    /// brought down (see `failed_destroy_stops_vm`).
+    destroy_failures_left: std::sync::atomic::AtomicUsize,
+    /// A failing `destroy_vm` leaves the VM stopped (true) or still paused.
+    failed_destroy_stops_vm: std::sync::atomic::AtomicBool,
+    /// `resume_vm` fails, as VZ does while it is still saving.
+    fail_resume: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -51,9 +81,20 @@ impl RecordingVmm {
             vms: Mutex::new(HashMap::new()),
             calls: Mutex::new(Calls::default()),
             snapshot_gate: Mutex::new(None),
+            hung_snapshots: Mutex::new(std::collections::HashSet::new()),
+            wedged_vms: Mutex::new(std::collections::HashSet::new()),
+            vsock_observer: Mutex::new(None),
             restore_gate: Mutex::new(None),
             fail_snapshot: std::sync::atomic::AtomicBool::new(false),
             fail_restore: std::sync::atomic::AtomicBool::new(false),
+            cold_boot_supported: std::sync::atomic::AtomicBool::new(false),
+            fail_cold_boot: std::sync::atomic::AtomicBool::new(false),
+            suspend_refusal: Mutex::new(None),
+            single_file_slot: std::sync::atomic::AtomicBool::new(false),
+            restore_failure_is_ambiguous: std::sync::atomic::AtomicBool::new(false),
+            destroy_failures_left: std::sync::atomic::AtomicUsize::new(0),
+            failed_destroy_stops_vm: std::sync::atomic::AtomicBool::new(false),
+            fail_resume: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -155,7 +196,23 @@ impl VmmBackend for SharedRecordingVmm {
     }
 
     async fn destroy_vm(&self, id: Uuid) -> Result<(), VmmError> {
+        use std::sync::atomic::Ordering::SeqCst;
         self.0.calls.lock().unwrap().destroyed.push(id);
+        if self.0.wedged_vms.lock().unwrap().contains(&id) {
+            return Err(VmmError::Wedged("held by the hypervisor".into()));
+        }
+        let failing = self.0.destroy_failures_left.load(SeqCst) > 0;
+        if failing {
+            self.0.destroy_failures_left.fetch_sub(1, SeqCst);
+        }
+        if failing {
+            if self.0.failed_destroy_stops_vm.load(SeqCst)
+                && let Some(info) = self.0.vms.lock().unwrap().get_mut(&id)
+            {
+                info.state = VmState::Stopped;
+            }
+            return Err(VmmError::ProcessError("injected teardown failure".into()));
+        }
         self.0.vms.lock().unwrap().remove(&id);
         Ok(())
     }
@@ -183,6 +240,9 @@ impl VmmBackend for SharedRecordingVmm {
     }
 
     async fn resume_vm(&self, id: Uuid) -> Result<(), VmmError> {
+        if self.0.fail_resume.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(VmmError::ProcessError("injected resume failure".into()));
+        }
         if let Some(i) = self.0.vms.lock().unwrap().get_mut(&id) {
             i.state = VmState::Running;
         }
@@ -199,6 +259,9 @@ impl VmmBackend for SharedRecordingVmm {
 
     async fn snapshot_vm(&self, id: Uuid, dst: &SnapshotPaths) -> Result<SnapshotMeta, VmmError> {
         self.0.calls.lock().unwrap().snapshot.push(id);
+        if self.0.hung_snapshots.lock().unwrap().contains(&id) {
+            std::future::pending::<()>().await;
+        }
         let gate = { self.0.snapshot_gate.lock().unwrap().take() };
         if let Some(gate) = gate {
             gate.entered.notify_one();
@@ -212,6 +275,18 @@ impl VmmBackend for SharedRecordingVmm {
             return Err(VmmError::ProcessError("injected snapshot failure".into()));
         }
         std::fs::create_dir_all(&dst.dir).unwrap();
+        if self
+            .0
+            .single_file_slot
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            std::fs::write(&dst.vmstate, b"state").unwrap();
+            std::fs::write(&dst.config, b"{}").unwrap();
+            return Ok(SnapshotMeta {
+                backend: "apple_vz".into(),
+                vmm_version: "test".into(),
+            });
+        }
         std::fs::write(&dst.memory, b"mem").unwrap();
         std::fs::write(&dst.vmstate, b"state").unwrap();
         Ok(SnapshotMeta {
@@ -220,14 +295,63 @@ impl VmmBackend for SharedRecordingVmm {
         })
     }
 
+    async fn suspend_support(&self, _id: Uuid) -> Result<(), VmmError> {
+        match self.0.suspend_refusal.lock().unwrap().clone() {
+            Some(reason) => Err(VmmError::Unsupported(reason)),
+            None => Ok(()),
+        }
+    }
+
+    async fn cold_boot_from_snapshot(
+        &self,
+        _src: &SnapshotPaths,
+        target: RestoreTarget,
+    ) -> Result<VmInfo, VmmError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !self.0.cold_boot_supported.load(SeqCst) {
+            return Err(VmmError::Unsupported("no cold boot".into()));
+        }
+        if self.0.fail_cold_boot.load(SeqCst) {
+            return Err(VmmError::ProcessError("injected cold boot failure".into()));
+        }
+        let RestoreTarget::Resume {
+            id,
+            name,
+            vcpu_count,
+            mem_size_mib,
+            vsock_cid,
+            ..
+        } = target
+        else {
+            panic!("cold boot is only for in-place resumes");
+        };
+        let info = VmInfo {
+            id,
+            name,
+            state: VmState::Running,
+            pid: Some(4321),
+            vcpu_count,
+            mem_size_mib,
+            vsock_cid,
+        };
+        let mut vms = self.0.vms.lock().unwrap();
+        assert!(
+            !vms.contains_key(&id),
+            "the failed restore attempt must be aborted before the cold boot"
+        );
+        vms.insert(id, info.clone());
+        self.0.calls.lock().unwrap().cold_boot.push(id);
+        Ok(info)
+    }
+
     async fn restore_vm(
         &self,
         src: &SnapshotPaths,
         target: RestoreTarget,
     ) -> Result<VmInfo, VmmError> {
         assert!(
-            src.memory.exists(),
-            "restore must see the captured memory file"
+            src.memory.exists() || src.config.exists(),
+            "restore must see the captured state"
         );
         let gate = self.0.restore_gate.lock().unwrap().take();
         if let Some(gate) = gate {
@@ -290,14 +414,26 @@ impl VmmBackend for SharedRecordingVmm {
         vms.insert(id, info.clone());
         self.0.calls.lock().unwrap().restore.push(id);
         if failing {
-            return Err(VmmError::ProcessError(
-                "injected snapshot load failure".into(),
-            ));
+            let message = "injected snapshot load failure".to_string();
+            return Err(
+                if self
+                    .0
+                    .restore_failure_is_ambiguous
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    VmmError::ProcessError(message)
+                } else {
+                    VmmError::SavedStateUnusable(message)
+                },
+            );
         }
         Ok(info)
     }
 
     async fn vsock_connect(&self, id: Uuid, _port: u32) -> Result<Self::VsockStream, VmmError> {
+        if let Some(observer) = self.0.vsock_observer.lock().unwrap().as_ref() {
+            observer();
+        }
         Err(VmmError::VmNotFound(id))
     }
 
@@ -340,6 +476,33 @@ fn core_with_lineage(
     name: &str,
     vmm_kind: &str,
     forked_from: Option<Uuid>,
+) -> (
+    Arc<HuskerCore<SharedRecordingVmm>>,
+    Arc<RecordingVmm>,
+    Uuid,
+    tempfile::TempDir,
+) {
+    core_with_options(name, vmm_kind, forked_from, None)
+}
+
+/// `core_with_running_vm` whose stuck-operation threshold is `threshold`.
+fn core_with_stuck_threshold(
+    name: &str,
+    threshold: std::time::Duration,
+) -> (
+    Arc<HuskerCore<SharedRecordingVmm>>,
+    Arc<RecordingVmm>,
+    Uuid,
+    tempfile::TempDir,
+) {
+    core_with_options(name, "firecracker", None, Some(threshold))
+}
+
+fn core_with_options(
+    name: &str,
+    vmm_kind: &str,
+    forked_from: Option<Uuid>,
+    stuck_threshold: Option<std::time::Duration>,
 ) -> (
     Arc<HuskerCore<SharedRecordingVmm>>,
     Arc<RecordingVmm>,
@@ -416,15 +579,14 @@ fn core_with_lineage(
             vec!["8.8.8.8".into(), "1.1.1.1".into()],
             tmp.path().join("run"),
         )
-        .with_host_network(Arc::new(AcceptingHostNetwork)),
+        .with_host_network(Arc::new(AcceptingHostNetwork))
+        .with_stuck_operation_threshold(stuck_threshold.unwrap_or(DEFAULT_STUCK_THRESHOLD)),
     );
     #[cfg(not(feature = "linux-net"))]
-    let core = Arc::new(HuskerCore::new(
-        vmm,
-        state_store,
-        storage,
-        tmp.path().join("run"),
-    ));
+    let core = Arc::new(
+        HuskerCore::new(vmm, state_store, storage, tmp.path().join("run"))
+            .with_stuck_operation_threshold(stuck_threshold.unwrap_or(DEFAULT_STUCK_THRESHOLD)),
+    );
 
     (core, inner, id, tmp)
 }
@@ -1293,4 +1455,848 @@ async fn delete_pool_unknown_is_not_found() {
         core.delete_pool("nope").await,
         Err(CoreError::PoolNotFound(n)) if n == "nope"
     ));
+}
+
+#[tokio::test]
+async fn backend_refusal_is_reported_with_its_reason_before_any_pause() {
+    // Apple VZ advertises snapshot support per backend kind but refuses
+    // particular VMs (host mounts, volumes, EFI guests). The reason must reach
+    // the caller and the VM must be untouched.
+    let (core, vmm, id, _tmp) = core_with_running_vm_backend("vzblocked", "apple_vz");
+    *vmm.suspend_refusal.lock().unwrap() = Some("VMs with host mounts cannot be suspended".into());
+
+    let err = core.suspend_vm("vzblocked").await.unwrap_err();
+    assert!(
+        err.to_string().contains("host mounts cannot be suspended"),
+        "the backend's reason must reach the caller: {err}"
+    );
+    let calls = vmm.calls.lock().unwrap();
+    assert!(calls.paused.is_empty() && calls.snapshot.is_empty());
+    drop(calls);
+    assert_eq!(vm_state(&core, id), "running");
+}
+
+#[tokio::test]
+async fn single_state_file_slot_is_complete_and_round_trips() {
+    // Apple VZ writes `vmstate` + `config` and no `memory` file; a slot is
+    // complete by the backend's own artifact list, not Firecracker's.
+    let (core, vmm, id, tmp) = core_with_running_vm_backend("vzslot", "apple_vz");
+    vmm.single_file_slot
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    core.suspend_vm("vzslot").await.unwrap();
+    let slot = tmp.path().join("suspend").join(id.to_string());
+    assert!(!slot.join("memory").exists() && slot.join("vmstate").exists());
+    assert_eq!(vm_state(&core, id), "suspended");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(slot.join("manifest.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "the manifest must be owner-only");
+    }
+
+    assert!(core.resume_vm("vzslot").await.unwrap());
+    assert_eq!(vm_state(&core, id), "running");
+    assert!(!slot.exists(), "a restored VM discards its slot");
+}
+
+#[tokio::test]
+async fn reconcile_judges_a_suspending_slot_by_its_backend_files() {
+    for (backend, files, expected) in [
+        (
+            "apple_vz",
+            &["manifest.json", "vmstate", "config.json"][..],
+            "suspended",
+        ),
+        ("apple_vz", &["manifest.json", "vmstate"][..], "stopped"),
+        (
+            "firecracker",
+            &["manifest.json", "vmstate", "memory"][..],
+            "suspended",
+        ),
+        ("firecracker", &["manifest.json", "vmstate"][..], "stopped"),
+    ] {
+        let kind: BackendKind = backend.parse().unwrap();
+        let (core, id, tmp) = core_store_with_vm_on("rec", "suspending", kind);
+        let slot = tmp.path().join("suspend").join(id.to_string());
+        std::fs::create_dir_all(&slot).unwrap();
+        for file in files {
+            let content = if *file == "manifest.json" {
+                format!("{{\"backend\":\"{backend}\"}}")
+            } else {
+                "x".into()
+            };
+            std::fs::write(slot.join(file), content).unwrap();
+        }
+        assert_eq!(core.reconcile_suspended_vms().await.unwrap(), 1);
+        assert_eq!(vm_state(&core, id), expected, "{backend} with {files:?}");
+    }
+}
+
+#[tokio::test]
+async fn failed_restore_cold_boots_and_reports_why() {
+    let (core, vmm, id, tmp) = core_with_running_vm_backend("vzcold", "apple_vz");
+    vmm.single_file_slot
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    core.suspend_vm("vzcold").await.unwrap();
+    vmm.fail_restore
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    vmm.cold_boot_supported
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let outcome = core.resume_vm_reported("vzcold").await.unwrap();
+    let husker_core::ResumeOutcome::ColdBooted { reason } = outcome else {
+        panic!("expected a cold boot, got {outcome:?}");
+    };
+    assert!(
+        reason.contains("injected snapshot load failure"),
+        "{reason}"
+    );
+    assert_eq!(vm_state(&core, id), "running");
+    let calls = vmm.calls.lock().unwrap();
+    assert_eq!((calls.restore.len(), calls.cold_boot.len()), (1, 1));
+    drop(calls);
+    let slot = tmp.path().join("suspend").join(id.to_string());
+    assert!(
+        !slot.exists(),
+        "the stale slot must go once the VM runs again"
+    );
+}
+
+#[tokio::test]
+async fn failed_restore_and_failed_cold_boot_stay_suspended_with_both_errors() {
+    let (core, vmm, id, tmp) = core_with_running_vm_backend("vzboth", "apple_vz");
+    vmm.single_file_slot
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    core.suspend_vm("vzboth").await.unwrap();
+    vmm.fail_restore
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    vmm.cold_boot_supported
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    vmm.fail_cold_boot
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let err = core
+        .resume_vm_reported("vzboth")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("injected snapshot load failure"), "{err}");
+    assert!(err.contains("injected cold boot failure"), "{err}");
+    assert_eq!(vm_state(&core, id), "suspended");
+    assert!(tmp.path().join("suspend").join(id.to_string()).exists());
+}
+
+#[tokio::test]
+async fn resume_outcomes_distinguish_restore_unpause_and_noop() {
+    let (core, _vmm, _id, _tmp) = core_with_running_vm("outcomes");
+    assert_eq!(
+        core.resume_vm_reported("outcomes").await.unwrap(),
+        husker_core::ResumeOutcome::AlreadyRunning
+    );
+    core.pause_vm("outcomes").await.unwrap();
+    assert_eq!(
+        core.resume_vm_reported("outcomes").await.unwrap(),
+        husker_core::ResumeOutcome::Unpaused
+    );
+    core.suspend_vm("outcomes").await.unwrap();
+    assert_eq!(
+        core.resume_vm_reported("outcomes").await.unwrap(),
+        husker_core::ResumeOutcome::Restored
+    );
+}
+
+fn arm(flag: &std::sync::atomic::AtomicBool) {
+    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn suspended_vz(
+    name: &str,
+) -> (
+    Arc<RecordingVmm>,
+    Arc<HuskerCore<SharedRecordingVmm>>,
+    Uuid,
+    tempfile::TempDir,
+) {
+    let (core, vmm, id, tmp) = core_with_running_vm_backend(name, "apple_vz");
+    arm(&vmm.single_file_slot);
+    arm(&vmm.cold_boot_supported);
+    (vmm, core, id, tmp)
+}
+
+#[tokio::test]
+async fn implicit_wake_never_cold_boots_over_a_refused_state() {
+    let (vmm, core, id, tmp) = suspended_vz("implicit");
+    core.suspend_vm("implicit").await.unwrap();
+    arm(&vmm.fail_restore);
+
+    let err = core.resume_vm("implicit").await.unwrap_err();
+    assert!(
+        err.to_string().contains("injected snapshot load failure"),
+        "{err}"
+    );
+    assert!(
+        vmm.calls.lock().unwrap().cold_boot.is_empty(),
+        "an implicit wake must not discard the guest's memory by cold booting"
+    );
+    assert_eq!(vm_state(&core, id), "suspended");
+    assert!(tmp.path().join("suspend").join(id.to_string()).exists());
+}
+
+#[tokio::test]
+async fn ambiguous_restore_failure_is_never_cold_booted_even_when_explicit() {
+    let (vmm, core, id, tmp) = suspended_vz("ambiguous");
+    core.suspend_vm("ambiguous").await.unwrap();
+    arm(&vmm.fail_restore);
+    arm(&vmm.restore_failure_is_ambiguous);
+
+    let err = core.resume_vm_reported("ambiguous").await.unwrap_err();
+    assert!(
+        err.to_string().contains("injected snapshot load failure"),
+        "{err}"
+    );
+    assert!(
+        vmm.calls.lock().unwrap().cold_boot.is_empty(),
+        "a timeout or an already-registered VM does not prove the state is unusable"
+    );
+    assert_eq!(vm_state(&core, id), "suspended");
+    assert!(tmp.path().join("suspend").join(id.to_string()).exists());
+}
+
+#[tokio::test]
+async fn teardown_error_after_the_vm_stopped_keeps_the_checkpoint() {
+    let (core, vmm, id, tmp) = core_with_running_vm("tdstopped");
+    vmm.destroy_failures_left
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    arm(&vmm.failed_destroy_stops_vm);
+
+    core.suspend_vm("tdstopped").await.unwrap();
+    assert_eq!(vm_state(&core, id), "suspended");
+    assert!(
+        tmp.path().join("suspend").join(id.to_string()).exists(),
+        "the checkpoint is the only copy of the guest's memory"
+    );
+}
+
+#[tokio::test]
+async fn teardown_error_with_the_vm_alive_resumes_it_and_reports() {
+    let (core, vmm, id, tmp) = core_with_running_vm("tdalive");
+    vmm.destroy_failures_left
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+
+    let err = core.suspend_vm("tdalive").await.unwrap_err();
+    assert!(
+        err.to_string().contains("injected teardown failure"),
+        "{err}"
+    );
+    assert_eq!(vm_state(&core, id), "running");
+    assert!(!tmp.path().join("suspend").join(id.to_string()).exists());
+}
+
+#[tokio::test]
+async fn teardown_error_with_an_unresumable_vm_keeps_the_checkpoint_for_startup_reconcile() {
+    let (core, vmm, id, tmp) = core_with_running_vm("tdstuck");
+    vmm.destroy_failures_left
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    arm(&vmm.fail_resume);
+
+    let err = core.suspend_vm("tdstuck").await.unwrap_err();
+    assert!(err.to_string().contains("stays suspending"), "{err}");
+    // Startup converts "paused" rows to "stopped" before reconciliation, which
+    // reads only "suspending" rows, so the row must not be "paused".
+    assert_eq!(vm_state(&core, id), "suspending");
+    assert!(tmp.path().join("suspend").join(id.to_string()).exists());
+
+    assert_eq!(core.reconcile_suspended_vms().await.unwrap(), 1);
+    assert_eq!(vm_state(&core, id), "suspended");
+    assert!(tmp.path().join("suspend").join(id.to_string()).exists());
+}
+
+#[tokio::test]
+async fn unconfirmed_teardown_keeps_the_vm_suspending_instead_of_reporting_success() {
+    let (core, vmm, id, tmp) = core_with_running_vm("tdunsure");
+    // The first teardown fails and the backend reports the VM stopped (as VZ
+    // does while it is still stopping); the retry fails as well.
+    vmm.destroy_failures_left
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    arm(&vmm.failed_destroy_stops_vm);
+
+    let err = core.suspend_vm("tdunsure").await.unwrap_err();
+    assert!(err.to_string().contains("teardown is unconfirmed"), "{err}");
+    assert_eq!(vm_state(&core, id), "suspending");
+    assert!(tmp.path().join("suspend").join(id.to_string()).exists());
+}
+
+#[tokio::test]
+async fn a_liveness_probe_that_lost_a_race_does_not_orphan_the_new_checkpoint() {
+    let (core, _vmm, id, tmp) = core_with_running_vm("probe");
+    let store = husker_state::StateStore::open(&tmp.path().join("test.db")).unwrap();
+    // A `list` read the row while the VM was running ...
+    let stale = store.get_vm(id).unwrap();
+    // ... and the suspend finished before its probe ran.
+    core.suspend_vm("probe").await.unwrap();
+    assert_eq!(vm_state(&core, id), "suspended");
+
+    let seen = core.refresh_vm_liveness(&stale).await;
+    assert_eq!(
+        vm_state(&core, id),
+        "suspended",
+        "the checkpoint was orphaned"
+    );
+    assert_eq!(seen.state, husker_state::VmLifecycleState::Suspended);
+    assert!(tmp.path().join("suspend").join(id.to_string()).exists());
+}
+
+/// Make SQLite reject every write that would record a VM as running.
+fn reject_running_writes(tmp: &tempfile::TempDir) {
+    rusqlite::Connection::open(tmp.path().join("test.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_running BEFORE UPDATE ON vms
+             WHEN NEW.state = 'running'
+             BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_cold_boot_whose_running_state_cannot_be_recorded_is_torn_down() {
+    let (core, vmm, id, tmp) = core_with_running_vm_backend("coldpub", "apple_vz");
+    arm(&vmm.single_file_slot);
+    core.suspend_vm("coldpub").await.unwrap();
+    arm(&vmm.fail_restore);
+    arm(&vmm.cold_boot_supported);
+    reject_running_writes(&tmp);
+
+    core.resume_vm_reported("coldpub").await.unwrap_err();
+
+    assert_eq!(vm_state(&core, id), "suspended");
+    assert!(
+        vmm.vms.lock().unwrap().get(&id).is_none(),
+        "a guest is still running behind a suspended row"
+    );
+    assert!(tmp.path().join("suspend").join(id.to_string()).exists());
+}
+
+#[tokio::test]
+async fn a_restore_whose_running_state_cannot_be_recorded_is_torn_down() {
+    let (core, vmm, id, tmp) = core_with_running_vm_backend("restpub", "apple_vz");
+    arm(&vmm.single_file_slot);
+    core.suspend_vm("restpub").await.unwrap();
+    reject_running_writes(&tmp);
+
+    core.resume_vm_reported("restpub").await.unwrap_err();
+
+    assert_eq!(vm_state(&core, id), "suspended");
+    assert!(
+        vmm.vms.lock().unwrap().get(&id).is_none(),
+        "a guest is still running behind a suspended row"
+    );
+    assert!(tmp.path().join("suspend").join(id.to_string()).exists());
+}
+
+/// A second running VM next to the one `core_with_running_vm` made, written
+/// through a second handle on the same database.
+fn add_running_vm(
+    store: &husker_state::StateStore,
+    vmm: &RecordingVmm,
+    first: Uuid,
+    name: &str,
+) -> Uuid {
+    let mut record = store.get_vm(first).unwrap();
+    record.id = Uuid::new_v4();
+    record.name = name.into();
+    record.vsock_cid += 1;
+    record.tap_device = Some(format!("tap-{name}"));
+    store.insert_vm(&record).unwrap();
+    vmm.vms.lock().unwrap().insert(
+        record.id,
+        VmInfo {
+            id: record.id,
+            name: name.into(),
+            state: VmState::Running,
+            pid: Some(9998),
+            vcpu_count: 1,
+            mem_size_mib: 128,
+            vsock_cid: record.vsock_cid,
+        },
+    );
+    record.id
+}
+
+#[tokio::test]
+async fn a_slow_idle_suspend_does_not_hold_up_the_other_vms() {
+    let (core, vmm, first, tmp) = core_with_running_vm("idle-a");
+    let store = husker_state::StateStore::open(&tmp.path().join("test.db")).unwrap();
+    let second = add_running_vm(&store, &vmm, first, "idle-b");
+    for id in [first, second] {
+        store.set_idle_policy(id, Some(1), Some(0), true).unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+
+    let gate = Arc::new(SnapshotGate::default());
+    *vmm.snapshot_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let entered = gate.entered.notified();
+    let handles = core.idle_policy_sweep().await;
+    assert_eq!(handles.len(), 2);
+    entered.await;
+
+    // One save is stuck inside the backend; the other VM must still suspend.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let states = [vm_state(&core, first), vm_state(&core, second)];
+        if states.iter().filter(|s| *s == "suspended").count() == 1 {
+            assert!(states.iter().any(|s| s == "suspending"), "{states:?}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the second VM waited behind the slow save: {states:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        core.idle_policy_sweep().await.is_empty(),
+        "a VM with an action in flight must not get another"
+    );
+
+    gate.release.notify_one();
+    for handle in handles {
+        handle.await.unwrap();
+    }
+    assert_eq!(vm_state(&core, first), "suspended");
+    assert_eq!(vm_state(&core, second), "suspended");
+}
+
+#[tokio::test]
+async fn a_client_that_gives_up_does_not_abandon_a_suspend_mid_save() {
+    let (core, vmm, id, _tmp) = core_with_running_vm("abandoned");
+    let gate = Arc::new(SnapshotGate::default());
+    *vmm.snapshot_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let entered = gate.entered.notified();
+
+    let waiting = tokio::spawn({
+        let core = Arc::clone(&core);
+        async move {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                core.suspend_vm("abandoned"),
+            )
+            .await
+        }
+    });
+    entered.await;
+    assert!(
+        waiting.await.unwrap().is_err(),
+        "the request is dropped mid-save"
+    );
+
+    gate.release.notify_one();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while vm_state(&core, id) != "suspended" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the save was abandoned with the request: {}",
+            vm_state(&core, id)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+fn hang_snapshot(vmm: &RecordingVmm, id: Uuid) {
+    vmm.hung_snapshots.lock().unwrap().insert(id);
+}
+
+async fn wait_until_save_is_in_the_backend(vmm: &RecordingVmm, id: Uuid) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !vmm.calls.lock().unwrap().snapshot.contains(&id) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the save never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn stop_takes_over_a_save_the_backend_never_completes() {
+    let (core, vmm, id, tmp) =
+        core_with_stuck_threshold("wedged-stop", std::time::Duration::from_millis(300));
+    hang_snapshot(&vmm, id);
+    let saving = tokio::spawn({
+        let core = Arc::clone(&core);
+        async move { core.suspend_vm("wedged-stop").await }
+    });
+    wait_until_save_is_in_the_backend(&vmm, id).await;
+
+    // Before the threshold the save is still a legitimate wait: the stop
+    // queues behind it like any other operation.
+    let early = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        core.stop_vm("wedged-stop"),
+    )
+    .await;
+    assert!(early.is_err(), "taken over before the threshold");
+    assert_eq!(vm_state(&core, id), "suspending");
+
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        core.stop_vm("wedged-stop"),
+    )
+    .await
+    .expect("the stop queued behind the stuck save")
+    .unwrap();
+
+    assert_eq!(vm_state(&core, id), "stopped");
+    assert!(
+        vmm.calls.lock().unwrap().destroyed.contains(&id),
+        "the backend instance was not torn down"
+    );
+    assert!(
+        tmp.path().join("suspend").join(id.to_string()).exists(),
+        "the checkpoint files were removed"
+    );
+    assert!(
+        saving.await.unwrap().is_err(),
+        "the interrupted save reports a failure"
+    );
+    assert_eq!(vm_state(&core, id), "stopped", "the save came back to life");
+}
+
+#[tokio::test]
+async fn stop_takes_over_a_restore_the_backend_never_completes() {
+    let (core, vmm, id, tmp) =
+        core_with_stuck_threshold("wedged-restore", std::time::Duration::from_millis(300));
+    core.suspend_vm("wedged-restore").await.unwrap();
+    let gate = Arc::new(SnapshotGate::default());
+    *vmm.restore_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let entered = gate.entered.notified();
+    let resuming = tokio::spawn({
+        let core = Arc::clone(&core);
+        async move { core.resume_vm("wedged-restore").await }
+    });
+    entered.await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let destroyed_before = vmm.calls.lock().unwrap().destroyed.len();
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        core.stop_vm("wedged-restore"),
+    )
+    .await
+    .expect("the stop queued behind the stuck restore")
+    .unwrap();
+
+    // The abandoned restore is torn down and the VM is what it was before
+    // it: suspended, with the checkpoint kept for a retry.
+    assert_eq!(vm_state(&core, id), "suspended");
+    assert!(
+        vmm.calls.lock().unwrap().destroyed.len() > destroyed_before,
+        "the half-restored instance was not torn down"
+    );
+    let slot = SnapshotPaths::in_dir(tmp.path().join("suspend").join(id.to_string()));
+    assert!(
+        slot.vmstate.exists(),
+        "the stop discarded the checkpoint of a VM that never left it"
+    );
+    assert!(resuming.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn destroy_takes_over_a_save_the_backend_never_completes() {
+    let (core, vmm, id, _tmp) =
+        core_with_stuck_threshold("wedged-destroy", std::time::Duration::from_millis(200));
+    hang_snapshot(&vmm, id);
+    let saving = tokio::spawn({
+        let core = Arc::clone(&core);
+        async move { core.suspend_vm("wedged-destroy").await }
+    });
+    wait_until_save_is_in_the_backend(&vmm, id).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        core.destroy_vm("wedged-destroy"),
+    )
+    .await
+    .expect("the destroy queued behind the stuck save")
+    .unwrap();
+
+    assert!(
+        core.get_vm("wedged-destroy").is_err(),
+        "the VM still exists"
+    );
+    assert!(vmm.calls.lock().unwrap().destroyed.contains(&id));
+    assert!(saving.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn a_stuck_idle_save_gives_its_slot_back_but_keeps_its_claim() {
+    let (core, vmm, first, tmp) =
+        core_with_stuck_threshold("stuck-0", std::time::Duration::from_millis(2000));
+    let store = husker_state::StateStore::open(&tmp.path().join("test.db")).unwrap();
+    // Opted out of the idle policy until the stuck saves hold every slot.
+    let healthy = add_running_vm(&store, &vmm, first, "healthy");
+    let mut stuck = vec![first];
+    for n in 1..4 {
+        stuck.push(add_running_vm(&store, &vmm, first, &format!("stuck-{n}")));
+    }
+    for id in &stuck {
+        hang_snapshot(&vmm, *id);
+        store.set_idle_policy(*id, Some(1), Some(0), true).unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let first_pass = core.idle_policy_sweep().await;
+    assert_eq!(first_pass.len(), 4, "every idle VM gets an action");
+    for id in &stuck {
+        wait_until_save_is_in_the_backend(&vmm, *id).await;
+    }
+
+    // All four slots are held by saves the backend will never finish.
+    store
+        .set_idle_policy(healthy, Some(1), Some(0), true)
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let second_pass = core.idle_policy_sweep().await;
+    assert_eq!(
+        second_pass.len(),
+        1,
+        "a VM whose action is unresolved was given a second one"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(
+        vm_state(&core, healthy),
+        "running",
+        "the healthy VM ran before any slot was free"
+    );
+    for handle in second_pass {
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("the healthy VM's action never got a slot")
+            .unwrap();
+    }
+    assert_eq!(vm_state(&core, healthy), "suspended");
+}
+
+#[tokio::test]
+async fn shutdown_refuses_new_saves_and_idle_actions() {
+    let (core, _vmm, id, tmp) = core_with_running_vm("shutdown-gate");
+    let store = husker_state::StateStore::open(&tmp.path().join("test.db")).unwrap();
+    store.set_idle_policy(id, Some(1), Some(0), true).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+
+    core.quiesce_shutdown_ingress();
+
+    assert!(core.idle_policy_sweep().await.is_empty());
+    let err = core.suspend_vm("shutdown-gate").await.unwrap_err();
+    assert!(err.to_string().contains("shutting down"), "{err}");
+    assert_eq!(vm_state(&core, id), "running");
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_a_save_in_flight() {
+    let (core, vmm, id, _tmp) = core_with_running_vm("shutdown-wait");
+    let gate = Arc::new(SnapshotGate::default());
+    *vmm.snapshot_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let entered = gate.entered.notified();
+    let saving = tokio::spawn({
+        let core = Arc::clone(&core);
+        async move { core.suspend_vm("shutdown-wait").await }
+    });
+    entered.await;
+
+    core.quiesce_shutdown_ingress();
+    let waiting = tokio::spawn({
+        let core = Arc::clone(&core);
+        async move {
+            core.wait_for_suspends(std::time::Duration::from_secs(10))
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(!waiting.is_finished(), "shutdown did not wait for the save");
+
+    gate.release.notify_one();
+    assert_eq!(waiting.await.unwrap(), 0);
+    assert_eq!(
+        vm_state(&core, id),
+        "suspended",
+        "the save was cut short by shutdown"
+    );
+    saving.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_leaves_a_save_that_outlives_the_grace_suspending() {
+    let (core, vmm, id, _tmp) = core_with_running_vm("shutdown-grace");
+    hang_snapshot(&vmm, id);
+    let saving = tokio::spawn({
+        let core = Arc::clone(&core);
+        async move { core.suspend_vm("shutdown-grace").await }
+    });
+    wait_until_save_is_in_the_backend(&vmm, id).await;
+
+    core.quiesce_shutdown_ingress();
+    let remaining = core
+        .wait_for_suspends(std::time::Duration::from_millis(200))
+        .await;
+    assert_eq!(remaining, 1);
+    let report = core.drain_vms().await;
+    assert_eq!(report.stopped, 0, "the drain stopped a VM that is mid-save");
+    assert_eq!(
+        vm_state(&core, id),
+        "suspending",
+        "the row was changed or deleted"
+    );
+    saving.abort();
+}
+
+#[tokio::test]
+async fn reconcile_starts_the_ttl_clock_of_a_recovered_suspend() {
+    let (core, id, tmp) = core_store_with_vm("ttlrecover", "suspending");
+    write_valid_suspend_slot(tmp.path(), id);
+    assert!(core.get_vm("ttlrecover").unwrap().suspended_at.is_none());
+
+    core.reconcile_suspended_vms().await.unwrap();
+    assert!(
+        core.get_vm("ttlrecover").unwrap().suspended_at.is_some(),
+        "without suspended_at the TTL reaper never considers the VM"
+    );
+}
+
+#[tokio::test]
+async fn failed_save_with_an_unresumable_vm_stays_paused_not_running() {
+    let (core, vmm, id, _tmp) = core_with_running_vm("savestuck");
+    arm(&vmm.fail_snapshot);
+    arm(&vmm.fail_resume);
+
+    let err = core.suspend_vm("savestuck").await.unwrap_err();
+    assert!(err.to_string().contains("stays paused"), "{err}");
+    assert_eq!(
+        vm_state(&core, id),
+        "paused",
+        "core must not record running for a guest VZ still holds in Saving"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reconcile_keeps_a_complete_vz_slot_whose_manifest_is_unreadable() {
+    let kind: BackendKind = "apple_vz".parse().unwrap();
+    let (core, id, tmp) = core_store_with_vm_on("badmanifest", "suspending", kind);
+    let slot = tmp.path().join("suspend").join(id.to_string());
+    std::fs::create_dir_all(&slot).unwrap();
+    for file in ["vmstate", "config.json"] {
+        std::fs::write(slot.join(file), "x").unwrap();
+    }
+    std::fs::write(slot.join("manifest.json"), "{ not json").unwrap();
+
+    assert_eq!(core.reconcile_suspended_vms().await.unwrap(), 1);
+    assert_eq!(vm_state(&core, id), "suspended");
+    assert!(slot.join("vmstate").exists());
+}
+
+#[tokio::test]
+async fn a_machine_the_hypervisor_still_holds_is_never_recorded_as_torn_down() {
+    let (core, vmm, id, _tmp) =
+        core_with_stuck_threshold("held-save", std::time::Duration::from_millis(200));
+    hang_snapshot(&vmm, id);
+    vmm.wedged_vms.lock().unwrap().insert(id);
+    let saving = tokio::spawn({
+        let core = Arc::clone(&core);
+        async move { core.suspend_vm("held-save").await }
+    });
+    wait_until_save_is_in_the_backend(&vmm, id).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    for attempt in ["stop", "stop again", "destroy", "resume"] {
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            match attempt {
+                "destroy" => core.destroy_vm("held-save").await.map(|_| ()),
+                "resume" => core.resume_vm("held-save").await.map(|_| ()),
+                _ => core.stop_vm("held-save").await,
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{attempt} hung on a wedged machine"));
+        let error = result.expect_err(attempt).to_string();
+        assert!(
+            error.contains("restart the daemon"),
+            "{attempt} must say what ends it: {error}"
+        );
+        assert_eq!(
+            vm_state(&core, id),
+            "suspending",
+            "{attempt} recorded a machine the hypervisor still holds as gone"
+        );
+    }
+    assert!(core.get_vm("held-save").is_ok(), "the VM row must stay");
+
+    // Once the hypervisor lets go, the next stop completes the teardown.
+    vmm.wedged_vms.lock().unwrap().remove(&id);
+    core.stop_vm("held-save").await.unwrap();
+    assert_eq!(vm_state(&core, id), "stopped");
+    assert!(saving.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn a_restore_the_hypervisor_still_holds_keeps_its_checkpoint_and_refuses_work() {
+    let (core, vmm, id, tmp) =
+        core_with_stuck_threshold("held-restore", std::time::Duration::from_millis(300));
+    core.suspend_vm("held-restore").await.unwrap();
+    let gate = Arc::new(SnapshotGate::default());
+    *vmm.restore_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    vmm.wedged_vms.lock().unwrap().insert(id);
+    let entered = gate.entered.notified();
+    let resuming = tokio::spawn({
+        let core = Arc::clone(&core);
+        async move { core.resume_vm("held-restore").await }
+    });
+    entered.await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        core.stop_vm("held-restore"),
+    )
+    .await
+    .expect("stop hung on a wedged machine")
+    .expect_err("stop must not claim success")
+    .to_string();
+    assert!(error.contains("restart the daemon"), "{error}");
+    let resume_error = core
+        .resume_vm("held-restore")
+        .await
+        .expect_err("a resume must not start a second restore")
+        .to_string();
+    assert!(
+        resume_error.contains("restart the daemon"),
+        "{resume_error}"
+    );
+    assert_eq!(vm_state(&core, id), "suspended");
+    let slot = SnapshotPaths::in_dir(tmp.path().join("suspend").join(id.to_string()));
+    assert!(slot.vmstate.exists(), "the checkpoint must survive");
+    assert!(resuming.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn the_guest_clock_is_reconciled_only_after_the_vm_is_recorded_running() {
+    let (core, vmm, id, _tmp) = core_with_running_vm("clock-order");
+    core.suspend_vm("clock-order").await.unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let core = Arc::clone(&core);
+        let seen = Arc::clone(&seen);
+        *vmm.vsock_observer.lock().unwrap() = Some(Box::new(move || {
+            seen.lock().unwrap().push(vm_state(&core, id));
+        }));
+    }
+    core.resume_vm("clock-order").await.unwrap();
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty(), "the clock hook never ran");
+    assert!(
+        seen.iter().all(|state| state == "running"),
+        "the guest ran with the row still {seen:?}, so a daemon exit in the clock window loses the checkpoint it already outran"
+    );
 }

@@ -1608,6 +1608,52 @@ impl StateStore {
         Ok(())
     }
 
+    /// Retire a VM's runtime identity only if the row is still the one the
+    /// caller read (same `updated_at`). Returns whether the row was changed.
+    ///
+    /// A liveness probe runs outside the name lock, so a lifecycle operation
+    /// can publish a newer state (for example `suspended` with a checkpoint)
+    /// between the read and this write; an unconditional stop would orphan it.
+    pub fn mark_vm_stopped_if_unchanged(&self, seen: &VmRecord) -> Result<bool, StateError> {
+        let conn = self.lock()?;
+        let updated = conn.execute(
+            "UPDATE vms
+             SET state = 'stopped', pid = NULL, suspended_at = NULL, updated_at = ?1
+             WHERE id = ?2 AND updated_at = ?3",
+            params![
+                format_timestamp(jiff::Timestamp::now()),
+                seen.id.to_string(),
+                format_timestamp(seen.updated_at)
+            ],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Publish a completed suspend: state, no process, and the reap-timer
+    /// anchor in one statement, so no crash leaves a suspended row whose TTL
+    /// can never run.
+    pub fn mark_vm_suspended(
+        &self,
+        id: Uuid,
+        suspended_at: jiff::Timestamp,
+    ) -> Result<(), StateError> {
+        let conn = self.lock()?;
+        let updated = conn.execute(
+            "UPDATE vms
+             SET state = 'suspended', pid = NULL, suspended_at = ?1, updated_at = ?2
+             WHERE id = ?3",
+            params![
+                format_timestamp(suspended_at),
+                format_timestamp(jiff::Timestamp::now()),
+                id.to_string()
+            ],
+        )?;
+        if updated == 0 {
+            return Err(StateError::VmNotFound(id));
+        }
+        Ok(())
+    }
+
     /// Clear a VM's host network fields (`tap_device`, `host_ip`, `guest_ip`)
     /// after its leaked resources have been reclaimed, keeping the (stopped)
     /// record. The record no longer references a freed TAP/IP, so a later
@@ -4017,6 +4063,28 @@ mod tests {
         assert!(!got.auto_resume);
         assert_eq!(got.last_activity_at, rec.last_activity_at);
         assert_eq!(got.suspended_at, None);
+    }
+
+    #[test]
+    fn a_conditional_stop_does_not_overwrite_a_newer_state() {
+        let store = StateStore::open_memory().unwrap();
+        let mut rec = make_record("cas");
+        rec.state = VmLifecycleState::Running;
+        store.insert_vm(&rec).unwrap();
+        let seen = store.get_vm(rec.id).unwrap();
+        let at = jiff::Timestamp::now();
+        store.mark_vm_suspended(rec.id, at).unwrap();
+        assert!(!store.mark_vm_stopped_if_unchanged(&seen).unwrap());
+        let now = store.get_vm(rec.id).unwrap();
+        assert_eq!(now.state, VmLifecycleState::Suspended);
+        assert_eq!(
+            now.suspended_at.map(|t| t.as_second()),
+            Some(at.as_second())
+        );
+        assert!(store.mark_vm_stopped_if_unchanged(&now).unwrap());
+        let stopped = store.get_vm(rec.id).unwrap();
+        assert_eq!(stopped.state, VmLifecycleState::Stopped);
+        assert_eq!(stopped.suspended_at, None);
     }
 
     #[test]

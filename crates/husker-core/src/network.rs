@@ -187,8 +187,16 @@ impl<B: VmmBackend> HuskerCore<B> {
             return vm.clone();
         }
         info!(name = %vm.name, "VM process is gone; marking stopped");
-        if let Err(e) = self.state.mark_vm_stopped(vm.id) {
-            warn!(name = %vm.name, error = %e, "failed to persist stopped state");
+        // The probe ran outside the name lock. Stop the row only if it is
+        // still the one that was probed; a suspend or resume that published a
+        // newer state in the meantime owns it now.
+        match self.state.mark_vm_stopped_if_unchanged(vm) {
+            Ok(true) => {}
+            Ok(false) => {
+                info!(name = %vm.name, "VM changed during the liveness probe; keeping its newer state");
+                return self.state.get_vm(vm.id).unwrap_or_else(|_| vm.clone());
+            }
+            Err(e) => warn!(name = %vm.name, error = %e, "failed to persist stopped state"),
         }
         let mut updated = vm.clone();
         updated.state = VmLifecycleState::Stopped;

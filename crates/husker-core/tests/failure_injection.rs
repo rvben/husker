@@ -468,6 +468,9 @@ struct FailingVmm {
     /// operation log, which orders it against the firewall and bridge steps.
     #[cfg(feature = "linux-net")]
     restore_log: Option<Arc<TestHostNetwork>>,
+    /// The runtime verdict of `suspend_support`, which a request cannot
+    /// predict: the backend refuses the configuration it just built.
+    suspend_refusal: Option<&'static str>,
 }
 
 impl FailingVmm {
@@ -478,6 +481,15 @@ impl FailingVmm {
             create_gate: None,
             #[cfg(feature = "linux-net")]
             restore_log: None,
+            suspend_refusal: None,
+        }
+    }
+
+    #[cfg(feature = "linux-net")]
+    fn refusing_suspend(reason: &'static str) -> Self {
+        Self {
+            suspend_refusal: Some(reason),
+            ..Self::new(&[])
         }
     }
 
@@ -545,6 +557,13 @@ impl VmmBackend for FailingVmm {
         };
         vm.state = VmState::Stopped;
         Ok(())
+    }
+
+    async fn suspend_support(&self, _id: Uuid) -> Result<(), VmmError> {
+        match self.suspend_refusal {
+            Some(reason) => Err(VmmError::InvalidConfig(reason.into())),
+            None => Ok(()),
+        }
     }
 
     async fn destroy_vm(&self, id: Uuid) -> Result<(), VmmError> {
@@ -1614,6 +1633,65 @@ async fn macos_image_is_refused_on_linux_before_any_host_resource_is_allocated()
         created.guest_ip.as_deref(),
         Some("172.20.0.2"),
         "the refusal must not consume an IP"
+    );
+}
+
+/// The backend's runtime verdict on suspend arrives after the VM exists, so
+/// the refusal must unwind everything the create had prepared: the TAP, the
+/// IP and CID leases, the VM directory.
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn late_idle_refusal_unwinds_tap_ip_lease_and_vm_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (kernel, rootfs) = boot_fixture(tmp.path());
+    let state_path = tmp.path().join("state.db");
+    let network = Arc::new(TestHostNetwork::default());
+    let core = fresh_linux_core_with_vmm(
+        tmp.path(),
+        husker_state::StateStore::open(&state_path).unwrap(),
+        Arc::clone(&network),
+        FailingVmm::refusing_suspend("framework cannot save this configuration"),
+    );
+
+    let error = core
+        .create_vm(husker_core::CreateVmRequest {
+            idle: Some(true),
+            ..create_request("late-refusal", &kernel, &rootfs)
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            CoreError::InvalidArgument(message)
+                if message.contains("framework cannot save this configuration")
+        ),
+        "got {error:?}"
+    );
+    assert!(
+        !network.has_tap("husker3").await,
+        "the refusal must remove the TAP"
+    );
+    assert!(core.list_vms().unwrap().is_empty());
+    let leases = husker_state::StateStore::open(&state_path)
+        .unwrap()
+        .list_host_resource_leases()
+        .unwrap();
+    assert!(leases.is_empty(), "no lease may survive: {leases:?}");
+    assert!(
+        !tmp.path().join("vms").join("late-refusal").exists(),
+        "the VM directory must be removed"
+    );
+
+    let created = core
+        .create_vm(create_request("after-refusal", &kernel, &rootfs))
+        .await
+        .unwrap();
+    assert_eq!(created.vsock_cid, 3, "the refusal must free the CID");
+    assert_eq!(
+        created.guest_ip.as_deref(),
+        Some("172.20.0.2"),
+        "the refusal must free the IP"
     );
 }
 

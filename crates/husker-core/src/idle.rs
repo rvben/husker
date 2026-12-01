@@ -27,7 +27,10 @@ impl IdleSettings {
 /// the default. A suspend TTL default of zero means no TTL.
 ///
 /// Idle suspend relies on a full-state snapshot, so an opt-in on a backend
-/// without one is rejected here, before any host resource is allocated.
+/// without one, or for a machine shape the backend cannot suspend (decided by
+/// the request alone), is rejected here, before any host resource is
+/// allocated. Only the backend's runtime verdict
+/// ([`VmmBackend::suspend_support`]) is left for after the VM exists.
 pub(crate) fn resolve_idle_settings(
     req: &CreateVmRequest,
     defaults: &IdlePolicyConfig,
@@ -41,6 +44,23 @@ pub(crate) fn resolve_idle_settings(
         return Ok(IdleSettings::NOT_OPTED_IN);
     };
     require_snapshot_backend(backend)?;
+    let shape = husker_vmm::SuspendShape {
+        // Only Apple VZ restricts shapes, and it names Efi for any cloud image.
+        boot: if req.macos_image.is_some() {
+            husker_vmm::BootKind::MacOs
+        } else if req.cloud_image.is_some() {
+            husker_vmm::BootKind::Efi
+        } else {
+            husker_vmm::BootKind::DirectKernel
+        },
+        has_host_shares: !req.mounts.is_empty(),
+        has_volume: req.volume.is_some(),
+    };
+    if let Some(reason) = shape.blocker(backend) {
+        return Err(CoreError::InvalidArgument(format!(
+            "idle policy needs a suspendable VM: {reason}"
+        )));
+    }
     Ok(IdleSettings {
         idle_timeout_secs: Some(idle_timeout_secs),
         suspend_ttl_secs: req.suspend_ttl_secs.or_else(|| {
@@ -71,6 +91,23 @@ fn require_snapshot_backend(backend: BackendKind) -> Result<(), CoreError> {
 }
 
 impl<B: VmmBackend> HuskerCore<B> {
+    /// An idle opt-in suspends the VM later, so a VM its backend can never
+    /// suspend (host mounts, volumes, an unsupported guest) is refused at
+    /// creation with the backend's reason, not discovered at the first idle
+    /// tick.
+    pub(crate) async fn require_idle_vm_can_suspend(
+        &self,
+        idle: &IdleSettings,
+        id: Uuid,
+    ) -> Result<(), CoreError> {
+        if idle.idle_timeout_secs.is_none() {
+            return Ok(());
+        }
+        self.vmm.suspend_support(id).await.map_err(|reason| {
+            CoreError::InvalidArgument(format!("idle policy needs a suspendable VM: {reason}"))
+        })
+    }
+
     /// Record control-plane activity (an exec/shell/API touch) against a VM's
     /// idle clock.
     pub fn note_activity(&self, id: Uuid) {
@@ -221,36 +258,57 @@ impl<B: VmmBackend> HuskerCore<B> {
         }
     }
 
-    /// One pass of the idle-policy poll loop.
-    ///
-    /// For every VM opted in via `idle_timeout_secs`, refresh its network-
-    /// activity signal (Linux), compute how long it has been idle, and act on
-    /// `evaluate_policy`'s verdict. A `Suspend`/`Reap` verdict from the first
-    /// pass is provisional: before acting on it, the VM's name lock is
-    /// acquired and the record + policy inputs are re-read and re-evaluated
-    /// under that lock. The lock is held across both the re-check and the
-    /// action itself, so no session, connection, or resume can slip in
-    /// between the final `evaluate_policy` call and the suspend/reap (no
-    /// drop-then-reacquire TOCTOU gap).
-    ///
-    /// Calls the `*_locked` inner functions directly, never the public
-    /// `suspend_vm`/`destroy_vm`: those acquire the same per-name lock this
-    /// function already holds, and tokio's `Mutex` is not reentrant, so
-    /// calling them here would deadlock.
+    /// One pass of the idle-policy poll loop, waiting for every action it
+    /// started. The daemon calls [`Self::idle_policy_sweep`] and does not wait.
     pub async fn idle_policy_tick(self: &Arc<Self>)
     where
         B: 'static,
     {
+        for handle in self.idle_policy_sweep().await {
+            if let Err(error) = handle.await {
+                warn!(%error, "idle tick: action task failed");
+            }
+        }
+    }
+
+    /// One pass of the idle-policy poll loop.
+    ///
+    /// For every VM opted in via `idle_timeout_secs`, refresh its network-
+    /// activity signal (Linux), compute how long it has been idle, and start
+    /// the action `evaluate_policy` picks as its own task. A save can take
+    /// minutes, so one slow VM must not hold up the others or the next sweep:
+    /// at most [`IDLE_ACTION_CONCURRENCY`] actions run at once and a VM that
+    /// already has one in flight is skipped.
+    ///
+    /// The verdict from the first pass is provisional: the task acquires the
+    /// VM's name lock and re-reads and re-evaluates the policy inputs under
+    /// that lock, which is held across both the re-check and the action, so no
+    /// session, connection, or resume can slip in between the final
+    /// `evaluate_policy` call and the suspend/reap (no drop-then-reacquire
+    /// TOCTOU gap).
+    ///
+    /// The task calls the `*_locked` inner functions directly, never the
+    /// public `suspend_vm`/`destroy_vm`: those acquire the same per-name lock,
+    /// and tokio's `Mutex` is not reentrant.
+    pub async fn idle_policy_sweep(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>>
+    where
+        B: 'static,
+    {
+        if self.suspend_gate.is_closed() {
+            // Shutting down: no new action may start.
+            return Vec::new();
+        }
         let vms = match self.state.list_vms() {
             Ok(v) => v,
             Err(e) => {
                 warn!(error = %e, "idle tick: list_vms");
-                return;
+                return Vec::new();
             }
         };
         // One table dump per tick, indexed by comment (Linux). Best-effort.
         #[cfg(feature = "linux-net")]
         let counters = self.snapshot_pf_counters().await;
+        let mut started = Vec::new();
         for vm in vms {
             if vm.idle_timeout_secs.is_none() {
                 continue;
@@ -261,60 +319,95 @@ impl<B: VmmBackend> HuskerCore<B> {
             let idle_for = self.idle_for(&vm);
             let has_active = self.active_session_count(vm.id) > 0;
             let has_fork = self.state.count_live_forks_of(vm.id).unwrap_or(0) > 0;
-            match evaluate_policy(&vm, jiff::Timestamp::now(), idle_for, has_active, has_fork) {
-                PolicyAction::None => {}
-                PolicyAction::Suspend => {
-                    // In-lock re-check: see the doc comment above for why the
-                    // lock spans both the re-check and the action.
-                    let _guard = self.vm_name_lock(&vm.name).lock_owned().await;
-                    if let Ok(fresh) = self.state.get_vm(vm.id) {
-                        #[cfg(feature = "linux-net")]
-                        {
-                            let c = self.snapshot_pf_counters().await;
-                            self.refresh_network_activity(&fresh, &c);
+            let action =
+                evaluate_policy(&vm, jiff::Timestamp::now(), idle_for, has_active, has_fork);
+            if matches!(action, PolicyAction::None) {
+                continue;
+            }
+            let Some(claim) = self.idle_actions.claim(vm.id) else {
+                continue;
+            };
+            let core = Arc::clone(self);
+            started.push(tokio::spawn(async move {
+                let _claim = claim;
+                let Ok(permit) = core.idle_actions.slots.clone().acquire_owned().await else {
+                    return;
+                };
+                // A save can wait on the framework indefinitely. Past the
+                // stuck threshold it gives its slot back so the other VMs'
+                // actions still run; the claim stays, so this VM gets no
+                // second action while the first is unresolved.
+                let name = vm.name.clone();
+                let action = core.run_idle_action(vm, action);
+                tokio::pin!(action);
+                if tokio::time::timeout(core.long_ops.threshold(), &mut action)
+                    .await
+                    .is_err()
+                {
+                    warn!(vm = %name, "idle action is stuck; releasing its concurrency slot");
+                    drop(permit);
+                    action.await;
+                }
+            }));
+        }
+        started
+    }
+
+    /// Re-check `vm` under its name lock and carry out `action` if it still
+    /// holds.
+    async fn run_idle_action(self: &Arc<Self>, vm: VmRecord, action: PolicyAction)
+    where
+        B: 'static,
+    {
+        let _guard = self.vm_name_lock(&vm.name).lock_owned().await;
+        let Ok(fresh) = self.state.get_vm(vm.id) else {
+            return;
+        };
+        match action {
+            PolicyAction::None => {}
+            PolicyAction::Suspend => {
+                #[cfg(feature = "linux-net")]
+                {
+                    let c = self.snapshot_pf_counters().await;
+                    self.refresh_network_activity(&fresh, &c);
+                }
+                let re = evaluate_policy(
+                    &fresh,
+                    jiff::Timestamp::now(),
+                    self.idle_for(&fresh),
+                    self.active_session_count(fresh.id) > 0,
+                    self.state.count_live_forks_of(fresh.id).unwrap_or(0) > 0,
+                );
+                if matches!(re, PolicyAction::Suspend) {
+                    match self.suspend_vm_locked(&fresh).await {
+                        Ok(_) => {
+                            self.idle_metrics
+                                .suspended_total
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        let re = evaluate_policy(
-                            &fresh,
-                            jiff::Timestamp::now(),
-                            self.idle_for(&fresh),
-                            self.active_session_count(fresh.id) > 0,
-                            self.state.count_live_forks_of(fresh.id).unwrap_or(0) > 0,
-                        );
-                        if matches!(re, PolicyAction::Suspend) {
-                            match self.suspend_vm_locked(&fresh).await {
-                                Ok(_) => {
-                                    self.idle_metrics
-                                        .suspended_total
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                }
-                                Err(e) => {
-                                    warn!(vm = %fresh.name, error = %e, "idle tick: suspend failed")
-                                }
-                            }
+                        Err(e) => {
+                            warn!(vm = %fresh.name, error = %e, "idle tick: suspend failed")
                         }
                     }
                 }
-                PolicyAction::Reap => {
-                    let _guard = self.vm_name_lock(&vm.name).lock_owned().await;
-                    if let Ok(fresh) = self.state.get_vm(vm.id) {
-                        let re = evaluate_policy(
-                            &fresh,
-                            jiff::Timestamp::now(),
-                            None,
-                            self.active_session_count(fresh.id) > 0,
-                            self.state.count_live_forks_of(fresh.id).unwrap_or(0) > 0,
-                        );
-                        if matches!(re, PolicyAction::Reap) {
-                            match self.destroy_vm_recoverable_locked(&fresh).await {
-                                Ok(_) => {
-                                    self.idle_metrics
-                                        .reaped_total
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                }
-                                Err(e) => {
-                                    warn!(vm = %fresh.name, error = %e, "idle tick: reap failed")
-                                }
-                            }
+            }
+            PolicyAction::Reap => {
+                let re = evaluate_policy(
+                    &fresh,
+                    jiff::Timestamp::now(),
+                    None,
+                    self.active_session_count(fresh.id) > 0,
+                    self.state.count_live_forks_of(fresh.id).unwrap_or(0) > 0,
+                );
+                if matches!(re, PolicyAction::Reap) {
+                    match self.destroy_vm_recoverable_locked(&fresh).await {
+                        Ok(_) => {
+                            self.idle_metrics
+                                .reaped_total
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            warn!(vm = %fresh.name, error = %e, "idle tick: reap failed")
                         }
                     }
                 }
@@ -340,9 +433,60 @@ impl<B: VmmBackend> HuskerCore<B> {
     }
 }
 
+/// How many idle-policy suspends and reaps may run at once.
+pub(crate) const IDLE_ACTION_CONCURRENCY: usize = 4;
+
+/// Bookkeeping that keeps the idle-policy sweep from piling up work.
+pub(crate) struct IdleActions {
+    /// VMs with an action running or queued.
+    in_flight: parking_lot::Mutex<std::collections::HashSet<uuid::Uuid>>,
+    /// Bounds how many actions run at once.
+    pub(crate) slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl IdleActions {
+    pub(crate) fn new(concurrency: usize) -> Self {
+        Self {
+            in_flight: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            slots: Arc::new(tokio::sync::Semaphore::new(concurrency)),
+        }
+    }
+
+    /// Claim `id` for an action, or `None` when it already has one.
+    pub(crate) fn claim(self: &Arc<Self>, id: uuid::Uuid) -> Option<IdleClaim> {
+        self.in_flight.lock().insert(id).then(|| IdleClaim {
+            owner: Arc::clone(self),
+            id,
+        })
+    }
+}
+
+/// Releases a VM's in-flight mark when its action ends, however it ends.
+pub(crate) struct IdleClaim {
+    owner: Arc<IdleActions>,
+    id: uuid::Uuid,
+}
+
+impl Drop for IdleClaim {
+    fn drop(&mut self) {
+        self.owner.in_flight.lock().remove(&self.id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vm_holds_one_idle_action_until_its_claim_drops() {
+        let actions = Arc::new(IdleActions::new(2));
+        let id = uuid::Uuid::new_v4();
+        let claim = actions.claim(id).expect("first claim");
+        assert!(actions.claim(id).is_none(), "second claim while in flight");
+        assert!(actions.claim(uuid::Uuid::new_v4()).is_some());
+        drop(claim);
+        assert!(actions.claim(id).is_some(), "claim released on drop");
+    }
 
     fn defaults() -> IdlePolicyConfig {
         IdlePolicyConfig {
@@ -362,6 +506,49 @@ mod tests {
             .into_iter()
             .find(|backend| can_snapshot(*backend))
             .expect("at least one backend takes full-state snapshots")
+    }
+
+    #[test]
+    fn an_opt_in_for_an_unsuspendable_shape_is_refused_from_the_request_alone() {
+        let optin = || CreateVmRequest {
+            idle: Some(true),
+            ..Default::default()
+        };
+        let shapes = [
+            (
+                CreateVmRequest {
+                    macos_image: Some("macos.ipsw".into()),
+                    ..optin()
+                },
+                "macOS",
+            ),
+            (
+                CreateVmRequest {
+                    cloud_image: Some("noble.img".into()),
+                    ..optin()
+                },
+                "EFI",
+            ),
+            (
+                CreateVmRequest {
+                    volume: Some("data".into()),
+                    ..optin()
+                },
+                "volume",
+            ),
+        ];
+        for (req, needle) in shapes {
+            let err = resolve_idle_settings(&req, &defaults(), BackendKind::AppleVz).unwrap_err();
+            assert!(matches!(err, CoreError::InvalidArgument(_)), "{err:?}");
+            assert!(err.to_string().contains(needle), "{err}");
+            // The same request without an opt-in is untouched.
+            let plain = CreateVmRequest { idle: None, ..req };
+            assert_eq!(
+                resolve_idle_settings(&plain, &defaults(), BackendKind::AppleVz).unwrap(),
+                IdleSettings::NOT_OPTED_IN
+            );
+        }
+        assert!(resolve_idle_settings(&optin(), &defaults(), BackendKind::AppleVz).is_ok());
     }
 
     #[test]

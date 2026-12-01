@@ -26,6 +26,7 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// socket backlog: draining deliberately services queued connections and
     /// could resume a suspended VM after the shutdown drain took its snapshot.
     pub fn quiesce_shutdown_ingress(&self) {
+        self.quiesce_suspends();
         #[cfg(feature = "linux-net")]
         {
             let mut listeners = self.resume_listeners.lock();

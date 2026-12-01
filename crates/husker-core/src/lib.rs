@@ -24,6 +24,7 @@ mod guest_shutdown;
 mod host_resources;
 mod idle;
 mod images;
+mod long_ops;
 pub mod macos_guest;
 mod named_locks;
 mod network;
@@ -74,6 +75,7 @@ pub use oci_materializer::{
     LocalOciImageMaterializer, MaterializedOciImage, OciImageMaterializer, OciMaterializationError,
     OciMaterializationFuture, OciMaterializationRequest,
 };
+pub use suspend::ResumeOutcome;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
@@ -1171,6 +1173,18 @@ pub struct HuskerCore<B: VmmBackend> {
     idle_policy: IdlePolicyConfig,
     /// Idle-policy action counters, exposed via `/v1/metrics`.
     idle_metrics: Arc<IdleMetrics>,
+    /// In-flight and concurrency bookkeeping for idle-policy actions.
+    idle_actions: Arc<idle::IdleActions>,
+    /// Backend calls that wait without a deadline, which a stop or destroy can
+    /// take over once they are stuck.
+    long_ops: Arc<long_ops::LongOps>,
+    /// Admission and completion tracking for saves, closed at shutdown.
+    suspend_gate: Arc<long_ops::SuspendGate>,
+    /// VMs whose stuck operation was taken over but whose machine the
+    /// hypervisor still holds, with the operation it holds them in. In
+    /// memory only: a daemon restart ends the machine, and startup
+    /// reconciliation judges the rows afresh.
+    wedged: parking_lot::Mutex<std::collections::HashMap<Uuid, long_ops::OperationKind>>,
     /// Userspace TCP port-forward proxies, keyed by VM (macOS, no host nftables).
     #[cfg(not(feature = "linux-net"))]
     port_proxy: Arc<crate::port_proxy::PortProxy<crate::port_proxy::ActiveDialer>>,
@@ -1353,6 +1367,10 @@ impl<B: VmmBackend> HuskerCore<B> {
             active_sessions: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             idle_policy: IdlePolicyConfig::default(),
             idle_metrics: Arc::new(IdleMetrics::default()),
+            idle_actions: Arc::new(idle::IdleActions::new(idle::IDLE_ACTION_CONCURRENCY)),
+            long_ops: Arc::new(long_ops::LongOps::new()),
+            suspend_gate: Arc::new(long_ops::SuspendGate::new()),
+            wedged: parking_lot::Mutex::new(std::collections::HashMap::new()),
             resume_listeners: parking_lot::Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -1407,6 +1425,10 @@ impl<B: VmmBackend> HuskerCore<B> {
             active_sessions: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             idle_policy: IdlePolicyConfig::default(),
             idle_metrics: Arc::new(IdleMetrics::default()),
+            idle_actions: Arc::new(idle::IdleActions::new(idle::IDLE_ACTION_CONCURRENCY)),
+            long_ops: Arc::new(long_ops::LongOps::new()),
+            suspend_gate: Arc::new(long_ops::SuspendGate::new()),
+            wedged: parking_lot::Mutex::new(std::collections::HashMap::new()),
             port_proxy: Arc::new(crate::port_proxy::PortProxy::new(
                 crate::port_proxy::ActiveDialer::default(),
             )),
@@ -1609,6 +1631,13 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// Set the idle-policy configuration applied to opted-in VMs.
     pub fn with_idle_policy(mut self, cfg: IdlePolicyConfig) -> Self {
         self.idle_policy = cfg;
+        self
+    }
+
+    /// How long a save or restore may run before a stop or destroy of its VM
+    /// takes it over (default five minutes).
+    pub fn with_stuck_operation_threshold(self, threshold: std::time::Duration) -> Self {
+        self.long_ops.set_threshold(threshold);
         self
     }
 
@@ -2166,22 +2195,34 @@ async fn remove_file_best_effort(path: &std::path::Path) -> std::io::Result<()> 
     }
 }
 
-/// Write `contents` to `path` atomically and durably: write to a sibling
-/// `<path>.tmp`, fsync it, rename it over `path`, then fsync the parent
+/// Write `contents` to `path` atomically, durably and owner-only: write to a
+/// sibling `<path>.tmp`, fsync it, rename it over `path`, then fsync the parent
 /// directory. A crash can leave the temp file (harmless) but never a
 /// partially-written `path`. Used for the suspend manifest, whose truncation
 /// would otherwise make a suspended VM unrecoverable.
-async fn write_file_atomic(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
+///
+/// The write is synchronous on purpose. The manifest is the last file of a
+/// checkpoint, so a future that is dropped between the state file and the
+/// manifest (the runtime going down) would leave a complete save that startup
+/// then discards as incomplete. With no await point in between, a poll that
+/// has the saved state also finishes the manifest.
+fn write_private_file_atomic(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
     let mut tmp_os = path.as_os_str().to_owned();
     tmp_os.push(".tmp");
     let tmp = PathBuf::from(tmp_os);
     {
-        let mut f = tokio::fs::File::create(&tmp).await?;
-        f.write_all(contents).await?;
-        f.sync_all().await?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut f = options.open(&tmp)?;
+        f.write_all(contents)?;
+        f.sync_all()?;
     }
-    tokio::fs::rename(&tmp, path).await?;
+    std::fs::rename(&tmp, path)?;
     // Best-effort directory fsync so the rename survives power loss.
     if let Some(parent) = path.parent()
         && let Ok(dir) = std::fs::File::open(parent)
@@ -2738,11 +2779,13 @@ pub fn evaluate_policy(
     has_active_session: bool,
     has_live_fork: bool,
 ) -> PolicyAction {
-    // Not opted in, wrong backend, or managed by another lifecycle: never act.
+    // Not opted in, a backend that cannot snapshot, or managed by another
+    // lifecycle: never act. Whether this particular VM can be suspended is
+    // checked by the suspend itself, which reports why it cannot.
     let Some(idle_timeout) = record.idle_timeout_secs else {
         return PolicyAction::None;
     };
-    if record.vmm != BackendKind::Firecracker {
+    if !husker_vmm::Capabilities::for_backend_kind(record.vmm).snapshot {
         return PolicyAction::None;
     }
     if record.service_id.is_some() || record.forked_from.is_some() {
@@ -3073,10 +3116,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_file_atomic_writes_content_and_removes_temp() {
+    async fn write_private_file_atomic_writes_content_and_removes_temp() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("manifest.json");
-        write_file_atomic(&path, b"hello").await.unwrap();
+        write_private_file_atomic(&path, b"hello").unwrap();
         assert_eq!(tokio::fs::read(&path).await.unwrap(), b"hello");
         let mut tmp = path.clone().into_os_string();
         tmp.push(".tmp");
@@ -3086,12 +3129,27 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn write_private_file_atomic_creates_an_owner_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.json");
+        write_private_file_atomic(&path, b"{}").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "the manifest must never be group- or world-readable"
+        );
+    }
+
     #[tokio::test]
-    async fn write_file_atomic_overwrites_existing_completely() {
+    async fn write_private_file_atomic_overwrites_existing_completely() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m.json");
         tokio::fs::write(&path, b"old-and-longer").await.unwrap();
-        write_file_atomic(&path, b"new").await.unwrap();
+        write_private_file_atomic(&path, b"new").unwrap();
         assert_eq!(tokio::fs::read(&path).await.unwrap(), b"new");
     }
 
@@ -8501,7 +8559,23 @@ mod idle_policy_tests {
     }
 
     #[test]
-    fn non_firecracker_never_acts() {
+    fn apple_vz_idle_past_threshold_suspends() {
+        let mut r = running(Some(1));
+        r.vmm = BackendKind::AppleVz;
+        assert!(matches!(
+            evaluate_policy(
+                &r,
+                jiff::Timestamp::now(),
+                Some(Duration::from_secs(99)),
+                false,
+                false
+            ),
+            PolicyAction::Suspend
+        ));
+    }
+
+    #[test]
+    fn backend_without_snapshots_never_acts() {
         let mut r = running(Some(1));
         r.vmm = BackendKind::Qemu;
         assert!(matches!(

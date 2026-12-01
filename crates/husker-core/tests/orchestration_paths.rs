@@ -85,6 +85,7 @@ struct MockVmm {
     inner: Arc<MockInner>,
     selection_backend: BackendKind,
     serial_log_dir: Option<&'static str>,
+    suspend_refusal: Option<&'static str>,
 }
 
 impl MockVmm {
@@ -105,7 +106,15 @@ impl MockVmm {
             }),
             selection_backend: BackendKind::AppleVz,
             serial_log_dir: None,
+            suspend_refusal: None,
         }
+    }
+
+    /// Make `suspend_support` refuse every VM with `reason`.
+    #[cfg(not(feature = "linux-net"))]
+    fn with_suspend_refusal(mut self, reason: &'static str) -> Self {
+        self.suspend_refusal = Some(reason);
+        self
     }
 
     fn with_selection_backend(mut self, backend_kind: BackendKind) -> Self {
@@ -193,6 +202,13 @@ impl MockVmm {
 impl VmmBackend for MockVmm {
     type VsockStream = tokio::net::UnixStream;
 
+    async fn suspend_support(&self, _id: Uuid) -> Result<(), VmmError> {
+        match self.suspend_refusal {
+            Some(reason) => Err(VmmError::Unsupported(reason.into())),
+            None => Ok(()),
+        }
+    }
+
     async fn create_vm(
         &self,
         selection: husker_vmm::BackendSelection,
@@ -257,6 +273,11 @@ impl VmmBackend for MockVmm {
             gate.entered.notify_one();
             gate.release.notified().await;
         }
+        self.inner.vms.lock().await.remove(&id);
+        Ok(())
+    }
+
+    async fn abort_create(&self, id: Uuid) -> Result<(), VmmError> {
         self.inner.vms.lock().await.remove(&id);
         Ok(())
     }
@@ -1202,7 +1223,7 @@ async fn create_vm_rejects_an_idle_opt_in_on_a_backend_without_snapshots() {
     std::fs::write(&kernel, &header).unwrap();
     std::fs::write(&rootfs, b"rootfs").unwrap();
 
-    let mock = MockVmm::new().with_selection_backend(BackendKind::AppleVz);
+    let mock = MockVmm::new().with_selection_backend(BackendKind::Qemu);
     let core = build_core(
         mock.clone(),
         StateStore::open_memory().unwrap(),
@@ -1211,7 +1232,7 @@ async fn create_vm_rejects_an_idle_opt_in_on_a_backend_without_snapshots() {
     );
     let err = core
         .create_vm(CreateVmRequest {
-            name: "idle-on-vz".into(),
+            name: "idle-on-qemu".into(),
             kernel_path: Some(kernel),
             rootfs_path: Some(rootfs),
             idle: Some(true),
@@ -1223,7 +1244,7 @@ async fn create_vm_rejects_an_idle_opt_in_on_a_backend_without_snapshots() {
         panic!("expected InvalidArgument, got {err:?}");
     };
     assert!(
-        message.contains("apple_vz") && message.contains("firecracker"),
+        message.contains("qemu") && message.contains("apple_vz") && message.contains("firecracker"),
         "unexpected message: {message}"
     );
     assert!(
@@ -1234,6 +1255,56 @@ async fn create_vm_rejects_an_idle_opt_in_on_a_backend_without_snapshots() {
         core.list_vms().unwrap().is_empty(),
         "nothing may be persisted"
     );
+}
+
+/// A backend that takes snapshots can still refuse one VM's shape. An idle
+/// opt-in on such a VM is refused at creation with the backend's reason and
+/// the half-created VM is unwound.
+///
+/// The `linux-net` create path prepares a real rootfs and tap device before
+/// the check runs, which this fixture cannot provide; the check itself is one
+/// shared call on both paths.
+#[cfg(not(feature = "linux-net"))]
+#[tokio::test]
+async fn create_vm_rejects_an_idle_opt_in_the_backend_cannot_suspend() {
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime_dir = tmp.path().join("run");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let kernel = tmp.path().join("vmlinux");
+    let rootfs = tmp.path().join("rootfs.ext4");
+    let mut header = vec![0u8; 64];
+    header[56..60].copy_from_slice(&0x644d_5241u32.to_le_bytes());
+    std::fs::write(&kernel, &header).unwrap();
+    std::fs::write(&rootfs, b"rootfs").unwrap();
+
+    let mock = MockVmm::new().with_suspend_refusal("framework cannot save this configuration");
+    let core = build_core(
+        mock.clone(),
+        StateStore::open_memory().unwrap(),
+        &data_dir,
+        &runtime_dir,
+    );
+    let err = core
+        .create_vm(CreateVmRequest {
+            name: "idle-refused".into(),
+            kernel_path: Some(kernel),
+            rootfs_path: Some(rootfs),
+            idle: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    let CoreError::InvalidArgument(message) = err else {
+        panic!("expected InvalidArgument, got {err:?}");
+    };
+    assert!(
+        message.contains("framework cannot save this configuration"),
+        "{message}"
+    );
+    assert!(mock.inner.vms.lock().await.is_empty(), "VM must be unwound");
+    assert!(core.list_vms().unwrap().is_empty());
 }
 
 #[tokio::test]
