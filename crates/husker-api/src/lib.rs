@@ -267,6 +267,7 @@ pub(crate) static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
         get_pool,
         delete_pool,
         checkout_pool,
+        checkout_pool_restricted,
         list_images,
         import_image,
         import_oci_image,
@@ -297,7 +298,9 @@ pub(crate) static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
         resume_vm,
         suspend_vm,
         fork_vm,
+        fork_vm_restricted,
         destroy_vm,
+        destroy_vm_generation,
         set_balloon,
         exec_vm,
         exec_ws,
@@ -313,6 +316,7 @@ pub(crate) static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
     components(schemas(
         VmResponse,
         ForkRequest,
+        RestrictedForkRequest,
         HostGroupResponse,
         ServiceResponse,
         ServiceInstance,
@@ -322,6 +326,7 @@ pub(crate) static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
         PoolResponse,
         CreatePoolRequest,
         CheckoutPoolRequest,
+        RestrictedCheckoutPoolRequest,
         PoolDeleteResponse,
         ReconcileOutcomeResponse,
         ReconcileFailure,
@@ -636,6 +641,124 @@ mod tests {
         assert_eq!(caps["port_forward"], serde_json::json!(true));
         assert_eq!(caps["bridged_net"], cfg!(feature = "linux-net"));
         assert_eq!(caps["oci_import"], cfg!(target_os = "linux"));
+        assert_eq!(
+            caps["fork_network"],
+            cfg!(feature = "linux-net"),
+            "fork networking is advertised exactly when the build can apply it"
+        );
+    }
+
+    async fn post_raw_json(
+        app: &axum::Router,
+        path: &str,
+        body: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn restricted_routes_are_real_routes_that_take_the_restriction_fields() {
+        let app = router(test_core());
+        for (path, body) in [
+            (
+                "/v1/vms/ghost/fork-restricted",
+                r#"{"fork_name":"b","network":"none","expires_after_secs":30,"owner":"o"}"#,
+            ),
+            (
+                "/v1/pools/ghost/checkout-restricted",
+                r#"{"network":"none","expires_after_secs":30,"owner":"o"}"#,
+            ),
+        ] {
+            let (status, json) = post_raw_json(&app, path, body).await;
+            assert_ne!(
+                json["error"]["kind"], "route_not_found",
+                "{path} must exist"
+            );
+            assert_ne!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {json}");
+            if cfg!(feature = "linux-net") {
+                assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {json}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_plain_fork_and_checkout_routes_refuse_every_restriction_field() {
+        // A daemon of an earlier release accepts these bodies and drops the
+        // field. Refusing them here keeps a restricted request from being
+        // served by a route that cannot be told apart from the old behaviour.
+        let app = router(test_core());
+        for field in [
+            r#""expires_after_secs":30"#,
+            r#""owner":"o""#,
+            r#""network":"none""#,
+            r#""egress":[]"#,
+        ] {
+            for (path, body) in [
+                (
+                    "/v1/vms/ghost/fork",
+                    format!(r#"{{"fork_name":"b",{field}}}"#),
+                ),
+                ("/v1/pools/ghost/checkout", format!("{{{field}}}")),
+            ] {
+                let (status, _) = post_raw_json(&app, path, &body).await;
+                assert_eq!(
+                    status,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{path} took {field}"
+                );
+            }
+        }
+    }
+
+    async fn delete(app: &axum::Router, path: &str) -> StatusCode {
+        app.clone()
+            .oneshot(Request::delete(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn the_unguarded_delete_refuses_an_id_query_instead_of_ignoring_it() {
+        // A daemon of an earlier release ignores `?id=` and deletes whatever
+        // holds the name. This route must never read it as a guard, and must
+        // not delete on it either.
+        let app = router(test_core());
+        let id = uuid::Uuid::new_v4();
+        assert_eq!(
+            delete(&app, &format!("/v1/vms/ghost?id={id}")).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(delete(&app, "/v1/vms/ghost").await, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_generation_delete_is_its_own_route_and_validates_the_id() {
+        let app = router(test_core());
+        assert_eq!(
+            delete(&app, "/v1/vms/ghost/generation/not-a-uuid").await,
+            StatusCode::BAD_REQUEST
+        );
+        let id = uuid::Uuid::new_v4();
+        assert_eq!(
+            delete(&app, &format!("/v1/vms/ghost/generation/{id}")).await,
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]
@@ -1851,7 +1974,7 @@ mod tests {
         (status, response_json(response).await)
     }
 
-    /// Both endpoints must hand the request's lifetime to the core. An invalid
+    /// Both restricted endpoints must hand the request's lifetime to the core. An invalid
     /// lifetime is rejected there before the source is looked up, so a handler
     /// that drops the field answers 404 or a state error instead of 400.
     #[tokio::test]
@@ -1859,19 +1982,19 @@ mod tests {
         let app = router_with_pool("tpl");
         for (path, body) in [
             (
-                "/v1/vms/tpl/fork",
+                "/v1/vms/tpl/fork-restricted",
                 serde_json::json!({ "fork_name": "f", "expires_after_secs": 0 }),
             ),
             (
-                "/v1/vms/tpl/fork",
+                "/v1/vms/tpl/fork-restricted",
                 serde_json::json!({ "fork_name": "f", "owner": "ci" }),
             ),
             (
-                "/v1/pools/tpl/checkout",
+                "/v1/pools/tpl/checkout-restricted",
                 serde_json::json!({ "vm_name": "f", "expires_after_secs": 0 }),
             ),
             (
-                "/v1/pools/tpl/checkout",
+                "/v1/pools/tpl/checkout-restricted",
                 serde_json::json!({ "vm_name": "f", "owner": "ci" }),
             ),
         ] {
@@ -1881,6 +2004,41 @@ mod tests {
                 StatusCode::BAD_REQUEST,
                 "{path} {body}: the core must see the lifetime fields: {json}"
             );
+        }
+    }
+
+    /// `network` and `egress` must reach the core, which refuses a filtered
+    /// fork without rules and rules without `filtered` before any lookup.
+    #[cfg(feature = "linux-net")]
+    #[tokio::test]
+    async fn fork_and_checkout_forward_the_network_and_egress_to_the_core() {
+        let app = router_with_pool("tpl");
+        let rule = serde_json::json!({ "host": "192.0.2.10", "port": 443, "protocol": "tcp" });
+        for (path, fields) in [
+            (
+                "/v1/vms/tpl/fork-restricted",
+                serde_json::json!({ "fork_name": "f" }),
+            ),
+            (
+                "/v1/pools/tpl/checkout-restricted",
+                serde_json::json!({ "vm_name": "f" }),
+            ),
+        ] {
+            for extra in [
+                serde_json::json!({ "network": "filtered" }),
+                serde_json::json!({ "network": "nat", "egress": [rule.clone()] }),
+            ] {
+                let mut body = fields.clone();
+                body.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let (status, json) = post_json(&app, path, body.clone()).await;
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "{path} {body}: the core must see network and egress: {json}"
+                );
+            }
         }
     }
 

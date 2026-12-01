@@ -229,6 +229,17 @@ pub(crate) enum HandshakeRefusal {
     Refused(ApiFailure),
 }
 
+/// Whether a failed answer says "no such route" rather than something about
+/// the request: 404 with an empty body, the `route_not_found` envelope or a
+/// body that is not the daemon's envelope, or 405 `method_not_allowed`.
+fn route_is_missing(status: reqwest::StatusCode, failure: &ApiFailure) -> bool {
+    matches!(status.as_u16(), 404 | 405)
+        && matches!(
+            failure.daemon_kind.as_deref(),
+            None | Some("route_not_found") | Some("method_not_allowed")
+        )
+}
+
 /// Classify a refused WebSocket handshake.
 ///
 /// A daemon that predates a route answers 404 with an empty body or the
@@ -246,12 +257,7 @@ pub(crate) fn classify_handshake(
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .unwrap_or_default();
     let failure = decode_failure(status, &body, subject);
-    let route_missing = matches!(status.as_u16(), 404 | 405)
-        && matches!(
-            failure.daemon_kind.as_deref(),
-            None | Some("route_not_found") | Some("method_not_allowed")
-        );
-    if route_missing {
+    if route_is_missing(status, &failure) {
         HandshakeRefusal::RouteMissing
     } else {
         HandshakeRefusal::Refused(failure)
@@ -890,6 +896,38 @@ impl DaemonClient {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         decode_failure(status, &body, subject)
+    }
+
+    /// Whether a failed response says the daemon has no such route, rather
+    /// than answering about the request.
+    pub(crate) async fn answers_route_missing(&self, response: reqwest::Response) -> bool {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        route_is_missing(status, &decode_failure(status, &body, "route"))
+    }
+
+    /// Decode the failure of a request sent to a `-restricted` route. A daemon
+    /// that predates the route answers "no such route" before it creates
+    /// anything; that is reported as an outdated daemon, not as a missing VM.
+    pub(crate) async fn restricted_error(
+        &self,
+        response: reqwest::Response,
+        subject: &str,
+    ) -> ApiFailure {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        let failure = decode_failure(status, &body, subject);
+        if route_is_missing(status, &failure) {
+            return ApiFailure::with_kind(
+                CliErrorKind::Error,
+                "the daemon at the current --api-url is too old to restrict a fork's network \
+                 (it has no restricted fork or checkout route); nothing was created. Upgrade \
+                 the daemon, or drop --net."
+                    .to_owned(),
+                None,
+            );
+        }
+        failure
     }
 
     /// Complete an operation whose success response is part of the daemon's

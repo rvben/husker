@@ -2872,6 +2872,30 @@ async fn a_checkout_cannot_outlive_its_requested_lifetime_while_becoming_ready()
     );
 }
 
+#[tokio::test]
+async fn destroy_by_generation_leaves_a_vm_of_another_id_alone() {
+    let core = core_with_vm("tenant", "stopped", &[]);
+    let current = core.get_vm("tenant").unwrap();
+
+    let stale = uuid::Uuid::new_v4();
+    let error = core
+        .destroy_vm_generation("tenant", stale)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CoreError::VmNotFound(_)), "got {error:?}");
+    assert!(
+        core.get_vm("tenant").is_ok(),
+        "a mismatching id must not destroy the current VM"
+    );
+
+    let id: uuid::Uuid = current.id.to_string().parse().unwrap();
+    core.destroy_vm_generation("tenant", id).await.unwrap();
+    assert!(matches!(
+        core.get_vm("tenant"),
+        Err(CoreError::VmNotFound(_))
+    ));
+}
+
 #[cfg(feature = "linux-net")]
 #[tokio::test]
 async fn a_lifetime_spent_before_the_restore_ends_the_fork_before_the_guest_runs() {

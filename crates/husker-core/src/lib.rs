@@ -233,6 +233,7 @@ pub struct DaemonProfile {
 /// before the VM boots; wildcard hosts and port ranges are intentionally not
 /// part of the contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct EgressRuleRequest {
     pub host: String,

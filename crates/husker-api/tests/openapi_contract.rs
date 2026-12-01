@@ -106,6 +106,9 @@ async fn openapi_contains_critical_paths() {
         "/v1/pools",
         "/v1/pools/{name}",
         "/v1/pools/{name}/checkout",
+        "/v1/pools/{name}/checkout-restricted",
+        "/v1/vms/{name}/fork-restricted",
+        "/v1/vms/{name}/generation/{id}",
         "/v1/images",
         "/v1/images/{name}",
         "/v1/images/{name}/export",
@@ -369,21 +372,64 @@ async fn openapi_ports_tag_is_cross_platform() {
 }
 
 #[tokio::test]
-async fn openapi_documents_fork_and_checkout_lifetime_contract() {
+async fn openapi_keeps_the_plain_fork_and_checkout_schemas_and_puts_restrictions_on_the_restricted_ones()
+ {
     let doc = fetch_openapi().await;
-    for schema_name in ["ForkRequest", "CheckoutPoolRequest"] {
-        let schema = &doc["components"]["schemas"][schema_name];
-        for field in ["expires_after_secs", "owner"] {
+    let restriction_fields = ["expires_after_secs", "owner", "network", "egress"];
+    for (plain, restricted) in [
+        ("ForkRequest", "RestrictedForkRequest"),
+        ("CheckoutPoolRequest", "RestrictedCheckoutPoolRequest"),
+    ] {
+        let schema = &doc["components"]["schemas"][plain];
+        for field in restriction_fields {
             assert!(
-                schema["properties"].get(field).is_some(),
-                "{field} is missing from {schema_name}: {schema}"
+                schema["properties"].get(field).is_none(),
+                "{field} must not be on {plain}, where an older daemon would drop it: {schema}"
             );
         }
+        let schema = &doc["components"]["schemas"][restricted];
+        for field in restriction_fields {
+            assert!(
+                schema["properties"].get(field).is_some(),
+                "{field} is missing from {restricted}: {schema}"
+            );
+        }
+        for name in [plain, restricted] {
+            assert_eq!(
+                doc["components"]["schemas"][name]["additionalProperties"], false,
+                "{name} must reject unknown fields"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn openapi_documents_the_restricted_routes_and_the_generation_route() {
+    let doc = fetch_openapi().await;
+    for (route, schema) in [
+        ("/v1/vms/{name}/fork-restricted", "RestrictedForkRequest"),
+        (
+            "/v1/pools/{name}/checkout-restricted",
+            "RestrictedCheckoutPoolRequest",
+        ),
+        ("/v1/vms/{name}/fork", "ForkRequest"),
+        ("/v1/pools/{name}/checkout", "CheckoutPoolRequest"),
+    ] {
         assert_eq!(
-            schema["additionalProperties"], false,
-            "{schema_name} must reject unknown fields"
+            doc["paths"][route]["post"]["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{schema}"),
+            "{route} must take {schema}"
         );
     }
+    let guarded = &doc["paths"]["/v1/vms/{name}/generation/{id}"]["delete"];
+    assert!(guarded.is_object(), "guarded delete is missing");
+    let plain = &doc["paths"]["/v1/vms/{name}"]["delete"];
+    assert!(
+        plain["parameters"]
+            .as_array()
+            .is_none_or(|params| params.iter().all(|p| p["in"] != "query")),
+        "the unguarded delete must not advertise a query: {plain}"
+    );
 }
 
 #[tokio::test]

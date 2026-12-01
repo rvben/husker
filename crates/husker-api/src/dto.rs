@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
-use husker_core::{BootKind, DaemonProfile, ImageKind, UserdataStatus};
+use husker_core::{BootKind, DaemonProfile, EgressRuleRequest, ImageKind, UserdataStatus};
 
 use crate::errors::Failure;
 use crate::extract::Json;
@@ -164,14 +164,29 @@ pub struct PoolResponse {
     pub updated_at: String,
 }
 
-/// Body for `POST /v1/pools/{name}/checkout`.
+/// Body for `POST /v1/pools/{name}/checkout`: the schema every daemon
+/// understands.
 ///
-/// Unknown fields are rejected: a lifetime or network restriction that the
-/// daemon silently dropped would hand out a VM without the bound the caller
-/// asked for.
+/// Unknown fields are rejected. A field a daemon of an earlier release would
+/// silently drop belongs on [`RestrictedCheckoutPoolRequest`], served from a
+/// route such a daemon does not have.
 #[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CheckoutPoolRequest {
+    /// Name for the checked-out VM. Generated from the pool name if omitted.
+    #[serde(default)]
+    pub vm_name: Option<String>,
+}
+
+/// Body for `POST /v1/pools/{name}/checkout-restricted`: a checkout that
+/// carries a restriction (a lifetime, an owner, a network mode or egress rules).
+///
+/// Only a daemon that enforces these fields has the route, so a client
+/// talking to an older daemon is refused before anything is created instead of
+/// receiving a VM without the bound it asked for. Unknown fields are rejected.
+#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RestrictedCheckoutPoolRequest {
     /// Name for the checked-out VM. Generated from the pool name if omitted.
     #[serde(default)]
     pub vm_name: Option<String>,
@@ -183,6 +198,16 @@ pub struct CheckoutPoolRequest {
     /// `expires_after_secs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Network mode of the fork: `nat` (default; inherits the source's egress
+    /// policy), `filtered` (requires `egress`) or `none`. A `none` fork keeps
+    /// its NIC but it is never connected to any network. `bridged` is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Destinations a `filtered` fork may contact, enforced before the guest
+    /// runs. Rejected unless `network` is `filtered`, and for a source that
+    /// already carries an egress policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress: Vec<EgressRuleRequest>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -273,12 +298,27 @@ pub struct BalloonRequest {
     pub amount_mib: u32,
 }
 
-/// Body for `POST /v1/vms/{name}/fork`. `fork_name` is the new VM's name.
+/// Body for `POST /v1/vms/{name}/fork`: the schema every daemon understands.
+/// `fork_name` is the new VM's name.
 ///
-/// Unknown fields are rejected so a dropped restriction cannot go unnoticed.
+/// Unknown fields are rejected. A field a daemon of an earlier release would
+/// silently drop belongs on [`RestrictedForkRequest`], served from a route such
+/// a daemon does not have.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ForkRequest {
+    pub fork_name: String,
+}
+
+/// Body for `POST /v1/vms/{name}/fork-restricted`: a fork that carries a
+/// restriction (a lifetime, an owner, a network mode or egress rules).
+///
+/// Only a daemon that enforces these fields has the route, so a client
+/// talking to an older daemon is refused before anything is created instead of
+/// receiving a VM without the bound it asked for. Unknown fields are rejected.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RestrictedForkRequest {
     pub fork_name: String,
     /// Hard lifetime in seconds, exactly like `expires_after_secs` on VM creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,6 +327,16 @@ pub struct ForkRequest {
     /// `expires_after_secs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Network mode of the fork: `nat` (default; inherits the source's egress
+    /// policy), `filtered` (requires `egress`) or `none`. A `none` fork keeps
+    /// its NIC but it is never connected to any network. `bridged` is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Destinations a `filtered` fork may contact, enforced before the guest
+    /// runs. Rejected unless `network` is `filtered`, and for a source that
+    /// already carries an egress policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress: Vec<EgressRuleRequest>,
 }
 
 /// Body for `POST /v1/images/import-oci`: pull an OCI image and register it.
@@ -581,6 +631,14 @@ pub struct ListVmsQuery {
     pub offset: usize,
 }
 
+/// `DELETE /v1/vms/{name}` takes no query. Any query string is refused, so a
+/// client that appends `?id=` expecting a guarded delete is told no instead of
+/// getting an unguarded one; the guarded delete is
+/// `DELETE /v1/vms/{name}/generation/{id}`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DestroyVmQuery {}
+
 // ── Logs Types ───────────────────────────────────────────────────────
 
 /// Query parameters of `GET /v1/vms/{name}/logs`.
@@ -675,6 +733,11 @@ pub struct DaemonCapabilities {
     pub port_forward: bool,
     /// `--net bridged` (attach VMs to the LAN bridge). linux-net builds only.
     pub bridged_net: bool,
+    /// The `-restricted` fork and checkout routes, which carry `network`,
+    /// `egress`, `expires_after_secs` and `owner` (`husker fork --net none`).
+    /// A daemon without them would ignore those fields on the plain routes, so
+    /// clients send them only to the restricted routes.
+    pub fork_network: bool,
 }
 
 #[cfg(test)]
@@ -708,26 +771,85 @@ mod tests {
     }
 
     #[test]
-    fn fork_and_checkout_requests_carry_a_lifetime_and_owner() {
-        let fork: ForkRequest =
+    fn restricted_fork_and_checkout_requests_carry_a_lifetime_and_owner() {
+        let fork: RestrictedForkRequest =
             serde_json::from_str(r#"{"fork_name":"f","expires_after_secs":30,"owner":"agent"}"#)
                 .unwrap();
         assert_eq!(fork.expires_after_secs, Some(30));
         assert_eq!(fork.owner.as_deref(), Some("agent"));
 
-        let checkout: CheckoutPoolRequest =
+        let checkout: RestrictedCheckoutPoolRequest =
             serde_json::from_str(r#"{"expires_after_secs":30,"owner":"agent"}"#).unwrap();
         assert_eq!(checkout.expires_after_secs, Some(30));
         assert_eq!(checkout.owner.as_deref(), Some("agent"));
     }
 
     #[test]
-    fn fork_and_checkout_requests_reject_fields_they_do_not_know() {
+    fn the_plain_fork_and_checkout_requests_keep_their_original_fields() {
+        // A daemon of an earlier release drops a lifetime, an owner, a network
+        // and egress rules from these two bodies. A client that sent them
+        // would get a VM without the restriction, so the plain routes refuse
+        // them and the restricted routes carry them.
+        for field in [
+            r#""expires_after_secs":30"#,
+            r#""owner":"agent""#,
+            r#""network":"none""#,
+            r#""egress":[]"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ForkRequest>(&format!(r#"{{"fork_name":"f",{field}}}"#))
+                    .is_err(),
+                "ForkRequest accepted {field}"
+            );
+            assert!(
+                serde_json::from_str::<CheckoutPoolRequest>(&format!("{{{field}}}")).is_err(),
+                "CheckoutPoolRequest accepted {field}"
+            );
+        }
+        assert!(serde_json::from_str::<ForkRequest>(r#"{"fork_name":"f"}"#).is_ok());
+        assert!(serde_json::from_str::<CheckoutPoolRequest>(r#"{"vm_name":"v"}"#).is_ok());
+    }
+
+    #[test]
+    fn restricted_requests_reject_fields_they_do_not_know() {
         // A silently dropped lifetime or restriction would hand out an
         // unbounded VM, so a misspelled or unsupported field is an error.
         assert!(
-            serde_json::from_str::<ForkRequest>(r#"{"fork_name":"f","expires_in":30}"#).is_err()
+            serde_json::from_str::<RestrictedForkRequest>(r#"{"fork_name":"f","expires_in":30}"#)
+                .is_err()
         );
-        assert!(serde_json::from_str::<CheckoutPoolRequest>(r#"{"ttl":30}"#).is_err());
+        assert!(serde_json::from_str::<RestrictedCheckoutPoolRequest>(r#"{"ttl":30}"#).is_err());
+    }
+
+    #[test]
+    fn restricted_requests_accept_a_network_and_egress_rules() {
+        let body = r#"{"network":"filtered","egress":[{"host":"203.0.113.7","port":443}]}"#;
+        let checkout: RestrictedCheckoutPoolRequest = serde_json::from_str(body).unwrap();
+        assert_eq!(checkout.network.as_deref(), Some("filtered"));
+        assert_eq!(checkout.egress.len(), 1);
+        let fork: RestrictedForkRequest =
+            serde_json::from_str(r#"{"fork_name":"f","network":"none"}"#).unwrap();
+        assert_eq!(fork.network.as_deref(), Some("none"));
+        assert!(fork.egress.is_empty());
+    }
+
+    #[test]
+    fn a_misspelled_egress_rule_field_is_rejected() {
+        // `prot` would otherwise be dropped and the rule silently widened to
+        // the default tcp protocol.
+        let rule = r#"{"host":"203.0.113.7","port":443,"prot":"udp"}"#;
+        assert!(
+            serde_json::from_str::<RestrictedCheckoutPoolRequest>(&format!(
+                r#"{{"network":"filtered","egress":[{rule}]}}"#
+            ))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<RestrictedForkRequest>(&format!(
+                r#"{{"fork_name":"f","network":"filtered","egress":[{rule}]}}"#
+            ))
+            .is_err()
+        );
+        assert!(serde_json::from_str::<husker_core::EgressRuleRequest>(rule).is_err());
     }
 }

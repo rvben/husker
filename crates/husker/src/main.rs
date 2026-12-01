@@ -1408,14 +1408,27 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Commands::Fork { source, fork_name } => {
+        Commands::Fork {
+            source,
+            fork_name,
+            net,
+        } => {
             let client = target.daemon().clone();
             preflight_capability(&client, "fork").await?;
+            let restricted = is_restricted_network(net.as_deref());
+            let body = if restricted {
+                serde_json::json!({ "fork_name": fork_name, "network": net })
+            } else {
+                serde_json::json!({ "fork_name": fork_name })
+            };
             let resp = client
                 .send(
                     client
-                        .post(format!("/v1/vms/{source}/fork"))
-                        .json(&serde_json::json!({ "fork_name": fork_name })),
+                        .post(restricted_route(
+                            format!("/v1/vms/{source}/fork"),
+                            restricted,
+                        ))
+                        .json(&body),
                 )
                 .await?;
 
@@ -1424,6 +1437,7 @@ async fn run(cli: Cli) -> Result<()> {
                     .json()
                     .await
                     .unwrap_or_else(|_| serde_json::json!({ "name": fork_name }));
+                verify_requested_network(&client, net.as_deref(), &body, &fork_name).await?;
                 print_output(
                     output,
                     &serde_json::json!({
@@ -1436,7 +1450,12 @@ async fn run(cli: Cli) -> Result<()> {
                     format!("Forked '{source}' -> '{fork_name}'"),
                 );
             } else {
-                let msg = client.error(resp, &format!("VM '{source}'")).await;
+                let subject = format!("VM '{source}'");
+                let msg = if restricted {
+                    client.restricted_error(resp, &subject).await
+                } else {
+                    client.error(resp, &subject).await
+                };
                 exit_with_error(output, msg);
             }
             Ok(())
@@ -2640,17 +2659,32 @@ async fn pool_command(
                 }
             }
         }
-        PoolAction::Checkout { name, vm_name } => {
-            let body = serde_json::json!({ "vm_name": vm_name });
+        PoolAction::Checkout { name, vm_name, net } => {
+            let restricted = is_restricted_network(net.as_deref());
+            let body = if restricted {
+                serde_json::json!({ "vm_name": vm_name, "network": net })
+            } else {
+                serde_json::json!({ "vm_name": vm_name })
+            };
             let resp = client
                 .send(
                     client
-                        .post(format!("/v1/pools/{name}/checkout"))
+                        .post(restricted_route(
+                            format!("/v1/pools/{name}/checkout"),
+                            restricted,
+                        ))
                         .json(&body),
                 )
                 .await?;
             if resp.status().is_success() {
                 let vm: serde_json::Value = resp.json().await?;
+                verify_requested_network(
+                    client,
+                    net.as_deref(),
+                    &vm,
+                    vm_name.as_deref().unwrap_or_default(),
+                )
+                .await?;
                 if output == OutputFormat::Text {
                     println!(
                         "Checked out {} from pool {} ({})",
@@ -2666,7 +2700,12 @@ async fn pool_command(
                     );
                 }
             } else {
-                let msg = client.error(resp, &format!("pool '{name}'")).await;
+                let subject = format!("pool '{name}'");
+                let msg = if restricted {
+                    client.restricted_error(resp, &subject).await
+                } else {
+                    client.error(resp, &subject).await
+                };
                 exit_with_error(output, msg);
             }
         }
@@ -4990,12 +5029,134 @@ async fn preflight_capability(daemon: &DaemonClient, cap: &str) -> Result<()> {
     Ok(())
 }
 
+/// Why a fork record does not show the network that was requested, or `None`
+/// when it does. Only `none` is checkable: a daemon that ignored the field
+/// answers with a NAT record (`network` other than `none`, a `guest_ip`),
+/// whereas the record carries no egress policy to compare a `filtered` request
+/// against. A record that does not say its network at all is a mismatch.
+fn network_mismatch(requested: Option<&str>, record: &serde_json::Value) -> Option<String> {
+    if requested != Some("none") {
+        return None;
+    }
+    let network = record.get("network").and_then(|v| v.as_str());
+    let guest_ip = record.get("guest_ip").filter(|v| !v.is_null());
+    match (network, guest_ip) {
+        (Some("none"), None) => None,
+        (network, guest_ip) => Some(format!(
+            "requested network 'none' but the daemon returned network {} and guest_ip {}",
+            network.unwrap_or("(missing)"),
+            guest_ip.map_or("null".to_owned(), |ip| ip.to_string()),
+        )),
+    }
+}
+
+/// A network mode other than the default NAT is a restriction the daemon must
+/// apply before the guest runs. The same goes for every other field an older
+/// daemon would drop from a fork or checkout body (a lifetime, an owner, egress
+/// rules); the CLI sends only `network`, and `nat` is what the plain route
+/// already does, so the plain body carries no network field at all.
+fn is_restricted_network(net: Option<&str>) -> bool {
+    net.is_some_and(|n| n != "nat")
+}
+
+/// The route for a fork or checkout. A restricted request goes to the
+/// `-restricted` twin, which a daemon that predates `network` does not have:
+/// it answers 404 before it creates anything, whereas the plain route would
+/// accept the request and ignore the field. Nothing is probed beforehand, so
+/// there is no window between a check and the request.
+fn restricted_route(path: String, restricted: bool) -> String {
+    if restricted {
+        format!("{path}-restricted")
+    } else {
+        path
+    }
+}
+
+/// Defence in depth behind the restricted routes: when a fork or checkout
+/// record still does not show the requested network, destroy that exact VM
+/// (by the id the daemon returned, so a replacement created under the same
+/// name is never touched) and fail.
+async fn verify_requested_network(
+    daemon: &DaemonClient,
+    requested: Option<&str>,
+    record: &serde_json::Value,
+    fallback_name: &str,
+) -> Result<()> {
+    let Some(mismatch) = network_mismatch(requested, record) else {
+        return Ok(());
+    };
+    let name = record
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(fallback_name);
+    let cleanup = match record.get("id").and_then(|v| v.as_str()) {
+        None => {
+            format!("the record carries no id, so VM '{name}' was left alone; destroy it manually")
+        }
+        Some(id) => match daemon
+            .send(daemon.delete(format!("/v1/vms/{name}/generation/{id}")))
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => format!("VM '{name}' was destroyed"),
+            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                if daemon.answers_route_missing(resp).await {
+                    format!(
+                        "the daemon has no guarded delete, so VM '{name}' ({id}) was left alone; \
+                         destroy it manually"
+                    )
+                } else {
+                    format!("VM '{name}' ({id}) no longer exists")
+                }
+            }
+            Ok(resp) => format!(
+                "destroying VM '{name}' failed with {}; destroy it manually",
+                resp.status()
+            ),
+            Err(error) => {
+                format!("destroying VM '{name}' failed ({error:#}); destroy it manually")
+            }
+        },
+    };
+    anyhow::bail!("{mismatch}; {cleanup}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
     use std::ffi::OsString;
     use std::sync::{Mutex, OnceLock};
+
+    #[test]
+    fn a_none_request_needs_a_record_that_says_none_without_an_address() {
+        use serde_json::json;
+        assert_eq!(
+            network_mismatch(Some("none"), &json!({"network": "none", "guest_ip": null})),
+            None
+        );
+        for record in [
+            json!({"network": "nat", "guest_ip": "10.0.0.2"}),
+            json!({"network": "none", "guest_ip": "10.0.0.2"}),
+            json!({"network": "nat", "guest_ip": null}),
+            json!({"guest_ip": null}),
+            json!({}),
+        ] {
+            assert!(
+                network_mismatch(Some("none"), &record).is_some(),
+                "{record}"
+            );
+        }
+        // Other modes are not checkable from the record.
+        for requested in [None, Some("nat"), Some("filtered")] {
+            assert_eq!(
+                network_mismatch(
+                    requested,
+                    &json!({"network": "nat", "guest_ip": "10.0.0.2"})
+                ),
+                None
+            );
+        }
+    }
 
     #[test]
     fn a_prompt_is_confirmed_only_by_an_explicit_yes() {

@@ -81,6 +81,7 @@ fn health(vms: Value) -> Value {
             "oci_import": false,
             "port_forward": true,
             "bridged_net": false,
+            "fork_network": false,
         },
     })
 }

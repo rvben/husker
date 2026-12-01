@@ -1471,6 +1471,27 @@ impl<B: VmmBackend> HuskerCore<B> {
         self.destroy_vm_recoverable_locked(&record).await
     }
 
+    /// Destroy the VM called `name` only if it is still the generation `id`.
+    ///
+    /// The comparison runs under the name lock, so a replacement created
+    /// under the same name after the caller looked is never touched: the
+    /// result is `VmNotFound`, the same as for a name that no longer exists.
+    pub async fn destroy_vm_generation(
+        self: &Arc<Self>,
+        name: &str,
+        id: uuid::Uuid,
+    ) -> Result<(), CoreError>
+    where
+        B: 'static,
+    {
+        let _name_guard = self.vm_name_lock(name).lock_owned().await;
+        let record = self.lookup_vm(name)?;
+        if record.id != id {
+            return Err(CoreError::VmNotFound(name.into()));
+        }
+        self.destroy_vm_recoverable_locked(&record).await
+    }
+
     /// Destroy a VM without acquiring the name lock.
     ///
     /// Callers MUST already hold the per-VM-name lock. Used internally by

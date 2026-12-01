@@ -258,6 +258,7 @@ pub(crate) async fn health<B: VmmBackend + 'static>(
         oci_import: cfg!(target_os = "linux"),
         port_forward: true,
         bridged_net: cfg!(feature = "linux-net"),
+        fork_network: base.fork && cfg!(feature = "linux-net"),
     };
     // Overall status reflects the subsystem checks rather than being hard-coded
     // "ok", so an orchestrator polling `.status` sees a degraded subsystem.
@@ -1424,14 +1425,52 @@ pub(crate) async fn fork_vm<B: VmmBackend + 'static>(
     Path(name): Path<String>,
     Json(req): Json<ForkRequest>,
 ) -> Result<(StatusCode, Json<VmResponse>), (StatusCode, Json<ErrorResponse>)> {
+    fork_with_options(
+        &core,
+        &name,
+        &req.fork_name,
+        husker_core::ForkOptions::default(),
+    )
+    .await
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/vms/{name}/fork-restricted",
+    tag = "vms",
+    params(("name" = String, Path, description = "Source VM name (must be suspended)")),
+    request_body = RestrictedForkRequest,
+    responses(
+        (status = 201, description = "Fork created and running", body = VmResponse),
+        (status = 404, description = "Source VM not found", body = ErrorResponse),
+        (status = 409, description = "Source not suspended or fork name taken", body = ErrorResponse)
+    )
+)]
+/// A fork with a lifetime, an owner, a network mode or egress rules. A client
+/// that asks for any of them uses this path, so that a daemon predating the
+/// fields answers 404 before it creates anything instead of ignoring them.
+pub(crate) async fn fork_vm_restricted<B: VmmBackend + 'static>(
+    State(core): State<SharedCore<B>>,
+    Path(name): Path<String>,
+    Json(req): Json<RestrictedForkRequest>,
+) -> Result<(StatusCode, Json<VmResponse>), (StatusCode, Json<ErrorResponse>)> {
     let options = husker_core::ForkOptions {
         expires_after_secs: req.expires_after_secs,
         owner: req.owner,
-        network: None,
-        egress: Vec::new(),
+        network: req.network,
+        egress: req.egress,
     };
+    fork_with_options(&core, &name, &req.fork_name, options).await
+}
+
+async fn fork_with_options<B: VmmBackend + 'static>(
+    core: &SharedCore<B>,
+    source: &str,
+    fork_name: &str,
+    options: husker_core::ForkOptions,
+) -> Result<(StatusCode, Json<VmResponse>), (StatusCode, Json<ErrorResponse>)> {
     let record = core
-        .fork_vm_with(&name, &req.fork_name, options)
+        .fork_vm_with(source, fork_name, options)
         .await
         .map_err(map_error)?;
     let expiration = core.get_vm_expiration(record.id).map_err(map_error)?;
@@ -1448,14 +1487,49 @@ pub(crate) async fn fork_vm<B: VmmBackend + 'static>(
     params(("name" = String, Path, description = "VM name")),
     responses(
         (status = 204, description = "VM destroyed"),
+        (status = 400, description = "A query string was sent; the endpoint takes none", body = ErrorResponse),
         (status = 404, description = "VM not found", body = ErrorResponse)
     )
 )]
 pub(crate) async fn destroy_vm<B: VmmBackend + 'static>(
     State(core): State<SharedCore<B>>,
     Path(name): Path<String>,
+    Query(DestroyVmQuery {}): Query<DestroyVmQuery>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
     core.destroy_vm(&name).await.map_err(map_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    delete,
+    path = "/v1/vms/{name}/generation/{id}",
+    tag = "vms",
+    params(
+        ("name" = String, Path, description = "VM name"),
+        ("id" = String, Path, description = "VM id (UUID) the caller was given")
+    ),
+    responses(
+        (status = 204, description = "VM destroyed"),
+        (status = 400, description = "Malformed id", body = ErrorResponse),
+        (status = 404, description = "VM not found, or its id differs from `id`", body = ErrorResponse)
+    )
+)]
+/// Destroy the VM called `name` only if its id is `id`. A VM that has since
+/// been created under the same name is left alone and the answer is 404. The
+/// comparison happens under the name lock. A daemon without this route answers
+/// 404 and destroys nothing, unlike a query on the unguarded delete.
+pub(crate) async fn destroy_vm_generation<B: VmmBackend + 'static>(
+    State(core): State<SharedCore<B>>,
+    Path((name, id)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+    let id = id.parse::<uuid::Uuid>().map_err(|_| {
+        map_error(husker_core::CoreError::InvalidArgument(format!(
+            "id is not a UUID: {id}"
+        )))
+    })?;
+    core.destroy_vm_generation(&name, id)
+        .await
+        .map_err(map_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2696,6 +2770,37 @@ pub(crate) async fn delete_pool<B: VmmBackend + 'static>(
 
 #[utoipa::path(
     post,
+    path = "/v1/pools/{name}/checkout-restricted",
+    tag = "pools",
+    params(("name" = String, Path, description = "Pool name")),
+    request_body = RestrictedCheckoutPoolRequest,
+    responses(
+        (status = 201, description = "Fresh VM forked from the pool", body = VmResponse),
+        (status = 403, description = "Readiness command denied", body = ErrorResponse),
+        (status = 429, description = "VM capacity reached", body = ErrorResponse),
+        (status = 503, description = "Workload readiness deadline elapsed", body = ErrorResponse),
+        (status = 404, description = "Pool not found", body = ErrorResponse)
+    )
+)]
+/// A checkout with a lifetime, an owner, a network mode or egress rules; see
+/// `fork_vm_restricted` for why it is a separate path.
+pub(crate) async fn checkout_pool_restricted<B: VmmBackend + 'static>(
+    State(core): State<SharedCore<B>>,
+    State(policy): State<Arc<ApiPolicy>>,
+    Path(name): Path<String>,
+    Json(req): Json<RestrictedCheckoutPoolRequest>,
+) -> Result<(StatusCode, Json<VmResponse>), (StatusCode, Json<ErrorResponse>)> {
+    let options = husker_core::ForkOptions {
+        expires_after_secs: req.expires_after_secs,
+        owner: req.owner,
+        network: req.network,
+        egress: req.egress,
+    };
+    checkout_with_options(&core, &policy, &name, req.vm_name.as_deref(), options).await
+}
+
+#[utoipa::path(
+    post,
     path = "/v1/pools/{name}/checkout",
     tag = "pools",
     params(("name" = String, Path, description = "Pool name")),
@@ -2714,16 +2819,27 @@ pub(crate) async fn checkout_pool<B: VmmBackend + 'static>(
     Path(name): Path<String>,
     Json(req): Json<CheckoutPoolRequest>,
 ) -> Result<(StatusCode, Json<VmResponse>), (StatusCode, Json<ErrorResponse>)> {
-    let pool = core.get_pool(&name).map_err(map_error)?;
-    authorize_pool_readiness(pool.readiness.as_ref(), &policy).map_err(|e| *e)?;
-    let options = husker_core::ForkOptions {
-        expires_after_secs: req.expires_after_secs,
-        owner: req.owner,
-        network: None,
-        egress: Vec::new(),
-    };
+    checkout_with_options(
+        &core,
+        &policy,
+        &name,
+        req.vm_name.as_deref(),
+        husker_core::ForkOptions::default(),
+    )
+    .await
+}
+
+async fn checkout_with_options<B: VmmBackend + 'static>(
+    core: &SharedCore<B>,
+    policy: &Arc<ApiPolicy>,
+    pool_name: &str,
+    vm_name: Option<&str>,
+    options: husker_core::ForkOptions,
+) -> Result<(StatusCode, Json<VmResponse>), (StatusCode, Json<ErrorResponse>)> {
+    let pool = core.get_pool(pool_name).map_err(map_error)?;
+    authorize_pool_readiness(pool.readiness.as_ref(), policy).map_err(|e| *e)?;
     let vm = core
-        .checkout_pool_record(pool, req.vm_name.as_deref(), options)
+        .checkout_pool_record(pool, vm_name, options)
         .await
         .map_err(map_error)?;
     let expiration = core.get_vm_expiration(vm.id).map_err(map_error)?;

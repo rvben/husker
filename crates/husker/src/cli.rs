@@ -355,6 +355,11 @@ pub(crate) enum Commands {
         source: String,
         /// Name for the new forked VM
         fork_name: String,
+        /// Network mode: nat (default, inherits the source's egress policy) or none
+        /// (the NIC stays but is never connected to any network; exec, file
+        /// transfer and the agent still work over vsock)
+        #[arg(long, value_parser = ["nat", "none"])]
+        net: Option<String>,
     },
 
     /// Destroy a VM and clean up resources
@@ -1097,6 +1102,11 @@ pub(crate) enum PoolAction {
         /// Name for the new VM (generated from the pool name if omitted)
         #[arg(long = "name")]
         vm_name: Option<String>,
+        /// Network mode: nat (default, inherits the source's egress policy) or none
+        /// (the NIC stays but is never connected to any network; exec, file
+        /// transfer and the agent still work over vsock)
+        #[arg(long, value_parser = ["nat", "none"])]
+        net: Option<String>,
     },
     /// Delete a hot pool and its template
     Delete {
@@ -1968,6 +1978,36 @@ mod tests {
                 "wait --timeout help omits the {kind:?} default of {secs}s: {wait:?}"
             );
         }
+    }
+
+    /// A fork or checkout can ask for no network, and nothing else: filtered
+    /// needs rules, which only the API takes, and bridged is refused.
+    #[test]
+    fn fork_and_pool_checkout_take_net_none_or_nat() {
+        let fork_net = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Commands::Fork { net, .. } => net,
+            _ => panic!("{args:?} is not a fork"),
+        };
+        assert_eq!(
+            fork_net(&["husker", "fork", "a", "b", "--net", "none"]).as_deref(),
+            Some("none")
+        );
+        assert_eq!(fork_net(&["husker", "fork", "a", "b"]), None);
+        let checkout =
+            Cli::try_parse_from(["husker", "pool", "checkout", "p", "--net", "none"]).unwrap();
+        assert!(matches!(
+            checkout.command,
+            Commands::Pool { action: crate::PoolAction::Checkout { net: Some(ref n), .. } } if n == "none"
+        ));
+        for args in [
+            ["husker", "fork", "a", "b", "--net", "bridged"],
+            ["husker", "fork", "a", "b", "--net", "filtered"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
+        assert!(
+            Cli::try_parse_from(["husker", "pool", "checkout", "p", "--net", "bridged"]).is_err()
+        );
     }
 
     /// The `--vmm` value a parsed `run` or `job` carries.

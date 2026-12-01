@@ -205,6 +205,10 @@ pub fn router_with_auth<B: VmmBackend + 'static>(
             get(get_pool::<B>).delete(delete_pool::<B>),
         )
         .route("/v1/pools/{name}/checkout", post(checkout_pool::<B>))
+        .route(
+            "/v1/pools/{name}/checkout-restricted",
+            post(checkout_pool_restricted::<B>),
+        )
         .route("/v1/images", get(list_images::<B>).post(import_image::<B>))
         .route("/v1/images/import-oci", post(import_oci_image::<B>))
         .route(
@@ -241,6 +245,10 @@ pub fn router_with_auth<B: VmmBackend + 'static>(
         .route("/v1/snapshots/{name}/restore", post(restore_snapshot::<B>))
         .route("/v1/vms", get(list_vms::<B>).post(create_vm::<B>))
         .route("/v1/vms/{name}", get(get_vm::<B>).delete(destroy_vm::<B>))
+        .route(
+            "/v1/vms/{name}/generation/{id}",
+            delete(destroy_vm_generation::<B>),
+        )
         .route("/v1/vms/{name}/stop", post(stop_vm::<B>))
         .route("/v1/vms/{name}/commit-image", post(commit_vm_image::<B>))
         .route("/v1/vms/{name}/pause", post(pause_vm::<B>))
@@ -248,6 +256,10 @@ pub fn router_with_auth<B: VmmBackend + 'static>(
         .route("/v1/vms/{name}/balloon", put(set_balloon::<B>))
         .route("/v1/vms/{name}/suspend", post(suspend_vm::<B>))
         .route("/v1/vms/{name}/fork", post(fork_vm::<B>))
+        .route(
+            "/v1/vms/{name}/fork-restricted",
+            post(fork_vm_restricted::<B>),
+        )
         .route("/v1/vms/{name}/exec", post(exec_vm::<B>))
         .route("/v1/vms/{name}/exec/stream", get(exec_ws::<B>))
         .route("/v1/vms/{name}/files/read", post(read_file_handler::<B>))
