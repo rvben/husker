@@ -1173,7 +1173,7 @@ impl VmmBackend for FirecrackerBackend {
             instance.socket_path.clone()
         };
 
-        tokio::fs::create_dir_all(&dst.dir).await?;
+        prepare_snapshot_dir(&dst.dir).await?;
         let vmstate = Self::path_to_str(&dst.vmstate, "vmstate")?.to_string();
         let memory = Self::path_to_str(&dst.memory, "memory")?.to_string();
 
@@ -1187,6 +1187,7 @@ impl VmmBackend for FirecrackerBackend {
             }),
         )
         .await?;
+        restrict_snapshot_files(dst).await?;
 
         let vmm_version = Self::fc_instance_version(&socket_path)
             .await
@@ -1489,9 +1490,60 @@ impl VmmBackend for FirecrackerBackend {
     }
 }
 
+/// Create the snapshot directory readable by its owner only. The guest-memory
+/// file holds everything that was in RAM, secrets included, and Firecracker
+/// creates it with the daemon's umask; a private directory keeps it unreadable
+/// from the moment it exists.
+async fn prepare_snapshot_dir(dir: &Path) -> Result<(), VmmError> {
+    tokio::fs::create_dir_all(dir).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await?;
+    }
+    Ok(())
+}
+
+/// Make the memory and device-state files readable by their owner only.
+async fn restrict_snapshot_files(dst: &SnapshotPaths) -> Result<(), VmmError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for file in [&dst.memory, &dst.vmstate] {
+            tokio::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).await?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dst;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshot_artifacts_are_private_to_the_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SnapshotPaths::in_dir(tmp.path().join("suspend").join("vm"));
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        std::fs::set_permissions(&paths.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        prepare_snapshot_dir(&paths.dir).await.unwrap();
+        // Stand in for Firecracker writing both files with a permissive umask.
+        for file in [&paths.memory, &paths.vmstate] {
+            std::fs::write(file, b"guest ram").unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        restrict_snapshot_files(&paths).await.unwrap();
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&paths.dir), 0o700);
+        assert_eq!(mode(&paths.memory), 0o600);
+        assert_eq!(mode(&paths.vmstate), 0o600);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn starting_api_waits_at_most_five_seconds_for_a_missing_socket() {
