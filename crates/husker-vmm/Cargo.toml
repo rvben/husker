@@ -41,6 +41,9 @@ objc2-virtualization = { version = "0.3", features = [
     "VZMemoryBalloonDevice",
     "VZVirtioTraditionalMemoryBalloonDeviceConfiguration",
     "VZVirtioTraditionalMemoryBalloonDevice",
+    "VZMACAddress",
+    "VZGenericMachineIdentifier",
+    "VZNetworkDeviceConfiguration",
 ] }
 objc2-foundation = "0.3"
 block2 = "0.6"

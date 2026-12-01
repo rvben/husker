@@ -1,4 +1,4 @@
-.PHONY: test-factory-native-reaper-gated test-sdk test-dev-e2e-gated all build build-release build-agent build-agent-aarch64 build-with-agent build-release-with-agent build-deploy-with-agent build-release-macos sign-macos test test-unit test-macos test-e2e test-e2e-gated test-net-e2e-gated test-qemu-e2e-gated test-vz-cloud-e2e-gated test-vz-stop-e2e-gated test-idle-policy-e2e-gated test-oci-boot-e2e-gated test-suspend-fork-e2e-gated test-pool-e2e-gated test-contracts test-failure-injection test-perf-baseline test-kernel-config coverage-ci mutation-gate mutation-gate-diff fetch-guest-images fuzz-check fuzz-smoke graceful-shutdown-drill test-linux-shutdown-drill-gated test-deploy-rollback-drill-gated chaos-tests nightly-quality lint fmt fmt-check clippy clippy-macos check check-macos check-deploy-script deploy-husker-dev clean install install-restart run-daemon update-rootfs build-initramfs test-initramfs build-kernel-image build-rootfs build-k3s-rootfs build-k3s-kernel test-k3s build-microvm-kernel audit deny lint-actions update-deps check-deps setup release-patch release-minor release-major post-release
+.PHONY: test-factory-native-reaper-gated test-sdk test-dev-e2e-gated all build build-release build-agent build-agent-aarch64 build-with-agent build-release-with-agent build-deploy-with-agent build-release-macos sign-macos test test-unit test-macos test-e2e test-e2e-gated test-net-e2e-gated test-qemu-e2e-gated test-vz-cloud-e2e-gated test-vz-stop-e2e-gated test-vz-suspend-e2e-gated test-idle-policy-e2e-gated test-oci-boot-e2e-gated test-suspend-fork-e2e-gated test-pool-e2e-gated test-contracts test-failure-injection test-perf-baseline test-kernel-config coverage-ci mutation-gate mutation-gate-diff fetch-guest-images fuzz-check fuzz-smoke graceful-shutdown-drill test-linux-shutdown-drill-gated test-deploy-rollback-drill-gated chaos-tests nightly-quality lint fmt fmt-check clippy clippy-macos check check-macos check-deploy-script deploy-husker-dev clean install install-restart run-daemon update-rootfs build-initramfs test-initramfs build-kernel-image build-rootfs build-k3s-rootfs build-k3s-kernel test-k3s build-microvm-kernel audit deny lint-actions update-deps check-deps setup release-patch release-minor release-major post-release
 
 # Target architecture for guest build targets (aarch64 = macOS VZ, x86_64 = Firecracker).
 ARCH ?= aarch64
@@ -277,6 +277,24 @@ test-vz-stop-e2e-gated: ## Gated VZ stop e2e (macOS only)
 	else \
 		echo "Skipping VZ stop e2e (set HUSKER_RUN_VZ_STOP_E2E=1; macOS + local boot images)"; \
 		[ -n "$${GITHUB_ACTIONS:-}" ] && echo "::warning title=vz stop e2e gate not run::VZ stop e2e was SKIPPED (HUSKER_RUN_VZ_STOP_E2E is not '1'); this job is green but exercised no e2e"; \
+		true; \
+	fi
+
+# Gated Apple VZ suspend/resume e2e (macOS only): boots real VMs, so the test
+# binary is signed with the virtualization entitlement before it runs.
+# Usage: HUSKER_RUN_VZ_SUSPEND_E2E=1 make test-vz-suspend-e2e-gated
+test-vz-suspend-e2e-gated: ## Gated VZ suspend/resume e2e (macOS only)
+	@if [ "$${HUSKER_RUN_VZ_SUSPEND_E2E:-0}" = "1" ]; then \
+		build=$$(cargo test -p husker-vmm --test vz_suspend_e2e --no-run 2>&1) || \
+			{ echo "$$build"; exit 1; }; \
+		bin=$$(echo "$$build" | sed -n 's/^ *Executable tests\/vz_suspend_e2e\.rs (\(.*\))$$/\1/p'); \
+		[ -n "$$bin" ] || { echo "$$build"; echo "no vz_suspend_e2e test executable in the build output"; exit 1; }; \
+		codesign --entitlements husker.entitlements --force --sign - "$$bin" && \
+		HUSKER_VZ_KERNEL="$(HUSKER_VZ_KERNEL)" HUSKER_VZ_INITRD="$(HUSKER_VZ_INITRD)" \
+			HUSKER_VZ_ROOTFS="$(HUSKER_VZ_ROOTFS)" "$$bin" --ignored --nocapture --test-threads=1; \
+	else \
+		echo "Skipping VZ suspend e2e (set HUSKER_RUN_VZ_SUSPEND_E2E=1; macOS + local boot images)"; \
+		[ -n "$${GITHUB_ACTIONS:-}" ] && echo "::warning title=vz suspend e2e gate not run::VZ suspend e2e was SKIPPED (HUSKER_RUN_VZ_SUSPEND_E2E is not '1'); this job is green but exercised no e2e"; \
 		true; \
 	fi
 

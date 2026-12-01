@@ -12,21 +12,23 @@ use dispatch2::{DispatchQueue, DispatchRetained};
 use libc;
 use objc2::AnyThread;
 use objc2::rc::Retained;
-use objc2_foundation::{NSArray, NSError, NSFileHandle, NSString, NSURL};
+use objc2_foundation::{NSArray, NSData, NSError, NSFileHandle, NSObjectProtocol, NSString, NSURL};
 use objc2_virtualization::{
     VZDirectorySharingDeviceConfiguration, VZDiskImageStorageDeviceAttachment, VZEFIBootLoader,
-    VZEFIVariableStore, VZEFIVariableStoreInitializationOptions, VZFileHandleSerialPortAttachment,
-    VZGenericPlatformConfiguration, VZLinuxBootLoader, VZNATNetworkDeviceAttachment,
-    VZNetworkDeviceConfiguration, VZSharedDirectory, VZSingleDirectoryShare,
-    VZVirtioBlockDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
-    VZVirtioFileSystemDeviceConfiguration, VZVirtioNetworkDeviceConfiguration,
-    VZVirtioSocketConnection, VZVirtioSocketDevice, VZVirtioSocketDeviceConfiguration,
-    VZVirtioTraditionalMemoryBalloonDevice, VZVirtioTraditionalMemoryBalloonDeviceConfiguration,
-    VZVirtualMachine, VZVirtualMachineConfiguration, VZVirtualMachineState,
+    VZEFIVariableStore, VZEFIVariableStoreInitializationOptions, VZErrorCode,
+    VZFileHandleSerialPortAttachment, VZGenericMachineIdentifier, VZGenericPlatformConfiguration,
+    VZLinuxBootLoader, VZMACAddress, VZNATNetworkDeviceAttachment, VZNetworkDeviceConfiguration,
+    VZSharedDirectory, VZSingleDirectoryShare, VZVirtioBlockDeviceConfiguration,
+    VZVirtioConsoleDeviceSerialPortConfiguration, VZVirtioFileSystemDeviceConfiguration,
+    VZVirtioNetworkDeviceConfiguration, VZVirtioSocketConnection, VZVirtioSocketDevice,
+    VZVirtioSocketDeviceConfiguration, VZVirtioTraditionalMemoryBalloonDevice,
+    VZVirtioTraditionalMemoryBalloonDeviceConfiguration, VZVirtualMachine,
+    VZVirtualMachineConfiguration, VZVirtualMachineState,
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use crate::apple_vz_suspend::{SavedVz, VzIdentity, restrict_to_owner, shape_blocker};
 use crate::fd_stream::FdStream;
 use crate::guest_stop::{GUEST_SHUTDOWN_GRACE, GuestExit, wait_for_guest_exit};
 use crate::{BackendKind, CreatedVm, VmConfig, VmInfo, VmState, VmmBackend, VmmError};
@@ -66,14 +68,47 @@ fn directory_devices(
         .collect()
 }
 
-fn network_devices(disabled: bool) -> Vec<Retained<VZNetworkDeviceConfiguration>> {
+fn network_devices(
+    disabled: bool,
+    identity: &VzIdentity,
+) -> Result<Vec<Retained<VZNetworkDeviceConfiguration>>, VmmError> {
     if disabled {
-        return Vec::new();
+        return Ok(Vec::new());
     }
+    let mac = unsafe {
+        VZMACAddress::initWithString(VZMACAddress::alloc(), &NSString::from_str(&identity.mac))
+    }
+    .ok_or_else(|| VmmError::InvalidConfig(format!("invalid MAC address {}", identity.mac)))?;
     let nat = unsafe { VZNATNetworkDeviceAttachment::new() };
     let device = unsafe { VZVirtioNetworkDeviceConfiguration::new() };
-    unsafe { device.setAttachment(Some(&*nat)) };
-    vec![device.into_super()]
+    unsafe {
+        device.setAttachment(Some(&*nat));
+        device.setMACAddress(&mac);
+    }
+    Ok(vec![device.into_super()])
+}
+
+/// A new random MAC and machine identifier. Both are fixed for the VM's
+/// lifetime because a saved state only restores onto the same values.
+fn fresh_identity() -> VzIdentity {
+    let mac = unsafe { VZMACAddress::randomLocallyAdministeredAddress() };
+    let machine_id = unsafe { VZGenericMachineIdentifier::new() };
+    let data = unsafe { machine_id.dataRepresentation() };
+    VzIdentity::from_parts(unsafe { mac.string() }.to_string(), &data.to_vec())
+}
+
+fn generic_machine_identifier(
+    identity: &VzIdentity,
+) -> Result<Retained<VZGenericMachineIdentifier>, VmmError> {
+    let bytes = identity.machine_id_bytes()?;
+    let data = NSData::with_bytes(&bytes);
+    unsafe {
+        VZGenericMachineIdentifier::initWithDataRepresentation(
+            VZGenericMachineIdentifier::alloc(),
+            &data,
+        )
+    }
+    .ok_or_else(|| VmmError::InvalidConfig("saved machine identifier is not accepted".into()))
 }
 
 // ── Send/Sync wrappers ──────────────────────────────────────────────────
@@ -125,6 +160,14 @@ struct VzInstance {
     balloon: bool,
     /// Guest memory size in bytes, used to compute the absolute balloon target.
     mem_size_bytes: u64,
+    /// The configuration the VM was built from; a suspend slot stores it so a
+    /// restore can rebuild the identical machine.
+    config: VmConfig,
+    /// MAC and machine identifier the guest hardware presents.
+    identity: VzIdentity,
+    /// Why this VM can never be suspended, from its shape or from the
+    /// framework's `validateSaveRestoreSupport`. `None` means it can.
+    suspend_blocker: Option<String>,
 }
 
 impl VzInstance {
@@ -146,11 +189,34 @@ struct RegisteredVzInstance {
 }
 
 /// VZ operations that use completion handlers.
+#[derive(Debug)]
 enum VzOp {
     Start,
     Stop,
     Pause,
+    /// Unpause a paused machine. Bounded like the other plain transitions.
     Resume,
+    /// Start the vCPUs of a machine that was just restored. Part of the
+    /// restore, so core's abortable restore wait covers it and the framework
+    /// is given as long as it needs.
+    ResumeRestored,
+    /// Write the paused machine's state to this file.
+    Save(PathBuf),
+    /// Load a saved state into this stopped machine, leaving it paused.
+    Restore(PathBuf),
+}
+
+impl VzOp {
+    /// Whether the operation is awaited without a deadline. Only the
+    /// operations core registers as abortable long operations are: a deadline
+    /// would abandon them mid-flight, and nothing else could then move the
+    /// machine. Every other wait holds the VM's name lock and must end.
+    fn runs_without_deadline(&self) -> bool {
+        matches!(
+            self,
+            VzOp::ResumeRestored | VzOp::Save(_) | VzOp::Restore(_)
+        )
+    }
 }
 
 /// Apple Virtualization.framework VMM backend.
@@ -178,6 +244,22 @@ impl AppleVzBackend {
             .ok_or(VmmError::VmNotFound(id))
     }
 
+    /// Whether the machine is saving or restoring state, the two states in
+    /// which the framework accepts no stop.
+    async fn in_transfer(&self, instance: &VzInstance) -> Result<bool, VmmError> {
+        let vm = instance.machine()?;
+        let state = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            live_vz_state(&instance.queue, &vm),
+        )
+        .await
+        .map_err(|_| VmmError::ProcessError("VZ state query timed out".into()))??;
+        Ok(matches!(
+            state,
+            VZVirtualMachineState::Saving | VZVirtualMachineState::Restoring
+        ))
+    }
+
     async fn forget_stopped_instance(&self, id: Uuid, owner: &VzOwner) -> Result<(), VmmError> {
         let mut instances = self.instances.lock().await;
         let registered = instances.get(&id).ok_or(VmmError::VmNotFound(id))?;
@@ -196,6 +278,7 @@ impl AppleVzBackend {
     async fn configure_vm(
         id: Uuid,
         config: VmConfig,
+        identity: VzIdentity,
         queue: DispatchRetained<DispatchQueue>,
         serial_file: Arc<std::fs::File>,
         owner: VzOwner,
@@ -211,7 +294,7 @@ impl AppleVzBackend {
             move || -> Result<(), VmmError> {
                 use std::os::fd::AsRawFd;
                 let serial_write_fd = serial_file.as_raw_fd();
-                let result = (|| -> Result<QueueConfined<Retained<VZVirtualMachine>>, VmmError> {
+                let result = (|| -> Result<ConfiguredVm, VmmError> {
                 // Boot loader — varies by boot mode.
                 let boot_loader: objc2::rc::Retained<objc2_virtualization::VZBootLoader> =
                     match &config.boot {
@@ -387,7 +470,7 @@ impl AppleVzBackend {
 
                 // Offline enforcement is device omission at the VMM boundary,
                 // independent of guest firewall, DNS, IPv4 or IPv6 settings.
-                let networks = network_devices(config.network_disabled);
+                let networks = network_devices(config.network_disabled, &identity)?;
                 unsafe {
                     vz_config.setNetworkDevices(&NSArray::from_retained_slice(&networks));
                 }
@@ -432,7 +515,9 @@ impl AppleVzBackend {
                     }
                 } else {
                     let platform = unsafe { VZGenericPlatformConfiguration::new() };
+                    let machine_id = generic_machine_identifier(&identity)?;
                     unsafe {
+                        platform.setMachineIdentifier(&machine_id);
                         vz_config.setPlatform(&platform);
                     }
                 }
@@ -466,6 +551,20 @@ impl AppleVzBackend {
                         .map_err(|e| VmmError::InvalidConfig(format!("validation: {e}")))?;
                 }
 
+                // The framework's own verdict on save/restore for this exact
+                // configuration; a refusal makes the VM non-suspendable with
+                // its reason.
+                // The selector exists only on macOS 14+ on Apple Silicon;
+                // calling it elsewhere raises an Objective-C exception, which
+                // must never affect an ordinary boot.
+                let save_restore_refusal = save_restore_refusal(
+                    vz_config.respondsToSelector(objc2::sel!(validateSaveRestoreSupportWithError:)),
+                    || {
+                        unsafe { vz_config.validateSaveRestoreSupportWithError() }
+                            .map_err(|e| e.localizedDescription().to_string())
+                    },
+                );
+
                 // Create VM bound to its serial dispatch queue
                 let vm = unsafe {
                     VZVirtualMachine::initWithConfiguration_queue(
@@ -474,11 +573,186 @@ impl AppleVzBackend {
                         &queue_for_vm,
                     )
                 };
-                Ok(QueueConfined(vm))
+                Ok(ConfiguredVm {
+                    vm: QueueConfined(vm),
+                    save_restore_refusal,
+                })
                 })();
                 publish_configuration(&owner, id, result)
             }
         }).await
+    }
+}
+
+/// Why the framework cannot save this configuration, if so. A framework that
+/// lacks the check (before macOS 14) cannot save at all, so suspend is reported
+/// unavailable instead of the check being called.
+fn save_restore_refusal(
+    framework_has_check: bool,
+    check: impl FnOnce() -> Result<(), String>,
+) -> Option<String> {
+    if !framework_has_check {
+        return Some("this macOS version cannot save machine state (needs macOS 14 or later on Apple Silicon)".into());
+    }
+    check().err()
+}
+
+/// How a configured machine is brought up.
+enum Launch {
+    /// Cold boot.
+    Boot,
+    /// Load the saved state file, then resume the vCPUs.
+    Restore(PathBuf),
+}
+
+impl AppleVzBackend {
+    /// Read a suspend slot's saved description and bind it to the VM the
+    /// caller wants back. The id comes from the caller; the topology must be
+    /// the saved one because the framework restores only onto it.
+    fn load_saved(
+        &self,
+        src: &crate::SnapshotPaths,
+        target: crate::RestoreTarget,
+    ) -> Result<(SavedVz, Uuid), VmmError> {
+        let crate::RestoreTarget::Resume {
+            id,
+            vcpu_count,
+            mem_size_mib,
+            ..
+        } = target
+        else {
+            return Err(VmmError::Unsupported(
+                "Apple VZ cannot fork a suspended VM".into(),
+            ));
+        };
+        let mut saved = SavedVz::read(&src.config)?;
+        if saved.config.vcpu_count != vcpu_count || saved.config.mem_size_mib != mem_size_mib {
+            return Err(VmmError::InvalidConfig(format!(
+                "suspend slot holds a {} vCPU / {} MiB machine, the VM record says {vcpu_count} / {mem_size_mib}",
+                saved.config.vcpu_count, saved.config.mem_size_mib
+            )));
+        }
+        saved.config.requested_id = Some(id);
+        Ok((saved, id))
+    }
+
+    /// Register, configure and bring up one VM. A failure leaves the instance
+    /// registered in the `Failed` state so the caller's `abort_create` owns the
+    /// teardown, exactly as for a failed create.
+    async fn launch(
+        &self,
+        config: VmConfig,
+        identity: VzIdentity,
+        how: Launch,
+    ) -> Result<VmInfo, VmmError> {
+        if !config.host_shares.is_empty() && !matches!(config.boot, crate::BootMode::DirectKernel) {
+            return Err(VmmError::Unsupported(
+                "Apple VZ host mounts (--mount) require a direct-kernel Linux guest".into(),
+            ));
+        }
+        let id = crate::creation_id(&config)?;
+        let _creation = self.creation_locks.lock(id).await;
+        let mut instances = self.instances.lock().await;
+        // Check name and UUID in the same registry critical section as insertion.
+        // Different UUID creation locks do not serialize a shared VM name.
+        if instances.contains_key(&id) {
+            return Err(VmmError::InvalidConfig(
+                "requested VM UUID is already allocated".into(),
+            ));
+        }
+        if instances
+            .values()
+            .any(|registered| registered.name == config.name)
+        {
+            return Err(VmmError::VmAlreadyExists(config.name));
+        }
+        let queue = DispatchQueue::new(&format!("com.husker.vm.{id}"), None);
+        let serial_log_path = self.runtime_dir.join(self.serial_log_file(id));
+        // The registry check above proves no instance of this process owns the
+        // log, so one on disk is a leftover of an earlier run (a daemon crash
+        // before teardown). Capture creates the file exclusively and would
+        // refuse every restore and cold boot of this VM.
+        crate::serial_capture::remove_serial_log(&serial_log_path).await?;
+        let (serial_file, serial_capture) = crate::serial_capture::SerialCapture::new(
+            &serial_log_path,
+            crate::serial_capture::SERIAL_LOG_BYTES,
+        )
+        .map_err(|e| VmmError::ProcessError(format!("create serial capture: {e}")))?;
+        let info = VmInfo {
+            id,
+            name: config.name.clone(),
+            state: VmState::Creating,
+            pid: None,
+            vcpu_count: config.vcpu_count,
+            mem_size_mib: config.mem_size_mib,
+            vsock_cid: config.vsock_cid,
+        };
+        let owner = Arc::new(Mutex::new(VzInstance {
+            info,
+            queue: queue.clone(),
+            vm: None,
+            configuration_inflight: true,
+            serial_log_path,
+            _serial_file: serial_file.clone(),
+            serial_capture: Some(serial_capture),
+            balloon: config.balloon,
+            mem_size_bytes: u64::from(config.mem_size_mib) * 1024 * 1024,
+            suspend_blocker: shape_blocker(&config),
+            config: config.clone(),
+            identity: identity.clone(),
+        }));
+        instances.insert(
+            id,
+            RegisteredVzInstance {
+                name: config.name.clone(),
+                owner: owner.clone(),
+            },
+        );
+        drop(instances);
+        let configured = await_vz_operation(
+            Self::configure_vm(
+                id,
+                config,
+                identity,
+                queue.clone(),
+                serial_file,
+                owner.clone(),
+            ),
+            "configuration",
+        )
+        .await;
+        let result = match configured {
+            Ok(()) => {
+                let vm = owner.lock().await.machine()?;
+                match how {
+                    Launch::Boot => dispatch_vz_op(queue, vm, VzOp::Start).await,
+                    Launch::Restore(state) => {
+                        async {
+                            dispatch_vz_op(
+                                queue.clone(),
+                                QueueConfined(vm.0.clone()),
+                                VzOp::Restore(state),
+                            )
+                            .await?;
+                            dispatch_vz_op(queue, vm, VzOp::ResumeRestored).await
+                        }
+                        .await
+                    }
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let mut instance = owner.lock().await;
+        match result {
+            Ok(()) => {
+                instance.info.state = VmState::Running;
+                Ok(instance.info.clone())
+            }
+            Err(error) => {
+                instance.info.state = VmState::Failed;
+                Err(error)
+            }
+        }
     }
 }
 
@@ -507,10 +781,17 @@ impl Drop for AppleVzBackend {
     }
 }
 
+/// A configured, not yet started machine plus what validation said about it.
+struct ConfiguredVm {
+    vm: QueueConfined<Retained<VZVirtualMachine>>,
+    /// `validateSaveRestoreSupport` error text, when the framework refuses.
+    save_restore_refusal: Option<String>,
+}
+
 fn publish_configuration(
     owner: &Mutex<VzInstance>,
     id: Uuid,
-    result: Result<QueueConfined<Retained<VZVirtualMachine>>, VmmError>,
+    result: Result<ConfiguredVm, VmmError>,
 ) -> Result<(), VmmError> {
     let mut instance = owner.blocking_lock();
     if instance.info.id != id {
@@ -518,8 +799,13 @@ fn publish_configuration(
     }
     instance.configuration_inflight = false;
     match result {
-        Ok(vm) => {
-            instance.vm = Some(vm);
+        Ok(configured) => {
+            instance.vm = Some(configured.vm);
+            if instance.suspend_blocker.is_none() {
+                instance.suspend_blocker = configured.save_restore_refusal.map(|reason| {
+                    format!("Virtualization.framework cannot save this configuration: {reason}")
+                });
+            }
             Ok(())
         }
         Err(error) => {
@@ -536,6 +822,28 @@ async fn await_vz_operation<T>(
     tokio::time::timeout(std::time::Duration::from_secs(30), operation)
         .await
         .map_err(|_| VmmError::ProcessError(format!("VZ {label} not confirmed within 30s")))?
+}
+
+/// The macOS version that wrote a saved state; a different one may not load it.
+fn host_os_version() -> String {
+    let mut buffer = [0u8; 64];
+    let mut len = buffer.len();
+    // SAFETY: the name is NUL-terminated and `buffer`/`len` describe a valid
+    // writable region of the stated size.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.osproductversion".as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 {
+        return "macos-unknown".into();
+    }
+    let text = String::from_utf8_lossy(&buffer[..len]);
+    format!("macos-{}", text.trim_end_matches('\0'))
 }
 
 type VsockCompletion = tokio::sync::oneshot::Sender<Result<std::os::fd::OwnedFd, VmmError>>;
@@ -625,13 +933,66 @@ async fn dispatch_vz_op(
     vm: QueueConfined<Retained<VZVirtualMachine>>,
     op: VzOp,
 ) -> Result<(), VmmError> {
+    let unbounded = op.runs_without_deadline();
     let operation = match &op {
         VzOp::Start => "start",
         VzOp::Stop => "force-stop",
         VzOp::Pause => "pause",
-        VzOp::Resume => "resume",
+        VzOp::Resume | VzOp::ResumeRestored => "resume",
+        VzOp::Save(_) => "save-state",
+        VzOp::Restore(_) => "restore-state",
     };
-    await_vz_operation(dispatch_vz_op_inner(queue, vm, op), operation).await
+    let work = dispatch_vz_op_inner(queue, vm, op);
+    // Save and restore (with the resume that finishes it) always get an answer
+    // from the framework, and abandoning one mid-flight leaves the machine in
+    // Saving, Restoring or Resuming where nothing else can move it. Core
+    // registers them as abortable long operations, so they are awaited
+    // without a deadline and reported while slow. The other operations,
+    // including a plain unpause, stay bounded.
+    if unbounded {
+        await_without_deadline(work, operation, SLOW_OPERATION_REPORT).await
+    } else {
+        await_vz_operation(work, operation).await
+    }
+}
+
+/// How often a still-pending framework operation is reported.
+const SLOW_OPERATION_REPORT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Await `operation` until it answers, logging each `report` interval it is
+/// still pending.
+async fn await_without_deadline<T>(
+    operation: impl std::future::Future<Output = Result<T, VmmError>>,
+    label: &str,
+    report: std::time::Duration,
+) -> Result<T, VmmError> {
+    tokio::pin!(operation);
+    let started = std::time::Instant::now();
+    loop {
+        match tokio::time::timeout(report, &mut operation).await {
+            Ok(result) => return result,
+            Err(_) => tracing::warn!(
+                operation = label,
+                waited_secs = started.elapsed().as_secs(),
+                "Virtualization.framework has not answered yet; still waiting"
+            ),
+        }
+    }
+}
+
+/// The error for a framework that lacks the selector an operation needs.
+fn selector_refusal(responds: bool, operation: &str) -> Option<String> {
+    (!responds).then(|| {
+        format!("this macOS version cannot {operation} machine state (needs macOS 14 or later)")
+    })
+}
+
+/// A saved-state file the host cannot open is a retryable host problem, not
+/// the framework refusing the state.
+fn ensure_state_readable(path: &std::path::Path) -> Result<(), VmmError> {
+    std::fs::File::open(path).map(|_| ()).map_err(|e| {
+        VmmError::ProcessError(format!("cannot read saved state {}: {e}", path.display()))
+    })
 }
 
 async fn dispatch_vz_op_inner(
@@ -641,6 +1002,7 @@ async fn dispatch_vz_op_inner(
 ) -> Result<(), VmmError> {
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), VmmError>>();
     let tx = Arc::new(StdMutex::new(Some(tx)));
+    let is_restore = matches!(op, VzOp::Restore(_));
 
     tokio::task::spawn_blocking(move || {
         queue.exec_sync(move || {
@@ -649,6 +1011,27 @@ async fn dispatch_vz_op_inner(
             // Rust 2021+ precise field captures would otherwise capture only vm.0.
             let _capture_whole = &vm;
 
+            let needs = match &op {
+                VzOp::Save(_) => Some((
+                    "save",
+                    objc2::sel!(saveMachineStateToURL:completionHandler:),
+                )),
+                VzOp::Restore(_) => Some((
+                    "restore",
+                    objc2::sel!(restoreMachineStateFromURL:completionHandler:),
+                )),
+                _ => None,
+            };
+            if let Some((what, selector)) = needs {
+                let responds = vm.0.respondsToSelector(selector);
+                if let Some(reason) = selector_refusal(responds, what) {
+                    if let Some(tx) = tx.lock().ok().and_then(|mut g| g.take()) {
+                        let _ = tx.send(Err(VmmError::ProcessError(reason)));
+                    }
+                    return;
+                }
+            }
+
             let tx_inner = tx.clone();
             let handler = RcBlock::new(move |error: *mut NSError| {
                 let result = if error.is_null() {
@@ -656,8 +1039,19 @@ async fn dispatch_vz_op_inner(
                 } else {
                     // Safety: non-null NSError pointer from VZ completion handler;
                     // valid for the duration of the callback under ObjC ARC.
-                    let desc = unsafe { (*error).localizedDescription() };
-                    Err(VmmError::ProcessError(desc.to_string()))
+                    let (desc, domain, code) = unsafe {
+                        (
+                            (*error).localizedDescription(),
+                            (*error).domain(),
+                            (*error).code(),
+                        )
+                    };
+                    Err(vz_completion_error(
+                        is_restore,
+                        &domain.to_string(),
+                        code,
+                        desc.to_string(),
+                    ))
                 };
                 if let Some(tx) = tx_inner.lock().ok().and_then(|mut guard| guard.take()) {
                     let _ = tx.send(result);
@@ -670,7 +1064,17 @@ async fn dispatch_vz_op_inner(
                     VzOp::Start => vm.0.startWithCompletionHandler(&handler),
                     VzOp::Stop => vm.0.stopWithCompletionHandler(&handler),
                     VzOp::Pause => vm.0.pauseWithCompletionHandler(&handler),
-                    VzOp::Resume => vm.0.resumeWithCompletionHandler(&handler),
+                    VzOp::Resume | VzOp::ResumeRestored => {
+                        vm.0.resumeWithCompletionHandler(&handler)
+                    }
+                    VzOp::Save(path) => {
+                        let url = state_file_url(&path);
+                        vm.0.saveMachineStateToURL_completionHandler(&url, &handler)
+                    }
+                    VzOp::Restore(path) => {
+                        let url = state_file_url(&path);
+                        vm.0.restoreMachineStateFromURL_completionHandler(&url, &handler)
+                    }
                 }
             }
         });
@@ -680,6 +1084,33 @@ async fn dispatch_vz_op_inner(
 
     rx.await
         .map_err(|_| VmmError::ProcessError("completion channel closed".into()))?
+}
+
+/// The NSError domain of Virtualization.framework's own errors.
+const VZ_ERROR_DOMAIN: &str = "VZErrorDomain";
+
+/// The error for a failed VZ completion handler. Only a restore that the
+/// framework itself reports as `VZErrorRestore` is a confirmed refusal of the
+/// saved state. Any other failure (an internal error, a transient resource
+/// problem, an error from another domain) says nothing about the file, so it
+/// stays retryable and the checkpoint is kept. A timeout never reaches here.
+/// The domain and code stay in the message for the operator.
+fn vz_completion_error(
+    is_restore: bool,
+    domain: &str,
+    code: isize,
+    description: String,
+) -> VmmError {
+    let detailed = format!("{description} ({domain} code {code})");
+    if is_restore && domain == VZ_ERROR_DOMAIN && code == VZErrorCode::Restore.0 {
+        VmmError::SavedStateUnusable(detailed)
+    } else {
+        VmmError::ProcessError(detailed)
+    }
+}
+
+fn state_file_url(path: &std::path::Path) -> Retained<NSURL> {
+    NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
 }
 
 // Apple documents Error as unrecoverable. An invalid stop transition must not
@@ -713,90 +1144,8 @@ impl VmmBackend for AppleVzBackend {
         config: VmConfig,
     ) -> Result<CreatedVm, VmmError> {
         selection.validate_for_backend(&config, BackendKind::AppleVz)?;
-        if !config.host_shares.is_empty() && !matches!(config.boot, crate::BootMode::DirectKernel) {
-            return Err(VmmError::Unsupported(
-                "Apple VZ host mounts (--mount) require a direct-kernel Linux guest".into(),
-            ));
-        }
-        let id = crate::creation_id(&config)?;
-        let _creation = self.creation_locks.lock(id).await;
-        if self.instances.lock().await.contains_key(&id) {
-            return Err(VmmError::InvalidConfig(
-                "requested VM UUID is already allocated".into(),
-            ));
-        }
-        let mut instances = self.instances.lock().await;
-        // Check name and UUID in the same registry critical section as insertion.
-        // Different UUID creation locks do not serialize a shared VM name.
-        if instances
-            .values()
-            .any(|registered| registered.name == config.name)
-        {
-            return Err(VmmError::VmAlreadyExists(config.name));
-        }
-        if instances.contains_key(&id) {
-            return Err(VmmError::InvalidConfig(
-                "requested VM UUID is already allocated".into(),
-            ));
-        }
-        let queue = DispatchQueue::new(&format!("com.husker.vm.{id}"), None);
-        let serial_log_path = self.runtime_dir.join(self.serial_log_file(id));
-        let (serial_file, serial_capture) = crate::serial_capture::SerialCapture::new(
-            &serial_log_path,
-            crate::serial_capture::SERIAL_LOG_BYTES,
-        )
-        .map_err(|e| VmmError::ProcessError(format!("create serial capture: {e}")))?;
-        let info = VmInfo {
-            id,
-            name: config.name.clone(),
-            state: VmState::Creating,
-            pid: None,
-            vcpu_count: config.vcpu_count,
-            mem_size_mib: config.mem_size_mib,
-            vsock_cid: config.vsock_cid,
-        };
-        let owner = Arc::new(Mutex::new(VzInstance {
-            info,
-            queue: queue.clone(),
-            vm: None,
-            configuration_inflight: true,
-            serial_log_path,
-            _serial_file: serial_file.clone(),
-            serial_capture: Some(serial_capture),
-            balloon: config.balloon,
-            mem_size_bytes: u64::from(config.mem_size_mib) * 1024 * 1024,
-        }));
-        instances.insert(
-            id,
-            RegisteredVzInstance {
-                name: config.name.clone(),
-                owner: owner.clone(),
-            },
-        );
-        drop(instances);
-        let configured = await_vz_operation(
-            Self::configure_vm(id, config, queue.clone(), serial_file, owner.clone()),
-            "configuration",
-        )
-        .await;
-        let result = match configured {
-            Ok(()) => {
-                let vm = owner.lock().await.machine()?;
-                dispatch_vz_op(queue, vm, VzOp::Start).await
-            }
-            Err(error) => Err(error),
-        };
-        let mut instance = owner.lock().await;
-        match result {
-            Ok(()) => {
-                instance.info.state = VmState::Running;
-                Ok(CreatedVm::new(instance.info.clone(), selection))
-            }
-            Err(error) => {
-                instance.info.state = VmState::Failed;
-                Err(error)
-            }
-        }
+        let info = self.launch(config, fresh_identity(), Launch::Boot).await?;
+        Ok(CreatedVm::new(info, selection))
     }
 
     /// Stop the VM: send the guest an ACPI power-button request, wait up to the
@@ -892,6 +1241,18 @@ impl VmmBackend for AppleVzBackend {
             crate::serial_capture::remove_serial_log(&instance.serial_log_path).await?;
             drop(instance);
             return self.forget_stopped_instance(id, &owner).await;
+        }
+        // The framework accepts no stop while it saves or restores, and it
+        // keeps the machine, and its helper process, until that operation
+        // answers; dropping every reference here does not end it. The
+        // instance stays registered, so the name and UUID stay reserved, and
+        // the error says only a daemon restart ends a machine that never
+        // answers.
+        if self.in_transfer(&instance).await? {
+            return Err(VmmError::Wedged(format!(
+                "Virtualization.framework is still saving or restoring VM {id} and keeps its \
+                 helper process until that finishes; restart the daemon to end it"
+            )));
         }
         let stop = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -1037,8 +1398,101 @@ impl VmmBackend for AppleVzBackend {
         .await
     }
 
-    // snapshot_vm / restore_vm use the VmmBackend trait's default `Unsupported`
-    // bodies; Apple VZ has no snapshot support.
+    async fn suspend_support(&self, id: Uuid) -> Result<(), VmmError> {
+        let owner = self.instance(id).await?;
+        let blocker = owner.lock().await.suspend_blocker.clone();
+        blocker.map_or(Ok(()), |reason| Err(VmmError::Unsupported(reason)))
+    }
+
+    /// Save the paused machine's state, then describe the machine (config,
+    /// identity, disk fingerprints) next to it so `restore_vm` can rebuild it.
+    /// Both files are owner-only; the state file holds the guest's memory.
+    async fn snapshot_vm(
+        &self,
+        id: Uuid,
+        dst: &crate::SnapshotPaths,
+    ) -> Result<crate::SnapshotMeta, VmmError> {
+        let owner = self.instance(id).await?;
+        let (vm, queue, config, identity) = {
+            let inst = owner.lock().await;
+            if let Some(reason) = &inst.suspend_blocker {
+                return Err(VmmError::Unsupported(reason.clone()));
+            }
+            if inst.info.state != VmState::Paused {
+                return Err(VmmError::ProcessError(format!(
+                    "VM must be paused to save its state, found {:?}",
+                    inst.info.state
+                )));
+            }
+            (
+                inst.machine()?,
+                inst.queue.clone(),
+                inst.config.clone(),
+                inst.identity.clone(),
+            )
+        };
+        std::fs::set_permissions(
+            &dst.dir,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .map_err(|e| VmmError::ProcessError(format!("chmod {}: {e}", dst.dir.display())))?;
+        match std::fs::remove_file(&dst.vmstate) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(VmmError::ProcessError(format!(
+                    "remove stale {}: {e}",
+                    dst.vmstate.display()
+                )));
+            }
+        }
+        let saved = dispatch_vz_op(
+            queue.clone(),
+            QueueConfined(vm.0.clone()),
+            VzOp::Save(dst.vmstate.clone()),
+        )
+        .await;
+        saved?;
+        restrict_to_owner(&dst.vmstate)?;
+        SavedVz::capture(config, identity)?.write(&dst.config)?;
+        Ok(crate::SnapshotMeta {
+            backend: "apple_vz".into(),
+            vmm_version: host_os_version(),
+        })
+    }
+
+    /// Rebuild the saved machine with its saved MAC, machine identifier and
+    /// topology, load the state file and resume it. A failure leaves the new
+    /// instance registered as `Failed` for `abort_create`.
+    async fn restore_vm(
+        &self,
+        src: &crate::SnapshotPaths,
+        target: crate::RestoreTarget,
+    ) -> Result<VmInfo, VmmError> {
+        let (saved, id) = self.load_saved(src, target)?;
+        saved.verify_disks()?;
+        ensure_state_readable(&src.vmstate)?;
+        self.launch(
+            saved.config,
+            saved.identity,
+            Launch::Restore(src.vmstate.clone()),
+        )
+        .await
+        .map(|mut info| {
+            info.id = id;
+            info
+        })
+    }
+
+    async fn cold_boot_from_snapshot(
+        &self,
+        src: &crate::SnapshotPaths,
+        target: crate::RestoreTarget,
+    ) -> Result<VmInfo, VmmError> {
+        let (saved, _) = self.load_saved(src, target)?;
+        self.launch(saved.config, saved.identity, Launch::Boot)
+            .await
+    }
 
     async fn vsock_connect(&self, id: Uuid, port: u32) -> Result<Self::VsockStream, VmmError> {
         use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
@@ -1200,6 +1654,30 @@ mod tests {
         }
     }
 
+    fn test_config(name: &str) -> VmConfig {
+        VmConfig {
+            requested_id: None,
+            name: name.into(),
+            vcpu_count: 1,
+            mem_size_mib: 128,
+            kernel_path: PathBuf::from("kernel"),
+            rootfs_path: PathBuf::from("rootfs.img"),
+            kernel_args: None,
+            initrd_path: None,
+            vsock_cid: 3,
+            tap_device: None,
+            guest_mac: None,
+            vmm: None,
+            boot: crate::BootMode::DirectKernel,
+            seed_path: None,
+            balloon: false,
+            volume_path: None,
+            network_disabled: false,
+            factory_recovery: false,
+            host_shares: Vec::new(),
+        }
+    }
+
     async fn tracked_fixture(backend: &AppleVzBackend, id: Uuid, name: &str) -> VzOwner {
         let path = backend.runtime_dir.join(format!("{id}-{name}.serial.log"));
         let owner = Arc::new(Mutex::new(VzInstance {
@@ -1220,6 +1698,9 @@ mod tests {
             serial_capture: None,
             balloon: false,
             mem_size_bytes: 128 * 1024 * 1024,
+            config: test_config(name),
+            identity: fresh_identity(),
+            suspend_blocker: None,
         }));
         backend.instances.lock().await.insert(
             id,
@@ -1368,6 +1849,9 @@ mod tests {
                 serial_capture: None,
                 balloon: false,
                 mem_size_bytes: 128 * 1024 * 1024,
+                config: test_config("pending"),
+                identity: fresh_identity(),
+                suspend_blocker: None,
             }));
             backend.instances.lock().await.insert(
                 id,
@@ -1489,6 +1973,23 @@ mod tests {
     }
 
     #[test]
+    fn only_the_long_operations_core_can_abort_run_without_a_deadline() {
+        let path = PathBuf::from("/nonexistent");
+        // A plain unpause and the suspend rollback's unpause hold the name
+        // lock and nothing can take them over, so they must be bounded.
+        for op in [VzOp::Start, VzOp::Stop, VzOp::Pause, VzOp::Resume] {
+            assert!(!op.runs_without_deadline(), "{op:?} must be bounded");
+        }
+        for op in [
+            VzOp::ResumeRestored,
+            VzOp::Save(path.clone()),
+            VzOp::Restore(path),
+        ] {
+            assert!(op.runs_without_deadline(), "{op:?} is a long operation");
+        }
+    }
+
+    #[test]
     fn new_has_no_instances() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -1563,8 +2064,108 @@ mod tests {
 
     #[test]
     fn offline_topology_has_no_network_devices_and_nat_keeps_one() {
-        assert!(network_devices(true).is_empty());
-        assert_eq!(network_devices(false).len(), 1);
+        let identity = fresh_identity();
+        assert!(network_devices(true, &identity).unwrap().is_empty());
+        assert_eq!(network_devices(false, &identity).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn nat_device_carries_the_identity_mac() {
+        let identity = fresh_identity();
+        let devices = network_devices(false, &identity).unwrap();
+        let mac = unsafe { devices[0].MACAddress() };
+        assert_eq!(unsafe { mac.string() }.to_string(), identity.mac);
+    }
+
+    #[test]
+    fn fresh_identities_are_distinct_and_the_machine_id_reloads() {
+        let first = fresh_identity();
+        let second = fresh_identity();
+        assert_ne!(first.mac, second.mac);
+        assert_ne!(first.machine_id_hex, second.machine_id_hex);
+        let reloaded = generic_machine_identifier(&first).unwrap();
+        let bytes = unsafe { reloaded.dataRepresentation() }.to_vec();
+        assert_eq!(first.machine_id_bytes().unwrap(), bytes);
+        // Locally administered, unicast: second-least-significant bit of the
+        // first octet set, least-significant clear.
+        let first_octet = u8::from_str_radix(&first.mac[..2], 16).unwrap();
+        assert_eq!(first_octet & 0b11, 0b10);
+    }
+
+    #[test]
+    fn corrupt_machine_identifier_is_rejected() {
+        let identity = VzIdentity::from_parts("02:00:00:00:00:01".into(), b"not an identifier");
+        assert!(generic_machine_identifier(&identity).is_err());
+    }
+
+    #[tokio::test]
+    async fn suspend_support_reports_the_recorded_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = AppleVzBackend::new(dir.path());
+        let ok = Uuid::new_v4();
+        let blocked = Uuid::new_v4();
+        tracked_fixture(&backend, ok, "ok").await;
+        let owner = tracked_fixture(&backend, blocked, "blocked").await;
+        owner.lock().await.suspend_blocker = Some("volumes are not supported".into());
+        backend.suspend_support(ok).await.unwrap();
+        let error = backend.suspend_support(blocked).await.unwrap_err();
+        assert!(matches!(error, VmmError::Unsupported(ref why) if why.contains("volumes")));
+        assert!(matches!(
+            backend.suspend_support(Uuid::new_v4()).await,
+            Err(VmmError::VmNotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn snapshot_refuses_a_blocked_or_unpaused_vm_before_touching_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = AppleVzBackend::new(dir.path());
+        let slot = crate::SnapshotPaths::in_dir(dir.path().join("slot"));
+        let blocked = Uuid::new_v4();
+        let owner = tracked_fixture(&backend, blocked, "blocked").await;
+        owner.lock().await.suspend_blocker = Some("no shares".into());
+        let error = backend.snapshot_vm(blocked, &slot).await.unwrap_err();
+        assert!(matches!(error, VmmError::Unsupported(ref why) if why == "no shares"));
+
+        let running = Uuid::new_v4();
+        let owner = tracked_fixture(&backend, running, "running").await;
+        owner.lock().await.info.state = VmState::Running;
+        let error = backend.snapshot_vm(running, &slot).await.unwrap_err();
+        assert!(error.to_string().contains("paused"), "{error}");
+        assert!(!slot.dir.exists());
+    }
+
+    #[tokio::test]
+    async fn restore_and_cold_boot_reject_forks_and_missing_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = AppleVzBackend::new(dir.path());
+        let slot = crate::SnapshotPaths::in_dir(dir.path());
+        let resume = |vcpu_count, mem_size_mib| crate::RestoreTarget::Resume {
+            id: Uuid::new_v4(),
+            name: "x".into(),
+            vcpu_count,
+            mem_size_mib,
+            vsock_cid: 3,
+            private_rootfs: None,
+        };
+        // No config.json in the slot.
+        assert!(backend.restore_vm(&slot, resume(1, 128)).await.is_err());
+        assert!(
+            backend
+                .cold_boot_from_snapshot(&slot, resume(1, 128))
+                .await
+                .is_err()
+        );
+        // A topology that differs from the saved one is refused up front.
+        std::fs::write(dir.path().join("rootfs.img"), b"disk").unwrap();
+        let mut config = test_config("x");
+        config.rootfs_path = dir.path().join("rootfs.img");
+        SavedVz::capture(config, fresh_identity())
+            .unwrap()
+            .write(&slot.config)
+            .unwrap();
+        let error = backend.restore_vm(&slot, resume(2, 128)).await.unwrap_err();
+        assert!(error.to_string().contains("vCPU"), "{error}");
     }
 
     #[tokio::test]
@@ -1700,6 +2301,112 @@ mod tests {
             matches!(&result, Err(VmmError::InvalidConfig(msg)) if msg.contains("OVMF boot")),
             "expected InvalidConfig with OVMF hint, got {result:?}"
         );
+    }
+
+    #[test]
+    fn framework_without_the_save_check_is_never_asked() {
+        let reason = save_restore_refusal(false, || panic!("the check must not run"))
+            .expect("a framework without the check cannot save");
+        assert!(reason.contains("macOS 14"), "{reason}");
+    }
+
+    #[test]
+    fn framework_verdict_is_passed_through_when_it_has_the_check() {
+        assert_eq!(save_restore_refusal(true, || Ok(())), None);
+        assert_eq!(
+            save_restore_refusal(true, || Err("USB controller".into())),
+            Some("USB controller".into())
+        );
+    }
+
+    #[test]
+    fn only_the_frameworks_restore_error_is_a_confirmed_unusable_state() {
+        let restore = VZErrorCode::Restore.0;
+        let refused = vz_completion_error(true, VZ_ERROR_DOMAIN, restore, "bad".into());
+        assert!(
+            matches!(refused, VmmError::SavedStateUnusable(_)),
+            "{refused:?}"
+        );
+        assert!(refused.to_string().contains("VZErrorDomain code 12"));
+        // Everything else about a restore is retryable: an internal error or a
+        // busy host says nothing about the file, and a foreign domain's code
+        // numbers mean something else.
+        for (domain, code) in [
+            (VZ_ERROR_DOMAIN, VZErrorCode::Internal.0),
+            (VZ_ERROR_DOMAIN, VZErrorCode::InvalidVirtualMachineState.0),
+            (VZ_ERROR_DOMAIN, VZErrorCode::OutOfDiskSpace.0),
+            ("NSPOSIXErrorDomain", restore),
+            ("NSCocoaErrorDomain", 260),
+        ] {
+            let error = vz_completion_error(true, domain, code, "x".into());
+            assert!(
+                matches!(error, VmmError::ProcessError(_)),
+                "{domain} {code}"
+            );
+        }
+        let save = vz_completion_error(false, VZ_ERROR_DOMAIN, restore, "bad".into());
+        assert!(matches!(save, VmmError::ProcessError(_)));
+    }
+
+    #[tokio::test]
+    async fn an_unbounded_wait_outlives_the_slow_warning_interval() {
+        let result = await_without_deadline(
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                Ok::<_, VmmError>(7)
+            },
+            "save-state",
+            std::time::Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(result.unwrap(), 7);
+    }
+
+    #[test]
+    fn an_unreadable_state_file_is_retryable_and_not_a_confirmed_refusal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("vmstate");
+        std::fs::write(&file, b"state").unwrap();
+        assert!(ensure_state_readable(&file).is_ok());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&file).is_ok() {
+            return; // running as a user that ignores file modes
+        }
+        let error = ensure_state_readable(&file).unwrap_err();
+        assert!(matches!(error, VmmError::ProcessError(_)), "{error:?}");
+        std::fs::remove_file(dir.path().join("vmstate")).unwrap();
+        assert!(matches!(
+            ensure_state_readable(&file).unwrap_err(),
+            VmmError::ProcessError(_)
+        ));
+    }
+
+    #[test]
+    fn a_framework_without_the_selector_is_an_error_not_an_exception() {
+        assert!(selector_refusal(true, "restore").is_none());
+        let reason = selector_refusal(false, "restore").unwrap();
+        assert!(reason.contains("macOS 14"), "{reason}");
+    }
+
+    /// A daemon crash can leave the serial log of an earlier run behind; a new
+    /// instance of the same VM must replace it instead of failing to start.
+    #[tokio::test]
+    async fn a_stale_serial_log_does_not_block_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = AppleVzBackend::new(dir.path());
+        let id = Uuid::new_v4();
+        let mut config = test_config("stale-log");
+        config.requested_id = Some(id);
+        let stale = dir.path().join(backend.serial_log_file(id));
+        std::fs::write(&stale, b"previous run").unwrap();
+        let result = backend
+            .create_vm(backend.select_backend_for_config(&config).unwrap(), config)
+            .await;
+        // The machine itself cannot start (no kernel), but never because the
+        // log was in the way.
+        let error = result.expect_err("the fixture has no kernel").to_string();
+        assert!(!error.contains("serial capture"), "{error}");
     }
 
     #[tokio::test]

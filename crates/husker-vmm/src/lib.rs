@@ -33,6 +33,8 @@ pub mod apple_vz;
 #[cfg(target_os = "macos")]
 pub mod apple_vz_macos;
 #[cfg(target_os = "macos")]
+mod apple_vz_suspend;
+#[cfg(target_os = "macos")]
 pub mod apple_vz_worker;
 
 pub mod macos_bundle;
@@ -368,11 +370,59 @@ impl std::str::FromStr for VmmKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Capabilities {
     /// `snapshot_vm` / `restore_vm` are implemented (full-state suspend/resume
-    /// to disk). Firecracker only; QEMU and Apple VZ return `Unsupported`.
+    /// to disk). Firecracker and Apple VZ; QEMU returns `Unsupported`. For Apple
+    /// VZ this means the backend can suspend VMs that pass the per-VM check
+    /// [`VmmBackend::suspend_support`]; the framework refuses some shapes.
     pub snapshot: bool,
     /// Forking a suspended VM from its snapshot (`RestoreTarget::Fork`) is
     /// supported. Firecracker only; requires `snapshot`.
     pub fork: bool,
+}
+
+/// What a create request says about the machine that decides whether its
+/// backend can ever suspend it. It needs no host resources, so a refusal is
+/// known before any is allocated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SuspendShape {
+    pub boot: BootKind,
+    pub has_host_shares: bool,
+    pub has_volume: bool,
+}
+
+impl SuspendShape {
+    /// Why a machine of this shape can never be suspended by `backend`, if so.
+    /// Shapes the Apple VZ end-to-end tests have not proven stay refused rather
+    /// than risk a state file that restores into a different machine. Backends
+    /// without a shape restriction return `None`; the runtime check
+    /// ([`VmmBackend::suspend_support`]) still applies.
+    pub fn blocker(&self, backend: BackendKind) -> Option<String> {
+        if backend != BackendKind::AppleVz {
+            return None;
+        }
+        match self.boot {
+            BootKind::DirectKernel => {}
+            BootKind::Efi => {
+                return Some("EFI cloud-image guests are not supported for suspend yet".into());
+            }
+            BootKind::MacOs => {
+                return Some("macOS guests are not supported for suspend yet".into());
+            }
+            BootKind::Uefi => return Some("OVMF boot is not an Apple VZ mode".into()),
+        }
+        if self.has_host_shares {
+            return Some(
+                "VMs with host mounts (--mount) cannot be suspended: virtiofs shares are not restorable"
+                    .into(),
+            );
+        }
+        if self.has_volume {
+            return Some(
+                "VMs with a persistent volume cannot be suspended yet: the volume disk is not covered by the restore check"
+                    .into(),
+            );
+        }
+        None
+    }
 }
 
 impl Capabilities {
@@ -383,7 +433,11 @@ impl Capabilities {
                 snapshot: true,
                 fork: true,
             },
-            BackendKind::Qemu | BackendKind::AppleVz => Capabilities {
+            BackendKind::AppleVz => Capabilities {
+                snapshot: true,
+                fork: false,
+            },
+            BackendKind::Qemu => Capabilities {
                 snapshot: false,
                 fork: false,
             },
@@ -493,6 +547,18 @@ pub enum VmmError {
     Io(#[from] std::io::Error),
     #[error("unsupported operation: {0}")]
     Unsupported(String),
+    /// The backend confirmed that it cannot load the saved state (corrupt,
+    /// incompatible with this host or configuration). Timeouts, a busy
+    /// registry and cleanup failures are other variants: they say nothing
+    /// about the state and a retry may succeed.
+    #[error("saved state cannot be loaded: {0}")]
+    SavedStateUnusable(String),
+    /// The backend cannot tear the VM down because the hypervisor framework
+    /// is still inside an operation it has not answered, and keeps the
+    /// machine registered. Retrying succeeds once the operation answers;
+    /// otherwise only restarting the daemon ends it.
+    #[error("VM is held by an unfinished hypervisor operation: {0}")]
+    Wedged(String),
 }
 
 impl From<cgroup::CgroupError> for VmmError {
@@ -554,6 +620,10 @@ pub struct SnapshotPaths {
     pub vmstate: PathBuf,
     /// Backend/version metadata for restore compatibility checks.
     pub manifest: PathBuf,
+    /// Backend-private description of the suspended VM (Apple VZ: configuration,
+    /// hardware identity and disk fingerprints needed to rebuild the identical
+    /// machine). Unused by Firecracker.
+    pub config: PathBuf,
 }
 
 impl SnapshotPaths {
@@ -564,6 +634,7 @@ impl SnapshotPaths {
             memory: dir.join("memory"),
             vmstate: dir.join("vmstate"),
             manifest: dir.join("manifest.json"),
+            config: dir.join("config.json"),
             dir,
         }
     }
@@ -769,7 +840,7 @@ pub trait VmmBackend: Send + Sync {
     /// The caller MUST pause the VM first (`pause_vm`); backends do not pause
     /// implicitly. Returns backend metadata for the manifest.
     ///
-    /// Defaults to `Unsupported`; only Firecracker implements snapshotting today.
+    /// Defaults to `Unsupported`; Firecracker and Apple VZ implement snapshotting.
     fn snapshot_vm(
         &self,
         _id: Uuid,
@@ -796,9 +867,22 @@ pub trait VmmBackend: Send + Sync {
         }
     }
 
+    /// Whether this specific VM can be suspended, with the reason when it cannot.
+    ///
+    /// [`Capabilities`] only says what a backend kind can do in general; some
+    /// backends (Apple VZ) accept or refuse a suspend depending on how the VM
+    /// was configured. Called before pausing, so a refusal leaves the VM
+    /// untouched. Defaults to `Ok`: the static capability already gated it.
+    fn suspend_support(
+        &self,
+        _id: Uuid,
+    ) -> impl std::future::Future<Output = Result<(), VmmError>> + Send {
+        async { Ok(()) }
+    }
+
     /// Restore a VM from a full-state snapshot.
     ///
-    /// Defaults to `Unsupported`; only Firecracker implements restore today.
+    /// Defaults to `Unsupported`; Firecracker and Apple VZ implement restore.
     fn restore_vm(
         &self,
         _src: &SnapshotPaths,
@@ -807,6 +891,23 @@ pub trait VmmBackend: Send + Sync {
         async {
             Err(VmmError::Unsupported(
                 "restore_vm not supported by this backend".into(),
+            ))
+        }
+    }
+
+    /// Boot the VM afresh from the configuration stored in a suspend slot,
+    /// discarding its saved memory. Core calls this after `restore_vm` failed
+    /// (and the failed attempt was aborted) so the VM comes back with its disk
+    /// and identity instead of staying suspended forever. Defaults to
+    /// `Unsupported`.
+    fn cold_boot_from_snapshot(
+        &self,
+        _src: &SnapshotPaths,
+        _target: RestoreTarget,
+    ) -> impl std::future::Future<Output = Result<VmInfo, VmmError>> + Send {
+        async {
+            Err(VmmError::Unsupported(
+                "cold boot from a suspend slot is not supported by this backend".into(),
             ))
         }
     }
@@ -842,6 +943,14 @@ pub trait VmmBackend: Send + Sync {
     fn backend_kind(&self) -> &'static str {
         "unknown"
     }
+
+    /// What this daemon's backend can do, as advertised on `/v1/health`.
+    /// Defaults to the capabilities of its [`Self::backend_kind`]; a backend
+    /// that wraps another kind with fewer abilities (the supervised Apple VZ
+    /// worker cannot suspend) overrides it.
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::for_backend(self.backend_kind())
+    }
 }
 
 #[cfg(test)]
@@ -851,6 +960,51 @@ mod tests {
         HostShare, VmConfig, VmmKind, creation_id, tail_lines,
     };
     use std::io::Write;
+
+    #[test]
+    fn suspend_shape_blocks_only_unsupported_apple_vz_shapes() {
+        use super::SuspendShape;
+        let plain = SuspendShape {
+            boot: BootKind::DirectKernel,
+            has_host_shares: false,
+            has_volume: false,
+        };
+        assert_eq!(plain.blocker(BackendKind::AppleVz), None);
+        for (shape, needle) in [
+            (
+                SuspendShape {
+                    boot: BootKind::Efi,
+                    ..plain
+                },
+                "EFI",
+            ),
+            (
+                SuspendShape {
+                    boot: BootKind::MacOs,
+                    ..plain
+                },
+                "macOS",
+            ),
+            (
+                SuspendShape {
+                    has_host_shares: true,
+                    ..plain
+                },
+                "--mount",
+            ),
+            (
+                SuspendShape {
+                    has_volume: true,
+                    ..plain
+                },
+                "volume",
+            ),
+        ] {
+            let reason = shape.blocker(BackendKind::AppleVz).expect("refused on VZ");
+            assert!(reason.contains(needle), "{reason}");
+            assert_eq!(shape.blocker(BackendKind::Firecracker), None);
+        }
+    }
 
     fn direct_config() -> VmConfig {
         VmConfig {
@@ -948,15 +1102,15 @@ mod tests {
 
     #[test]
     fn capabilities_for_backend_maps_each_kind() {
-        // Firecracker is the only husker backend that implements full-state
-        // snapshot/restore and fork today.
+        // Firecracker implements snapshot/restore and fork; Apple VZ implements
+        // snapshot/restore only (per-VM support is checked at suspend time).
         let fc = Capabilities::for_backend_kind(BackendKind::Firecracker);
         assert!(fc.snapshot);
         assert!(fc.fork);
-        // QEMU and Apple VZ return Unsupported from snapshot_vm/restore_vm.
+        // QEMU returns Unsupported from snapshot_vm/restore_vm.
         assert!(!Capabilities::for_backend_kind(BackendKind::Qemu).snapshot);
         assert!(!Capabilities::for_backend_kind(BackendKind::Qemu).fork);
-        assert!(!Capabilities::for_backend_kind(BackendKind::AppleVz).snapshot);
+        assert!(Capabilities::for_backend_kind(BackendKind::AppleVz).snapshot);
         assert!(!Capabilities::for_backend_kind(BackendKind::AppleVz).fork);
     }
 
@@ -1175,6 +1329,10 @@ mod tests {
         assert_eq!(
             p.manifest,
             std::path::PathBuf::from("/data/suspend/abc/manifest.json")
+        );
+        assert_eq!(
+            p.config,
+            std::path::PathBuf::from("/data/suspend/abc/config.json")
         );
     }
 

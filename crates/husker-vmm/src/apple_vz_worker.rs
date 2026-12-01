@@ -228,6 +228,17 @@ impl VmmBackend for AppleVzWorkerBackend {
     fn backend_kind(&self) -> &'static str {
         "apple_vz"
     }
+    fn capabilities(&self) -> crate::Capabilities {
+        // The worker child owns each VM, and the supervisor has no way to save
+        // or restore one, so it advertises nothing optional.
+        crate::Capabilities::default()
+    }
+    async fn suspend_support(&self, _id: Uuid) -> Result<(), VmmError> {
+        Err(VmmError::Unsupported(
+            "the supervised VZ worker backend cannot suspend VMs; use the in-process Apple VZ backend"
+                .into(),
+        ))
+    }
     fn serial_log_file(&self, id: Uuid) -> PathBuf {
         // The child runs an in-process VZ backend rooted at its generation
         // directory, which names the log exactly as the native backend does.
@@ -470,6 +481,14 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn the_worker_does_not_advertise_snapshots_it_rejects() {
+        let directory = tempfile::tempdir_in("/private/tmp").unwrap();
+        let backend = backend(directory.path());
+        assert!(!VmmBackend::capabilities(&backend).snapshot);
+        assert!(crate::Capabilities::for_backend_kind(crate::BackendKind::AppleVz).snapshot);
+    }
+
     #[test]
     fn serial_log_file_names_the_log_inside_the_child_generation_directory() {
         let directory = tempfile::tempdir_in("/private/tmp").unwrap();
