@@ -16,6 +16,9 @@ use husker_vmm::{
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+/// Hostnames the fake guest agent was asked to take, in request order.
+static RESTORE_HOSTNAMES: std::sync::Mutex<Vec<Option<String>>> = std::sync::Mutex::new(Vec::new());
+
 #[cfg(feature = "linux-net")]
 #[derive(Default)]
 struct TestHostNetwork {
@@ -675,6 +678,10 @@ impl VmmBackend for FailingVmm {
                     }),
                     AgentRequest::RestoreGuest(request) => {
                         assert!(request.require_vmgenid);
+                        RESTORE_HOSTNAMES
+                            .lock()
+                            .unwrap()
+                            .push(request.hostname.clone());
                         if no_vmgenid {
                             AgentResponse::Error(ErrorResponse::new(
                                 "fork requires a bound VMGenID guest driver; rebuild the \
@@ -2978,4 +2985,21 @@ async fn a_bridge_attach_still_running_at_the_deadline_settles_before_rollback()
         "the attach must run to completion while its TAP still exists: {operations:?}"
     );
     assert!(network.taps.lock().await.is_empty());
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn fork_asks_the_guest_to_take_the_forks_name_as_hostname() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = husker_state::StateStore::open_memory().unwrap();
+    suspended_fork_source(tmp.path(), &state);
+    let core = fresh_linux_core_with_state(tmp.path(), state, Arc::new(TestHostNetwork::default()));
+    core.fork_vm("source", "renamed-clone").await.unwrap();
+    assert!(
+        RESTORE_HOSTNAMES
+            .lock()
+            .unwrap()
+            .contains(&Some("renamed-clone".to_string())),
+        "the restored guest keeps its source's hostname"
+    );
 }

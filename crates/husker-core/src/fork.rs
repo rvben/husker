@@ -400,7 +400,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         let identity = guest_ip.map(|ip| (ip, prefix_len, gateway, mac.as_str()));
         within_deadline(
             deadline,
-            self.reconfigure_fork_network(source, info.id, identity),
+            self.reconfigure_fork_network(source, info.id, fork_name, identity),
         )
         .await??;
 
@@ -500,6 +500,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         &self,
         source: &VmRecord,
         fork_id: Uuid,
+        fork_name: &str,
         identity: Option<(std::net::Ipv4Addr, u8, std::net::Ipv4Addr, &str)>,
     ) -> Result<(), CoreError> {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -510,7 +511,7 @@ impl<B: VmmBackend> HuskerCore<B> {
                     .vsock_connect(fork_id, husker_agent_proto::AGENT_VSOCK_PORT)
                     .await?;
                 let mut conn = crate::agent_client::AgentConnection::new(stream);
-                conn.restore_guest(true).await?;
+                conn.restore_guest(true, Some(fork_name)).await?;
                 if let Some((guest_ip, prefix_len, gateway, mac)) = identity {
                     conn.reconfigure_network(
                         "eth0",

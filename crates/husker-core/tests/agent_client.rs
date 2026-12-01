@@ -878,7 +878,7 @@ async fn restore_hook_negotiates_before_sending_and_preserves_old_guest_resume()
             );
         });
         let mut connection = AgentConnection::new(host);
-        let result = connection.restore_guest(required).await;
+        let result = connection.restore_guest(required, None).await;
         if required {
             assert!(result.is_err());
         } else {
@@ -912,6 +912,7 @@ async fn restore_hook_carries_fresh_clock_and_propagates_kernel_errors() {
             panic!("missing restore request");
         };
         assert!(request.require_vmgenid);
+        assert_eq!(request.hostname.as_deref(), Some("clone-1"));
         assert!(request.unix_time_nanos < 1_000_000_000);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -928,7 +929,7 @@ async fn restore_hook_carries_fresh_clock_and_propagates_kernel_errors() {
     let mut connection = AgentConnection::new(host);
     assert!(
         connection
-            .restore_guest(true)
+            .restore_guest(true, Some("clone-1"))
             .await
             .unwrap_err()
             .to_string()

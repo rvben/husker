@@ -188,7 +188,14 @@ where
 
     /// Restore wall time and require kernel clone notification support for a
     /// fork. Older guests remain resumable, but cannot be safely forked.
-    pub async fn restore_guest(&mut self, require_vmgenid: bool) -> Result<bool, AgentError> {
+    ///
+    /// `hostname` renames the guest, which a fork needs so it does not keep its
+    /// source's name; a resume passes `None`.
+    pub async fn restore_guest(
+        &mut self,
+        require_vmgenid: bool,
+        hostname: Option<&str>,
+    ) -> Result<bool, AgentError> {
         let version = self.guest_info().await?.protocol_version;
         if version < husker_agent_proto::MIN_PROTOCOL_VERSION_FOR_RESTORE {
             if require_vmgenid {
@@ -211,6 +218,7 @@ where
                     .map_err(|_| AgentError::Agent("host clock out of range".into()))?,
                 unix_time_nanos: now.subsec_nanos(),
                 require_vmgenid,
+                hostname: hostname.map(str::to_owned),
             }),
         )
         .await?;

@@ -534,7 +534,7 @@ impl<B: VmmBackend> HuskerCore<B> {
                 .await?;
             let mut connection = crate::agent_client::AgentConnection::new(stream);
             connection
-                .restore_guest(false)
+                .restore_guest(false, None)
                 .await
                 .map_err(CoreError::Agent)
         })

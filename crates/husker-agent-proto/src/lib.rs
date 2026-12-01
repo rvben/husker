@@ -188,6 +188,11 @@ pub struct RestoreGuestRequest {
     pub unix_time_secs: i64,
     pub unix_time_nanos: u32,
     pub require_vmgenid: bool,
+    /// Name the restored guest takes as its hostname, so a fork does not keep
+    /// its source's. Optional so a request from an older host stays valid; an
+    /// older guest agent ignores the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -887,6 +892,7 @@ mod tests {
             unix_time_secs: 1_800_000_000,
             unix_time_nanos: 123_456_789,
             require_vmgenid: true,
+            hostname: Some("clone-1".into()),
         });
         let bytes = serde_json::to_vec(&request).unwrap();
         let AgentRequest::RestoreGuest(decoded) = serde_json::from_slice(&bytes).unwrap() else {
@@ -895,6 +901,13 @@ mod tests {
         assert_eq!(decoded.unix_time_secs, 1_800_000_000);
         assert_eq!(decoded.unix_time_nanos, 123_456_789);
         assert!(decoded.require_vmgenid);
+        assert_eq!(decoded.hostname.as_deref(), Some("clone-1"));
+        // A request written before the field existed still decodes.
+        let legacy: RestoreGuestRequest = serde_json::from_str(
+            r#"{"unix_time_secs":1,"unix_time_nanos":2,"require_vmgenid":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.hostname, None);
         assert_eq!(MIN_PROTOCOL_VERSION_FOR_RESTORE, 5);
         assert!(matches!(
             serde_json::from_slice::<AgentResponse>(
