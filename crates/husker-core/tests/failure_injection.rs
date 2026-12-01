@@ -581,6 +581,7 @@ impl VmmBackend for FailingVmm {
         // with the classified refusal a current agent sends for a request it
         // does not implement, and keeps the connection open.
         let reconfigure_unsupported = self.should_fail("agent_reconfigure_network");
+        let no_vmgenid = self.should_fail("agent_no_vmgenid");
         tokio::spawn(async move {
             use husker_agent_proto::{
                 AgentErrorCode, AgentRequest, AgentResponse, ErrorResponse, GuestInfoResponse,
@@ -596,7 +597,14 @@ impl VmmBackend for FailingVmm {
                     }),
                     AgentRequest::RestoreGuest(request) => {
                         assert!(request.require_vmgenid);
-                        AgentResponse::GuestRestored
+                        if no_vmgenid {
+                            AgentResponse::Error(ErrorResponse::new(
+                                "fork requires a bound VMGenID guest driver; rebuild the \
+                                 guest kernel with CONFIG_VMGENID=y",
+                            ))
+                        } else {
+                            AgentResponse::GuestRestored
+                        }
                     }
                     AgentRequest::ReconfigureNetwork(_) if reconfigure_unsupported => {
                         AgentResponse::Error(ErrorResponse {
@@ -2351,4 +2359,36 @@ async fn pool_checkout_honours_expiration_and_owner() {
 
     let expiration = core.get_vm_expiration(member.id).unwrap().unwrap();
     assert_eq!(expiration.owner.as_deref(), Some("agent-3"));
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn fork_refusal_for_a_kernel_without_vmgenid_names_the_kernel_and_the_fix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = husker_state::StateStore::open_memory().unwrap();
+    let mut source = core_with_vm("source", "suspended", &[])
+        .get_vm("source")
+        .unwrap();
+    source.kernel_path = "/var/lib/husker/kernels/vmlinux-old".into();
+    state.insert_vm(&source).unwrap();
+    std::fs::create_dir_all(tmp.path().join("vms/source")).unwrap();
+    std::fs::write(tmp.path().join("vms/source/rootfs.ext4"), b"source disk").unwrap();
+    let core = fresh_linux_core_with_vmm(
+        tmp.path(),
+        state,
+        Arc::new(TestHostNetwork::default()),
+        FailingVmm::new(&["agent_no_vmgenid"]),
+    );
+
+    let error = core.fork_vm("source", "clone").await.unwrap_err();
+
+    let CoreError::InvalidArgument(message) = error else {
+        panic!("expected an invalid-argument refusal, got {error:?}");
+    };
+    assert!(
+        message.contains("/var/lib/husker/kernels/vmlinux-old"),
+        "{message}"
+    );
+    assert!(message.contains("CONFIG_VMGENID=y"), "{message}");
+    assert!(core.get_vm("clone").is_err());
 }

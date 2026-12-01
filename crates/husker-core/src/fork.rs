@@ -272,7 +272,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         // alone; ambiguous loads retain the source lock until backend cleanup.
 
         // Re-home the guest's network identity (new MAC + IP + gateway + DNS) live.
-        self.reconfigure_fork_network(info.id, &guest_ip, prefix_len, gateway, &mac)
+        self.reconfigure_fork_network(source, info.id, &guest_ip, prefix_len, gateway, &mac)
             .await?;
 
         if let Some(serialized) = source.egress_policy.as_deref() {
@@ -359,6 +359,7 @@ impl<B: VmmBackend> HuskerCore<B> {
     #[cfg(feature = "linux-net")]
     async fn reconfigure_fork_network(
         &self,
+        source: &VmRecord,
         fork_id: Uuid,
         guest_ip: &std::net::Ipv4Addr,
         prefix_len: u8,
@@ -422,7 +423,11 @@ impl<B: VmmBackend> HuskerCore<B> {
                 Err(CoreError::Agent(
                     AgentError::Agent(message) | AgentError::Rejected { message, .. },
                 )) => {
-                    return Err(CoreError::InvalidArgument(message));
+                    return Err(CoreError::InvalidArgument(explain_fork_refusal(
+                        &message,
+                        &source.name,
+                        &source.kernel_path,
+                    )));
                 }
                 Err(e) => {
                     if tokio::time::Instant::now() >= deadline {
@@ -457,5 +462,53 @@ impl<B: VmmBackend> HuskerCore<B> {
         Err(CoreError::Vmm(husker_vmm::VmmError::Unsupported(
             "fork is only supported on Linux (Firecracker)".into(),
         )))
+    }
+}
+
+/// Agent text when the guest kernel has no bound VMGenID driver.
+const VMGENID_REFUSAL: &str = "bound VMGenID guest driver";
+
+/// Add what the operator needs to act on to an agent's fork refusal. The agent
+/// only sees the guest, so it cannot say which kernel image the VM booted.
+#[cfg(any(feature = "linux-net", test))]
+fn explain_fork_refusal(message: &str, vm_name: &str, kernel_path: &str) -> String {
+    if !message.contains(VMGENID_REFUSAL) {
+        return message.to_owned();
+    }
+    format!(
+        "{message}. VM '{name}' booted kernel '{kernel}', which does not bind the \
+         VMGenID driver, so a fork would resume with the source's random state. \
+         Boot the source from a kernel built with CONFIG_VMGENID=y (for example \
+         the kernel the daemon is configured with), then suspend the VM again \
+         before forking; no fork or pool checkout from this snapshot can succeed",
+        name = vm_name,
+        kernel = kernel_path,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vmgenid_refusal_names_the_kernel_and_the_fix() {
+        let message = explain_fork_refusal(
+            "fork requires a bound VMGenID guest driver; rebuild the guest kernel with CONFIG_VMGENID=y",
+            "template",
+            "/var/lib/husker/kernels/vmlinux-old",
+        );
+        assert!(
+            message.contains("/var/lib/husker/kernels/vmlinux-old"),
+            "{message}"
+        );
+        assert!(message.contains("'template'"), "{message}");
+        assert!(message.contains("CONFIG_VMGENID=y"), "{message}");
+        assert!(message.contains("suspend the VM again"), "{message}");
+    }
+
+    #[test]
+    fn other_refusals_pass_through_unchanged() {
+        let text = "reconcile guest wall clock: Operation not permitted";
+        assert_eq!(explain_fork_refusal(text, "template", "/k"), text);
     }
 }
