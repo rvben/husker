@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.4.63](https://github.com/rvben/husker/compare/v0.4.62...v0.4.63) - 2026-12-02
+
+### Fixed
+
+- **cli**: report a daemon's capacity refusal at once instead of re-sending it ([a8ba48c](https://github.com/rvben/husker/commit/a8ba48c3703cecf407a0b8103f0f9cdc941b8dab))
+
 ## [0.4.62](https://github.com/rvben/husker/compare/v0.4.61...v0.4.62) - 2026-12-02
 
 ### Added
