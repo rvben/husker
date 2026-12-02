@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.4.62](https://github.com/rvben/husker/compare/v0.4.61...v0.4.62) - 2026-12-02
+
+### Added
+
+- **vmm**: keep a host memory reserve at VM admission ([e5d7091](https://github.com/rvben/husker/commit/e5d70916e8cec69acb720fafbdaa736773fda520))
+
+### Fixed
+
+- **firecracker**: keep fork checkpoints bound to their private disks ([427668e](https://github.com/rvben/husker/commit/427668e5c6c38874c2b28b4dc66412607802fff8))
+- **release**: publish default images only after binary publication ([d92235e](https://github.com/rvben/husker/commit/d92235e444f6f55c298406e7b543465afc1d10c3))
+
 ## [0.4.61](https://github.com/rvben/husker/compare/v0.4.60...v0.4.61) - 2026-11-30
 
 ### Fixed
