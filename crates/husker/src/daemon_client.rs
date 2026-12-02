@@ -65,9 +65,9 @@ pub(crate) const RATE_LIMIT_MAX_DELAY: Duration = Duration::from_secs(60);
 
 /// How long to wait before re-sending a request the daemon rate-limited.
 ///
-/// `Retry-After` wins whenever the daemon sends a readable one: it knows when
-/// its window frees and the client can only guess. Without it the wait doubles
-/// per attempt so an unguided client still backs off instead of hammering.
+/// `Retry-After` wins whenever it is readable: the daemon knows when its window
+/// frees and the client can only guess. An unreadable value doubles the wait
+/// per attempt, so an unguided client still backs off instead of hammering.
 fn rate_limit_delay(headers: &reqwest::header::HeaderMap, attempt: u32) -> Duration {
     let stated = headers
         .get(reqwest::header::RETRY_AFTER)
@@ -833,6 +833,12 @@ impl DaemonClient {
     /// are bursts by construction, and without this a large transfer fails the
     /// whole command partway through instead of simply slowing down. Retries
     /// are bounded, so a daemon that stays saturated is still reported.
+    ///
+    /// Only a 429 that carries `Retry-After` is re-sent. The daemon's rate
+    /// limiter always sets it; a handler's 429 (the host memory reserve, the
+    /// VM limit, job or session capacity) never does, because it reports the
+    /// daemon's state after the handler ran, and re-sending would only delay
+    /// that answer by the whole backoff schedule.
     pub(crate) async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         let mut pending = request;
         let mut attempt = 1;
@@ -845,7 +851,11 @@ impl DaemonClient {
             let Some(spare) = spare else {
                 return Ok(response);
             };
-            if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
+            if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS
+                || !response
+                    .headers()
+                    .contains_key(reqwest::header::RETRY_AFTER)
+            {
                 return Ok(response);
             }
             tokio::time::sleep(rate_limit_delay(response.headers(), attempt)).await;
@@ -1769,6 +1779,59 @@ mod tests {
         task.abort();
     }
 
+    /// A handler's 429 is the daemon's answer about its state (the host
+    /// memory reserve, the VM limit, job capacity), not backpressure: it comes
+    /// without `Retry-After`, and re-sending it only delays the refusal.
+    #[tokio::test]
+    async fn a_handler_refusal_is_returned_at_once_rather_than_re_sent() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&attempts);
+        let app = axum::Router::new().route(
+            "/v1/vms",
+            axum::routing::post(move || {
+                let counted = Arc::clone(&counted);
+                async move {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({
+                            "kind": "host_memory_reserve",
+                            "message": "VMM error: insufficient host memory: 9454 MiB available, \
+                                        12032 MiB required including VM commitments and host reserve",
+                        })),
+                    )
+                }
+            }),
+        );
+        let (base_url, task) = serve(app).await;
+        let client = DaemonClient::new(base_url, None);
+
+        let started = std::time::Instant::now();
+        let response = client
+            .send(
+                client
+                    .post("/v1/vms")
+                    .json(&json!({ "name": "big", "mem_size_mib": 8192 })),
+            )
+            .await
+            .unwrap();
+        let failure = client.error(response, "VM 'big'").await;
+
+        assert_eq!(failure.daemon_kind.as_deref(), Some("host_memory_reserve"));
+        assert!(failure.message.contains("insufficient host memory"));
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the refusal is sent once"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "and reported without a backoff wait: {:?}",
+            started.elapsed()
+        );
+        task.abort();
+    }
+
     #[test]
     fn rate_limit_delay_prefers_the_daemons_own_deadline() {
         let mut headers = reqwest::header::HeaderMap::new();
@@ -1783,8 +1846,9 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_delay_backs_off_when_the_daemon_is_silent() {
-        let headers = reqwest::header::HeaderMap::new();
+    fn rate_limit_delay_backs_off_when_the_deadline_is_unreadable() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "soon".parse().unwrap());
 
         let first = rate_limit_delay(&headers, 1);
         let second = rate_limit_delay(&headers, 2);
