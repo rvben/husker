@@ -460,10 +460,10 @@ impl husker_core::OciImageMaterializer for CatalogRacingOciMaterializer {
 struct FailingVmm {
     vms: Mutex<HashMap<Uuid, VmInfo>>,
     fail_ops: HashSet<&'static str>,
-    /// When set, every `create_vm` call waits for one `notify_one` before it
+    /// When set, every `create_vm` call waits for one release before it
     /// proceeds (and before any injected failure), which holds a creation open
     /// at the VMM step for as long as a test needs.
-    create_gate: Option<Arc<tokio::sync::Notify>>,
+    create_gate: Option<Arc<CreateGate>>,
     /// When set, every restore appends `restore` to this host network's
     /// operation log, which orders it against the firewall and bridge steps.
     #[cfg(feature = "linux-net")]
@@ -499,7 +499,7 @@ impl FailingVmm {
         self
     }
 
-    fn gated(fail_ops: &[&'static str], gate: Arc<tokio::sync::Notify>) -> Self {
+    fn gated(fail_ops: &[&'static str], gate: Arc<CreateGate>) -> Self {
         Self {
             create_gate: Some(gate),
             ..Self::new(fail_ops)
@@ -528,7 +528,7 @@ impl VmmBackend for FailingVmm {
         config: VmConfig,
     ) -> Result<CreatedVm, VmmError> {
         if let Some(gate) = &self.create_gate {
-            gate.notified().await;
+            gate.hold().await;
         }
         if self.should_fail("create") {
             return Err(VmmError::ApiError("injected create failure".into()));
@@ -939,9 +939,41 @@ async fn eventually(what: &str, mut holds: impl AsyncFnMut() -> bool) {
     }
 }
 
-/// Start a creation and stop waiting for it while the VMM step is still held
-/// by `gate`, the way an HTTP handler is dropped when its client disconnects.
-async fn abandon_create(core: &Arc<HuskerCore<FailingVmm>>, request: husker_core::CreateVmRequest) {
+/// Holds every gated `create_vm` at the VMM step until a test releases it,
+/// and records that a creation got there.
+#[derive(Default)]
+struct CreateGate {
+    release: tokio::sync::Notify,
+    reached: std::sync::atomic::AtomicBool,
+}
+
+impl CreateGate {
+    async fn hold(&self) {
+        self.reached
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.release.notified().await;
+    }
+
+    /// Let one held (or the next) creation past the VMM step.
+    fn release(&self) {
+        self.release.notify_one();
+    }
+
+    fn reached(&self) -> bool {
+        self.reached.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Start a creation, stop waiting for it the way an HTTP handler is dropped
+/// when its client disconnects, and return once the detached creation is held
+/// at the VMM step by `gate`. The caller's patience is a fixed 100 ms, but the
+/// creation is slower to reach the VMM on a loaded host, so the helper waits
+/// for the gate instead of assuming the earlier steps are done.
+async fn abandon_create(
+    core: &Arc<HuskerCore<FailingVmm>>,
+    request: husker_core::CreateVmRequest,
+    gate: &CreateGate,
+) {
     let abandoned = tokio::time::timeout(
         std::time::Duration::from_millis(100),
         core.create_vm(request),
@@ -951,6 +983,10 @@ async fn abandon_create(core: &Arc<HuskerCore<FailingVmm>>, request: husker_core
         abandoned.is_err(),
         "the gate must hold the creation open past the caller's patience"
     );
+    eventually("the abandoned creation to reach the VMM step", async || {
+        gate.reached()
+    })
+    .await;
 }
 
 #[cfg(feature = "linux-net")]
@@ -2084,7 +2120,7 @@ async fn create_finishes_after_its_caller_stops_waiting() {
     let tmp = tempfile::tempdir().unwrap();
     let (kernel, rootfs) = boot_fixture(tmp.path());
     let network = Arc::new(TestHostNetwork::default());
-    let gate = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(CreateGate::default());
     let core = fresh_linux_core_with_vmm(
         tmp.path(),
         husker_state::StateStore::open_memory().unwrap(),
@@ -2093,14 +2129,14 @@ async fn create_finishes_after_its_caller_stops_waiting() {
     );
     let request = create_request("abandoned", &kernel, &rootfs);
 
-    abandon_create(&core, request.clone()).await;
+    abandon_create(&core, request.clone(), &gate).await;
     assert!(
         network.has_tap("husker3").await,
         "the host resources were already allocated when the caller left"
     );
     assert!(core.get_vm("abandoned").is_err());
 
-    gate.notify_one();
+    gate.release();
     eventually("the abandoned creation to commit its VM", async || {
         core.get_vm("abandoned")
             .is_ok_and(|vm| vm.state == "running")
@@ -2121,7 +2157,7 @@ async fn an_abandoned_create_still_rolls_back_when_it_fails() {
     let tmp = tempfile::tempdir().unwrap();
     let (kernel, rootfs) = boot_fixture(tmp.path());
     let network = Arc::new(TestHostNetwork::default());
-    let gate = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(CreateGate::default());
     let core = fresh_linux_core_with_vmm(
         tmp.path(),
         husker_state::StateStore::open_memory().unwrap(),
@@ -2130,10 +2166,10 @@ async fn an_abandoned_create_still_rolls_back_when_it_fails() {
     );
     let request = create_request("abandoned", &kernel, &rootfs);
 
-    abandon_create(&core, request.clone()).await;
+    abandon_create(&core, request.clone(), &gate).await;
     assert!(network.has_tap("husker3").await);
 
-    gate.notify_one();
+    gate.release();
     eventually("the rollback to remove the TAP device", async || {
         !network.has_tap("husker3").await
     })
@@ -2147,7 +2183,7 @@ async fn an_abandoned_create_still_rolls_back_when_it_fails() {
     // The rollback released the lease: the retry gets as far as the VMM step
     // (where the same failure is injected) instead of being refused for a
     // name whose host resources are still held.
-    gate.notify_one();
+    gate.release();
     let retry = core.create_vm(request).await.unwrap_err();
     assert!(
         matches!(retry, CoreError::Vmm(VmmError::ApiError(_))),
@@ -2309,18 +2345,18 @@ async fn create_failure_with_unconfirmed_backend_cleanup_preserves_everything() 
 async fn create_finishes_after_its_caller_stops_waiting() {
     let tmp = tempfile::tempdir().unwrap();
     let (kernel, rootfs) = boot_fixture(tmp.path());
-    let gate = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(CreateGate::default());
     let core = fresh_core_with_vmm(tmp.path(), FailingVmm::gated(&[], Arc::clone(&gate)));
     let request = create_request("abandoned", &kernel, &rootfs);
 
-    abandon_create(&core, request.clone()).await;
+    abandon_create(&core, request.clone(), &gate).await;
     assert!(
         tmp.path().join("vms/abandoned").is_dir(),
         "the VM directory was already prepared when the caller left"
     );
     assert!(core.get_vm("abandoned").is_err());
 
-    gate.notify_one();
+    gate.release();
     eventually("the abandoned creation to commit its VM", async || {
         core.get_vm("abandoned")
             .is_ok_and(|vm| vm.state == "running")
@@ -2339,17 +2375,17 @@ async fn create_finishes_after_its_caller_stops_waiting() {
 async fn an_abandoned_create_still_rolls_back_when_it_fails() {
     let tmp = tempfile::tempdir().unwrap();
     let (kernel, rootfs) = boot_fixture(tmp.path());
-    let gate = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(CreateGate::default());
     let core = fresh_core_with_vmm(
         tmp.path(),
         FailingVmm::gated(&["create"], Arc::clone(&gate)),
     );
     let request = create_request("abandoned", &kernel, &rootfs);
 
-    abandon_create(&core, request.clone()).await;
+    abandon_create(&core, request.clone(), &gate).await;
     assert!(tmp.path().join("vms/abandoned").is_dir());
 
-    gate.notify_one();
+    gate.release();
     eventually("the rollback to remove the VM directory", async || {
         !tmp.path().join("vms/abandoned").exists()
     })
