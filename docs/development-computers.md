@@ -338,6 +338,16 @@ the TAP is recreated or, if it exists, released from any bridge, stripped of
 IPv4 addresses and has IPv6 switched off again. This applies to isolated forks,
 which keep a TAP; `husker run --net none` has no TAP at all.
 
+Guests on the husker bridge (NAT and filtered, created, forked or resumed) have
+no IPv6 either. The daemon creates the bridge with IPv6 switched off, so the
+host has no link-local address there for a guest to reach, and its bridge-family
+table carries an `ipv6_guard` chain (prerouting, priority -400, matched on the
+bridge name) that drops every IPv6 frame entering a port of that bridge. The
+chain also closes guest-to-guest `fe80::` traffic, which the bridge forwards at
+layer 2 and no ip-family rule sees. It is rebuilt with the bridge at every
+daemon start. `--net bridged` attaches to the administrator's LAN bridge, which
+husker does not touch, so IPv6 there is unchanged.
+
 The fork's lifetime is checked right before the guest is restored, so a lifetime
 spent waiting for the source lock or cloning the disk never resumes the guest.
 The restore itself is not interrupted, so the lifetime can still run out between

@@ -294,6 +294,38 @@ async fn nftables_init_and_cleanup() {
 
 #[tokio::test]
 #[ignore]
+async fn guest_bridge_has_no_ipv6_stack_and_drops_ipv6_frames() {
+    let bridge = "huskerv60";
+    let _ = husker_net::cleanup_nat(bridge).await;
+    let _ = husker_net::delete_bridge(bridge).await;
+    husker_net::create_bridge(bridge, Ipv4Addr::new(192, 0, 2, 1), 24)
+        .await
+        .expect("create_bridge");
+    husker_net::init_nat(bridge, "192.0.2.0/24", "eth0", None)
+        .await
+        .expect("init_nat");
+
+    let disabled = cmd_output("sysctl", &[&format!("net.ipv6.conf.{bridge}.disable_ipv6")]);
+    let addrs = cmd_output("ip", &["-6", "addr", "show", bridge]);
+    let rules = nft_egress_table_output(bridge);
+
+    husker_net::cleanup_nat(bridge).await.expect("cleanup_nat");
+    husker_net::delete_bridge(bridge)
+        .await
+        .expect("delete_bridge");
+
+    assert!(disabled.contains("= 1"), "bridge keeps IPv6: {disabled}");
+    assert!(!addrs.contains("fe80"), "bridge has a link-local: {addrs}");
+    assert!(
+        rules.contains("hook prerouting priority -400")
+            && rules
+                .contains("ibrname \"huskerv60\" ether type ip6 counter packets 0 bytes 0 drop"),
+        "missing IPv6 guard: {rules}"
+    );
+}
+
+#[tokio::test]
+#[ignore]
 async fn per_vm_egress_policy_installs_and_removes_real_nft_rules() {
     let bridge = "huskereg0";
     let tap = "huskereg1";

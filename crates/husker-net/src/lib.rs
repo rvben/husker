@@ -608,6 +608,10 @@ async fn configure_bridge(
         ],
     )
     .await?;
+    // IPv6 goes off before the link comes up, so the bridge never gets a
+    // link-local address. Guests are IPv4-only; see `bridge_ipv6_guard_script`
+    // for the drop that also covers guest-to-guest frames.
+    disable_ipv6(name)?;
     run_cmd("ip", &["link", "set", "dev", name, "up"]).await?;
 
     // Bridge-local traffic should bypass nftables for performance. Only a
@@ -669,22 +673,22 @@ pub async fn attach_to_bridge(tap_name: &str, bridge_name: &str) -> Result<(), N
 
 // ── TAP Devices ────────────────────────────────────────────────────────
 
-/// Path of the switch that turns a TAP's own IPv6 stack off.
-fn tap_ipv6_switch(proc_sys_net: &Path, tap: &str) -> std::path::PathBuf {
+/// Path of the switch that turns an interface's own IPv6 stack off.
+fn ipv6_switch(proc_sys_net: &Path, iface: &str) -> std::path::PathBuf {
     proc_sys_net
         .join("ipv6")
         .join("conf")
-        .join(tap)
+        .join(iface)
         .join("disable_ipv6")
 }
 
-/// Turn off the host's own IPv6 stack on a TAP. A TAP is a plain L2 port: with
-/// IPv6 enabled the kernel gives it a link-local address, and the guest could
-/// then reach any host service bound to `::` over that address even when the
-/// TAP never joins a bridge. A kernel without IPv6 has nothing to turn off.
-fn disable_tap_ipv6(name: &str) -> Result<(), NetError> {
+/// Turn off the host's own IPv6 stack on a TAP or on the guest bridge. With
+/// IPv6 enabled the kernel gives the interface a link-local address, and a
+/// guest could then reach any host service bound to `::` over that address.
+/// A kernel without IPv6 has nothing to turn off.
+fn disable_ipv6(name: &str) -> Result<(), NetError> {
     let root = Path::new(PROC_SYS_NET);
-    match std::fs::write(tap_ipv6_switch(root, name), "1") {
+    match std::fs::write(ipv6_switch(root, name), "1") {
         Ok(()) => Ok(()),
         Err(error)
             if error.kind() == std::io::ErrorKind::NotFound && !root.join("ipv6").exists() =>
@@ -716,7 +720,7 @@ pub async fn create_tap(name: &str) -> Result<(), NetError> {
 
     // IPv6 goes off before the link comes up, so no link-local address is ever
     // assigned.
-    let prepared = match disable_tap_ipv6(name) {
+    let prepared = match disable_ipv6(name) {
         Ok(()) => run_cmd("ip", &["link", "set", "dev", name, "up"])
             .await
             .map(drop),
@@ -748,7 +752,7 @@ pub async fn restore_tap(name: &str) -> Result<bool, NetError> {
                 );
                 run_cmd("ip", &["link", "set", "dev", name, "nomaster"]).await?;
             }
-            disable_tap_ipv6(name)?;
+            disable_ipv6(name)?;
             // A preserved TAP may have been given an IPv4 address since it was
             // last used; the isolated link carries none.
             run_cmd("ip", &["-4", "addr", "flush", "dev", name]).await?;
@@ -1038,6 +1042,29 @@ fn egress_rules_for_chain(
 /// excluding here.
 const PRIVATE_DEST_RANGES: &str = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10";
 
+/// Name of the chain that drops every IPv6 frame entering the guest bridge.
+const IPV6_GUARD_CHAIN: &str = "ipv6_guard";
+
+/// The nft script that drops all IPv6 frames arriving on a port of `bridge`.
+///
+/// Guests are IPv4-only (no v6 NAT, address or route), so no guest has a
+/// legitimate IPv6 frame to send. The chain sits on the bridge-family
+/// prerouting hook, which sees every frame a port receives before the bridge
+/// forwards it, so it stops guest-to-host (`fe80::` to a `::` listener) and
+/// guest-to-guest IPv6 across the shared L2 segment, which no ip-family rule
+/// can see. It is keyed on the bridge name, not on a TAP, so it covers every
+/// guest the daemon attaches (created, forked, resumed, any network mode)
+/// without per-guest setup. The LAN bridge of `--net bridged` is a different
+/// bridge and is not matched.
+fn bridge_ipv6_guard_script(bridge: &str, egress_table: &str) -> String {
+    format!(
+        r#"add chain bridge {egress_table} {IPV6_GUARD_CHAIN} {{ type filter hook prerouting priority -400; policy accept; }}
+flush chain bridge {egress_table} {IPV6_GUARD_CHAIN}
+add rule bridge {egress_table} {IPV6_GUARD_CHAIN} meta ibrname "{bridge}" ether type ip6 counter drop comment "husker:ipv6-guard"
+"#
+    )
+}
+
 /// Policy applied by [`init_nat`] when guest isolation is enabled.
 ///
 /// Isolation denies an untrusted guest every private (LAN/homelab) destination
@@ -1045,10 +1072,9 @@ const PRIVATE_DEST_RANGES: &str = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 10
 /// itself. It is a daemon-wide policy over the shared bridge, not per-VM.
 ///
 /// It filters IPv4 only. Guests get no IPv6 egress (no v6 NAT, address, or
-/// route), so there is nothing to deny there; the one remaining v6 surface is a
-/// guest reaching another guest's, or the host's, link-local `fe80::` across the
-/// shared L2 segment, which no ip-family rule can see. That is dissolved by the
-/// planned per-tap-routed rework (which removes the shared segment), not here.
+/// route), and the bridge carries no IPv6 stack and drops every guest IPv6
+/// frame (see [`bridge_ipv6_guard_script`]), so there is no v6 surface to deny
+/// here: not to the host, and not between guests.
 #[derive(Debug, Clone, Default)]
 pub struct IsolationPolicy {
     /// Resolver IPs to carve out on port 53 so DNS survives the private-address
@@ -1239,6 +1265,12 @@ pub async fn init_nat(
     let egress_table = egress_table_for_bridge(bridge_name);
     let _ = run_cmd("nft", &["delete", "table", "bridge", &egress_table]).await;
     run_cmd("nft", &["add", "table", "bridge", &egress_table]).await?;
+    run_cmd_with_input(
+        "nft",
+        &["-f", "-"],
+        bridge_ipv6_guard_script(bridge_name, &egress_table).as_bytes(),
+    )
+    .await?;
     for chain in ["input", "forward"] {
         run_cmd(
             "nft",
@@ -2126,9 +2158,43 @@ mod tests {
     #[test]
     fn tap_ipv6_is_switched_off_through_its_own_sysctl() {
         assert_eq!(
-            tap_ipv6_switch(Path::new("/proc/sys/net"), "husker60002"),
+            ipv6_switch(Path::new("/proc/sys/net"), "husker60002"),
             Path::new("/proc/sys/net/ipv6/conf/husker60002/disable_ipv6")
         );
+    }
+
+    #[test]
+    fn bridge_ipv6_is_switched_off_through_its_own_sysctl() {
+        assert_eq!(
+            ipv6_switch(Path::new("/proc/sys/net"), "husker0"),
+            Path::new("/proc/sys/net/ipv6/conf/husker0/disable_ipv6")
+        );
+    }
+
+    #[test]
+    fn bridge_guard_drops_ipv6_from_every_port_of_the_bridge_before_forwarding() {
+        let table = egress_table_for_bridge("husker0");
+        let script = bridge_ipv6_guard_script("husker0", &table);
+        let lines: Vec<&str> = script.lines().collect();
+        assert_eq!(lines.len(), 3, "{script}");
+        assert!(
+            lines[0].contains("hook prerouting priority -400"),
+            "{script}"
+        );
+        assert!(lines[0].contains("policy accept"), "{script}");
+        assert!(lines[1].starts_with("flush chain"), "{script}");
+        assert!(
+            lines[2].contains(r#"meta ibrname "husker0" ether type ip6 counter drop"#),
+            "{script}"
+        );
+        assert!(lines.iter().all(|l| l.contains(&table)), "{script}");
+    }
+
+    #[test]
+    fn bridge_guard_is_keyed_on_the_bridge_so_other_bridges_keep_ipv6() {
+        let table = egress_table_for_bridge("husker0");
+        let script = bridge_ipv6_guard_script("husker0", &table);
+        assert!(!script.contains("iifname"), "{script}");
     }
 
     #[test]
