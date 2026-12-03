@@ -7,18 +7,34 @@
 //!
 //! `--test-threads=1` is required because tests share kernel state.
 //!
-//! Each test cleans up after itself, and uses a unique bridge/TAP/table name so
-//! a stray thread can never clobber another test's kernel state.
+//! Each test cleans up after itself, and names its bridges and TAPs after the
+//! test process id (`run_name`), so neither a stray thread nor a concurrent run
+//! of the suite on the same host can clobber another test's kernel state.
 //!
 //! All addresses are RFC 5737 documentation ranges (192.0.2.0/24 = TEST-NET-1,
 //! 198.51.100.0/24 = TEST-NET-2, 203.0.113.0/24 = TEST-NET-3), which never route
 //! on a real network. There are only three such /24s but four bridge-creating
 //! tests, so `full_lifecycle_bridge_tap_nat` reuses TEST-NET-1: safe because the
 //! suite is serial and every test deletes its own bridge before creating it, so
-//! the two TEST-NET-1 bridges (`huskertest0`, `huskertst8`) never coexist.
+//! the two TEST-NET-1 bridges of one run never coexist. Two concurrent runs can
+//! hold same-subnet bridges at once, which the kernel allows: each bridge is a
+//! separate L2 segment and the tests never route between them.
 
 use std::net::Ipv4Addr;
 use std::process::Command;
+
+/// A bridge or TAP name unique to this test process, so two runs of the suite
+/// on one host never touch each other's kernel state. `tag` is at most four
+/// characters, which keeps the name within the 15-character interface limit
+/// for any Linux pid (at most seven digits).
+fn run_name(tag: &str) -> String {
+    let name = format!("hk{}{tag}", std::process::id());
+    assert!(
+        tag.len() <= 4 && name.len() <= 15,
+        "{name} exceeds the interface name limit"
+    );
+    name
+}
 
 fn cmd_output(cmd: &str, args: &[&str]) -> String {
     let out = Command::new(cmd)
@@ -75,7 +91,7 @@ fn nft_egress_table_output(bridge: &str) -> String {
 #[tokio::test]
 #[ignore]
 async fn bridge_create_and_delete() {
-    let bridge = "huskertest0";
+    let bridge = &run_name("t0");
 
     // Clean up from any prior failed run
     let _ = husker_net::delete_bridge(bridge).await;
@@ -115,7 +131,7 @@ async fn bridge_create_and_delete() {
 #[tokio::test]
 #[ignore]
 async fn tap_create_and_delete() {
-    let tap = "huskertest1";
+    let tap = &run_name("t1");
 
     // Clean up from any prior failed run
     let _ = husker_net::delete_tap(tap).await;
@@ -145,8 +161,8 @@ async fn tap_create_and_delete() {
 #[tokio::test]
 #[ignore]
 async fn tap_attaches_to_bridge() {
-    let bridge = "huskertest2";
-    let tap = "huskertest3";
+    let bridge = &run_name("t2");
+    let tap = &run_name("t3");
 
     // Clean up from any prior failed run
     let _ = husker_net::delete_tap(tap).await;
@@ -189,8 +205,8 @@ async fn tap_attaches_to_bridge() {
 #[tokio::test]
 #[ignore]
 async fn multiple_taps_on_bridge() {
-    let bridge = "huskertest4";
-    let taps = ["huskertst5", "huskertst6", "huskertst7"];
+    let bridge = &run_name("t4");
+    let taps = [run_name("t5"), run_name("t6"), run_name("t7")];
 
     // Cleanup
     for tap in &taps {
@@ -218,14 +234,14 @@ async fn multiple_taps_on_bridge() {
     }
 
     // Delete middle TAP — others should remain attached
-    husker_net::delete_tap(taps[1]).await.expect("delete_tap");
-    assert!(interface_has_master(taps[0], bridge));
-    assert!(!interface_exists(taps[1]));
-    assert!(interface_has_master(taps[2], bridge));
+    husker_net::delete_tap(&taps[1]).await.expect("delete_tap");
+    assert!(interface_has_master(&taps[0], bridge));
+    assert!(!interface_exists(&taps[1]));
+    assert!(interface_has_master(&taps[2], bridge));
 
     // Cleanup
-    husker_net::delete_tap(taps[0]).await.expect("delete_tap");
-    husker_net::delete_tap(taps[2]).await.expect("delete_tap");
+    husker_net::delete_tap(&taps[0]).await.expect("delete_tap");
+    husker_net::delete_tap(&taps[2]).await.expect("delete_tap");
     husker_net::delete_bridge(bridge)
         .await
         .expect("delete_bridge");
@@ -236,7 +252,7 @@ async fn multiple_taps_on_bridge() {
 #[tokio::test]
 #[ignore]
 async fn nftables_init_and_cleanup() {
-    let bridge = "huskernft0";
+    let bridge = &run_name("n0");
 
     // Clean up from prior runs
     let _ = husker_net::cleanup_nat(bridge).await;
@@ -295,7 +311,7 @@ async fn nftables_init_and_cleanup() {
 #[tokio::test]
 #[ignore]
 async fn guest_bridge_has_no_ipv6_stack_and_drops_ipv6_frames() {
-    let bridge = "huskerv60";
+    let bridge = &run_name("v0");
     let _ = husker_net::cleanup_nat(bridge).await;
     let _ = husker_net::delete_bridge(bridge).await;
     husker_net::create_bridge(bridge, Ipv4Addr::new(192, 0, 2, 1), 24)
@@ -322,8 +338,9 @@ async fn guest_bridge_has_no_ipv6_stack_and_drops_ipv6_frames() {
     assert!(!addrs.contains("fe80"), "bridge has a link-local: {addrs}");
     assert!(
         rules.contains("hook prerouting priority -400")
-            && rules
-                .contains("ibrname \"huskerv60\" ether type ip6 counter packets 0 bytes 0 drop"),
+            && rules.contains(&format!(
+                "ibrname \"{bridge}\" ether type ip6 counter packets 0 bytes 0 drop"
+            )),
         "missing IPv6 guard: {rules}"
     );
 }
@@ -526,7 +543,7 @@ fn vlan_iteration(bridge: &str, offload: bool) -> Result<(), String> {
 #[tokio::test]
 #[ignore]
 async fn guest_vlan_tagged_frames_are_dropped_while_plain_ipv4_forwards() {
-    let bridge = "huskerv61";
+    let bridge = &run_name("v1");
     let _ = husker_net::cleanup_nat(bridge).await;
     let _ = husker_net::delete_bridge(bridge).await;
     husker_net::create_bridge(bridge, Ipv4Addr::new(192, 0, 2, 1), 24)
@@ -558,8 +575,8 @@ async fn guest_vlan_tagged_frames_are_dropped_while_plain_ipv4_forwards() {
 #[tokio::test]
 #[ignore]
 async fn per_vm_egress_policy_installs_and_removes_real_nft_rules() {
-    let bridge = "huskereg0";
-    let tap = "huskereg1";
+    let bridge = &run_name("e0");
+    let tap = &run_name("e1");
     let _ = husker_net::cleanup_nat(bridge).await;
     husker_net::init_nat(bridge, "192.0.2.0/24", "eth0", None)
         .await
@@ -589,7 +606,7 @@ async fn per_vm_egress_policy_installs_and_removes_real_nft_rules() {
         "missing forward hook: {output}"
     );
     assert!(
-        output.contains("iifname \"huskereg1\""),
+        output.contains(&format!("iifname \"{tap}\"")),
         "policy is not TAP-keyed: {output}"
     );
     // nft lists the statement with the `meta` keyword on both sides of the
@@ -600,7 +617,7 @@ async fn per_vm_egress_policy_installs_and_removes_real_nft_rules() {
         "missing allow rule: {output}"
     );
     assert!(
-        output.contains("husker-egress:huskereg1:default-deny"),
+        output.contains(&format!("husker-egress:{tap}:default-deny")),
         "missing deny rule: {output}"
     );
 
@@ -609,7 +626,7 @@ async fn per_vm_egress_policy_installs_and_removes_real_nft_rules() {
         .expect("policy removal should succeed");
     let output = nft_egress_table_output(bridge);
     assert!(
-        !output.contains("husker-egress:huskereg1:"),
+        !output.contains(&format!("husker-egress:{tap}:")),
         "owned rules survived removal: {output}"
     );
 
@@ -623,7 +640,8 @@ async fn per_vm_egress_policy_installs_and_removes_real_nft_rules() {
 #[tokio::test]
 #[ignore]
 async fn port_forward_add_and_remove() {
-    let bridge = "huskerpf0";
+    let bridge = &run_name("p0");
+    let (tap1, tap2) = (run_name("p1"), run_name("p2"));
     let _ = husker_net::cleanup_nat(bridge).await;
 
     // Init NAT first (creates the table and chains)
@@ -632,46 +650,46 @@ async fn port_forward_add_and_remove() {
         .expect("init_nat");
 
     // Add a port forward
-    husker_net::add_port_forward(8080, Ipv4Addr::new(192, 0, 2, 2), 80, "huskertst1", bridge)
+    husker_net::add_port_forward(8080, Ipv4Addr::new(192, 0, 2, 2), 80, &tap1, bridge)
         .await
         .expect("add_port_forward");
 
     let output = nft_table_output(bridge);
     assert!(output.contains("dnat"), "should have DNAT rule: {output}");
     assert!(
-        output.contains("husker-pf:huskertst1:8080"),
+        output.contains(&format!("husker-pf:{tap1}:8080")),
         "DNAT should have comment tag"
     );
 
     // Add a second port forward
-    husker_net::add_port_forward(9090, Ipv4Addr::new(192, 0, 2, 3), 443, "huskertst2", bridge)
+    husker_net::add_port_forward(9090, Ipv4Addr::new(192, 0, 2, 3), 443, &tap2, bridge)
         .await
         .expect("add_port_forward 2");
 
     // Remove first port forward
-    husker_net::remove_port_forward(8080, "huskertst1", bridge)
+    husker_net::remove_port_forward(8080, &tap1, bridge)
         .await
         .expect("remove_port_forward");
 
     let output = nft_table_output(bridge);
     assert!(
-        !output.contains("husker-pf:huskertst1:8080"),
+        !output.contains(&format!("husker-pf:{tap1}:8080")),
         "first port forward should be removed"
     );
     assert!(
-        output.contains("husker-pf:huskertst2:9090"),
+        output.contains(&format!("husker-pf:{tap2}:9090")),
         "second port forward should remain"
     );
 
-    // Remove all port forwards for huskertst2
-    husker_net::remove_all_port_forwards("huskertst2", bridge)
+    // Remove all port forwards for the second TAP
+    husker_net::remove_all_port_forwards(&tap2, bridge)
         .await
         .expect("remove_all_port_forwards");
 
     let output = nft_table_output(bridge);
     assert!(
-        !output.contains("husker-pf:huskertst2"),
-        "all huskertst2 port forwards should be removed"
+        !output.contains(&format!("husker-pf:{tap2}")),
+        "all port forwards of the second TAP should be removed"
     );
 
     // Cleanup
@@ -683,12 +701,13 @@ async fn port_forward_add_and_remove() {
 #[tokio::test]
 #[ignore]
 async fn full_lifecycle_bridge_tap_nat() {
-    let bridge = "huskertst8";
+    let bridge = &run_name("l8");
+    let (tap1, tap2) = (&run_name("l9"), &run_name("la"));
 
     // Cleanup from prior runs
     let _ = husker_net::cleanup_nat(bridge).await;
-    let _ = husker_net::delete_tap("huskertst9").await;
-    let _ = husker_net::delete_tap("hskts10").await;
+    let _ = husker_net::delete_tap(tap1).await;
+    let _ = husker_net::delete_tap(tap2).await;
     let _ = husker_net::delete_bridge(bridge).await;
 
     // 1. Create allocator
@@ -713,7 +732,6 @@ async fn full_lifecycle_bridge_tap_nat() {
     let vm1_ip = alloc.allocate().expect("allocate vm1");
     assert_eq!(vm1_ip, Ipv4Addr::new(192, 0, 2, 2));
 
-    let tap1 = "huskertst9";
     husker_net::create_tap(tap1).await.expect("create_tap vm1");
     husker_net::attach_to_bridge(tap1, bridge)
         .await
@@ -728,7 +746,6 @@ async fn full_lifecycle_bridge_tap_nat() {
     let vm2_ip = alloc.allocate().expect("allocate vm2");
     assert_eq!(vm2_ip, Ipv4Addr::new(192, 0, 2, 3));
 
-    let tap2 = "hskts10";
     husker_net::create_tap(tap2).await.expect("create_tap vm2");
     husker_net::attach_to_bridge(tap2, bridge)
         .await
@@ -747,8 +764,8 @@ async fn full_lifecycle_bridge_tap_nat() {
         .expect("add pf vm2");
 
     let nft_out = nft_table_output(bridge);
-    assert!(nft_out.contains("husker-pf:huskertst9:2222"));
-    assert!(nft_out.contains("husker-pf:hskts10:2223"));
+    assert!(nft_out.contains(&format!("husker-pf:{tap1}:2222")));
+    assert!(nft_out.contains(&format!("husker-pf:{tap2}:2223")));
 
     // 7. Destroy VM 1
     husker_net::remove_all_port_forwards(tap1, bridge)
@@ -760,8 +777,8 @@ async fn full_lifecycle_bridge_tap_nat() {
     // VM 2 still intact
     assert!(interface_has_master(tap2, bridge));
     let nft_out = nft_table_output(bridge);
-    assert!(!nft_out.contains("husker-pf:huskertst9:2222"));
-    assert!(nft_out.contains("husker-pf:hskts10:2223"));
+    assert!(!nft_out.contains(&format!("husker-pf:{tap1}:2222")));
+    assert!(nft_out.contains(&format!("husker-pf:{tap2}:2223")));
 
     // 8. Allocate new VM — should reuse VM 1's IP
     let vm3_ip = alloc.allocate().expect("allocate vm3");
@@ -793,7 +810,7 @@ async fn full_lifecycle_bridge_tap_nat() {
 #[tokio::test]
 #[ignore]
 async fn init_nat_is_idempotent() {
-    let bridge = "huskeridem0";
+    let bridge = &run_name("i0");
     let _ = husker_net::cleanup_nat(bridge).await;
 
     // First init
@@ -822,8 +839,9 @@ async fn init_nat_is_idempotent() {
 #[tokio::test]
 #[ignore]
 async fn two_bridges_do_not_clobber_each_others_nat() {
-    let bridge_a = "huskercoex0";
-    let bridge_b = "huskercoex1";
+    let bridge_a = &run_name("c0");
+    let bridge_b = &run_name("c1");
+    let (tap_a, tap_b) = (run_name("ca"), run_name("cb"));
     let _ = husker_net::cleanup_nat(bridge_a).await;
     let _ = husker_net::cleanup_nat(bridge_b).await;
 
@@ -834,24 +852,12 @@ async fn two_bridges_do_not_clobber_each_others_nat() {
         .await
         .expect("init_nat B");
 
-    husker_net::add_port_forward(
-        18080,
-        Ipv4Addr::new(198, 51, 100, 2),
-        80,
-        "huskercoexa",
-        bridge_a,
-    )
-    .await
-    .expect("pf A");
-    husker_net::add_port_forward(
-        18081,
-        Ipv4Addr::new(203, 0, 113, 2),
-        80,
-        "huskercoexb",
-        bridge_b,
-    )
-    .await
-    .expect("pf B");
+    husker_net::add_port_forward(18080, Ipv4Addr::new(198, 51, 100, 2), 80, &tap_a, bridge_a)
+        .await
+        .expect("pf A");
+    husker_net::add_port_forward(18081, Ipv4Addr::new(203, 0, 113, 2), 80, &tap_b, bridge_b)
+        .await
+        .expect("pf B");
 
     assert!(nft_table_exists(bridge_a), "table A missing");
     assert!(nft_table_exists(bridge_b), "table B missing");
@@ -880,7 +886,7 @@ async fn two_bridges_do_not_clobber_each_others_nat() {
 #[tokio::test]
 #[ignore]
 async fn isolation_installs_deny_carveout_and_host_guard_in_order() {
-    let bridge = "huskeriso0";
+    let bridge = &run_name("s0");
     let subnet = "192.0.2.0/24";
     let _ = husker_net::cleanup_nat(bridge).await;
 
@@ -950,7 +956,7 @@ async fn isolation_installs_deny_carveout_and_host_guard_in_order() {
 #[tokio::test]
 #[ignore]
 async fn no_isolation_leaves_forward_open() {
-    let bridge = "huskeriso1";
+    let bridge = &run_name("s1");
     let _ = husker_net::cleanup_nat(bridge).await;
 
     husker_net::init_nat(bridge, "192.0.2.0/24", "eth0", None)
