@@ -314,7 +314,11 @@ async fn guest_bridge_has_no_ipv6_stack_and_drops_ipv6_frames() {
         .await
         .expect("delete_bridge");
 
-    assert!(disabled.contains("= 1"), "bridge keeps IPv6: {disabled}");
+    // A kernel without IPv6 has no per-interface key, and there is nothing to
+    // disable on it.
+    if std::path::Path::new("/proc/sys/net/ipv6").exists() {
+        assert!(disabled.contains("= 1"), "bridge keeps IPv6: {disabled}");
+    }
     assert!(!addrs.contains("fe80"), "bridge has a link-local: {addrs}");
     assert!(
         rules.contains("hook prerouting priority -400")
@@ -322,6 +326,233 @@ async fn guest_bridge_has_no_ipv6_stack_and_drops_ipv6_frames() {
                 .contains("ibrname \"huskerv60\" ether type ip6 counter packets 0 bytes 0 drop"),
         "missing IPv6 guard: {rules}"
     );
+}
+
+/// A kernel resource the probe created and therefore owns.
+enum Owned {
+    Netns(String),
+    Link(String),
+}
+
+/// Two network namespaces stand in for two guests: each is a veth pair whose
+/// host end is a port of the bridge, which is what a TAP is to the bridge.
+///
+/// Names carry the test process id so a leftover from another run can never be
+/// adopted, and a resource is registered for cleanup only after its creation
+/// succeeded, so a failed setup never deletes something this probe did not make.
+struct VlanProbe {
+    namespaces: [String; 2],
+    owned: Vec<Owned>,
+}
+
+/// Runs `args` and returns its combined output, or the output as an error when
+/// the command exits non-zero.
+fn run_ok(cmd: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(cmd)
+        .args(args)
+        .output()
+        .map_err(|e| format!("{cmd} failed to execute: {e}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if out.status.success() {
+        Ok(text)
+    } else {
+        Err(format!("{cmd} {args:?} failed ({}): {text}", out.status))
+    }
+}
+
+/// The effective `(tx-vlan-offload, rx-vlan-offload)` state of `dev`, read
+/// from `ethtool -k` inside `ns` when one is given.
+fn vlan_offload_state(ns: Option<&str>, dev: &str) -> Result<(String, String), String> {
+    let out = match ns {
+        Some(ns) => run_ok("ip", &["netns", "exec", ns, "ethtool", "-k", dev])?,
+        None => run_ok("ethtool", &["-k", dev])?,
+    };
+    let field = |name: &str| {
+        out.lines()
+            .find_map(|l| l.trim().strip_prefix(name))
+            .map(|v| v.split_whitespace().next().unwrap_or("").to_string())
+            .ok_or_else(|| format!("no {name} in ethtool -k {dev}: {out}"))
+    };
+    Ok((field("tx-vlan-offload:")?, field("rx-vlan-offload:")?))
+}
+
+impl VlanProbe {
+    /// Builds the two guests. `tx_rx_vlan_offload` false makes a guest write
+    /// the tag into the frame, as a virtio-net guest without VLAN offload does.
+    /// The requested state is read back and a mismatch is an error, so a
+    /// rejected setting can never make two iterations test the same mode.
+    fn new(bridge: &str, tx_rx_vlan_offload: bool) -> Result<Self, String> {
+        let pid = std::process::id();
+        let mut probe = Self {
+            namespaces: [format!("hkvl{pid}a"), format!("hkvl{pid}b")],
+            owned: Vec::new(),
+        };
+        let want = if tx_rx_vlan_offload { "on" } else { "off" };
+        for i in 0..2 {
+            let ns = probe.namespaces[i].clone();
+            let port = format!("hkvl{pid}p{i}");
+            let peer = format!("hkvl{pid}g{i}");
+            let last = 10 + i;
+            run_ok("ip", &["netns", "add", &ns])?;
+            probe.owned.push(Owned::Netns(ns.clone()));
+            run_ok(
+                "ip",
+                &["link", "add", &port, "type", "veth", "peer", "name", &peer],
+            )?;
+            probe.owned.push(Owned::Link(port.clone()));
+            run_ok("ip", &["link", "set", &peer, "netns", &ns])?;
+            run_ok("ip", &["link", "set", &port, "master", bridge, "up"])?;
+            run_ok("ip", &["-n", &ns, "link", "set", &peer, "up"])?;
+            run_ok(
+                "ip",
+                &[
+                    "-n", &ns, "link", "add", "link", &peer, "name", "vl", "type", "vlan", "id",
+                    "100",
+                ],
+            )?;
+            run_ok("ip", &["-n", &ns, "link", "set", "vl", "up"])?;
+            run_ok("ethtool", &["-K", &port, "txvlan", want, "rxvlan", want])?;
+            run_ok(
+                "ip",
+                &[
+                    "netns", "exec", &ns, "ethtool", "-K", &peer, "txvlan", want, "rxvlan", want,
+                ],
+            )?;
+            for (what, state) in [
+                (port.as_str(), vlan_offload_state(None, &port)?),
+                (peer.as_str(), vlan_offload_state(Some(&ns), &peer)?),
+            ] {
+                if state != (want.to_string(), want.to_string()) {
+                    return Err(format!(
+                        "{what} has tx/rx vlan offload {state:?}, wanted {want}"
+                    ));
+                }
+            }
+            for (dev, addr) in [
+                (peer.as_str(), format!("192.0.2.{last}/24")),
+                ("vl", format!("198.51.100.{last}/24")),
+            ] {
+                run_ok("ip", &["-n", &ns, "addr", "add", &addr, "dev", dev])?;
+            }
+        }
+        // Let the bridge ports leave the learning/listening state.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        Ok(probe)
+    }
+
+    /// How many of three pings from guest A to `target` were answered. A ping
+    /// that fails for any reason other than loss, or prints no summary, is an
+    /// error rather than zero replies.
+    fn replies(&self, target: &str) -> Result<u32, String> {
+        let out = Command::new("ip")
+            .args(["netns", "exec", &self.namespaces[0]])
+            .args(["ping", "-c", "3", "-W", "1", "-q", target])
+            .output()
+            .map_err(|e| format!("ping failed to execute: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        // Exit 0 means a reply arrived, 1 means none did; anything else is an error.
+        if !matches!(out.status.code(), Some(0 | 1)) {
+            return Err(format!(
+                "ping {target} failed ({}): {text}{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        text.lines()
+            .find(|l| l.contains("packets transmitted"))
+            .and_then(|l| l.split(", ").find_map(|f| f.strip_suffix(" received")))
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| format!("no ping summary for {target}: {text}"))
+    }
+}
+
+impl Drop for VlanProbe {
+    fn drop(&mut self) {
+        for owned in self.owned.iter().rev() {
+            match owned {
+                Owned::Netns(ns) => {
+                    let _ = cmd_output("ip", &["netns", "del", ns]);
+                }
+                Owned::Link(link) => {
+                    let _ = cmd_output("ip", &["link", "del", link]);
+                }
+            }
+        }
+    }
+}
+
+/// Packets the bridge's VLAN guard rule has dropped so far.
+fn vlan_guard_packets(bridge: &str) -> Result<u64, String> {
+    let rules = nft_egress_table_output(bridge);
+    rules
+        .lines()
+        .find(|l| l.contains("ether type { 8021q, 8021ad } counter packets"))
+        .and_then(|l| l.split("counter packets ").nth(1))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| format!("no VLAN guard counter: {rules}"))
+}
+
+/// One probe iteration: plain IPv4 must be answered 3/3, tagged IPv4 0/3, and
+/// the VLAN guard counter must rise while the tagged pings run.
+fn vlan_iteration(bridge: &str, offload: bool) -> Result<(), String> {
+    let probe = VlanProbe::new(bridge, offload)?;
+    let plain = probe.replies("192.0.2.11")?;
+    let before = vlan_guard_packets(bridge)?;
+    let tagged = probe.replies("198.51.100.11")?;
+    let after = vlan_guard_packets(bridge)?;
+    if plain != 3 {
+        return Err(format!(
+            "plain IPv4 got {plain}/3 replies (offload={offload})"
+        ));
+    }
+    if tagged != 0 {
+        return Err(format!(
+            "VLAN-tagged IPv4 got {tagged}/3 replies across the bridge (offload={offload})"
+        ));
+    }
+    if after <= before {
+        return Err(format!(
+            "VLAN guard counter did not rise ({before} -> {after}) (offload={offload})"
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore]
+async fn guest_vlan_tagged_frames_are_dropped_while_plain_ipv4_forwards() {
+    let bridge = "huskerv61";
+    let _ = husker_net::cleanup_nat(bridge).await;
+    let _ = husker_net::delete_bridge(bridge).await;
+    husker_net::create_bridge(bridge, Ipv4Addr::new(192, 0, 2, 1), 24)
+        .await
+        .expect("create_bridge");
+    husker_net::init_nat(bridge, "192.0.2.0/24", "eth0", None)
+        .await
+        .expect("init_nat");
+    let _ = cmd_output("modprobe", &["8021q"]);
+
+    // Offloaded tags and inline tags take different paths through the bridge.
+    let results: Vec<Result<(), String>> = [true, false]
+        .into_iter()
+        .map(|offload| vlan_iteration(bridge, offload))
+        .collect();
+
+    husker_net::cleanup_nat(bridge).await.expect("cleanup_nat");
+    husker_net::delete_bridge(bridge)
+        .await
+        .expect("delete_bridge");
+
+    for result in results {
+        if let Err(e) = result {
+            panic!("{e}");
+        }
+    }
 }
 
 #[tokio::test]

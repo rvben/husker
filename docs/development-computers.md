@@ -344,8 +344,10 @@ host has no link-local address there for a guest to reach, and its bridge-family
 table carries an `ipv6_guard` chain (prerouting, priority -400, matched on the
 bridge name) that drops every IPv6 frame entering a port of that bridge. The
 chain also closes guest-to-guest `fe80::` traffic, which the bridge forwards at
-layer 2 and no ip-family rule sees. It is rebuilt with the bridge at every
-daemon start. `--net bridged` attaches to the administrator's LAN bridge, which
+layer 2 and no ip-family rule sees. The same chain drops every 802.1Q and
+802.1ad (VLAN-tagged) frame, because the IPv6 match reads the outer EtherType
+and a tagged IPv6 frame would otherwise cross between guests. It is rebuilt with
+the bridge at every daemon start. `--net bridged` attaches to the administrator's LAN bridge, which
 husker does not touch, so IPv6 there is unchanged.
 
 The fork's lifetime is checked right before the guest is restored, so a lifetime

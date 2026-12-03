@@ -29,8 +29,9 @@ recognize `filtered`.
 - Each allow entry is an exact IPv4 destination, TCP or UDP protocol, and port.
 - DNS is admitted only to the daemon's configured IPv4 resolvers on port 53.
 - ARP is admitted only for the configured gateway. Other layer-2 traffic and
-  IPv6 are denied. The husker bridge also drops all guest IPv6 frames for every
-  guest, filtered or not, and carries no host IPv6 address.
+  IPv6 are denied. The husker bridge also drops all guest IPv6 frames and all
+  VLAN-tagged frames for every guest, filtered or not, and carries no host IPv6
+  address.
 - Input and forwarding rules are replaced atomically in nftables before guest
   boot. The concrete policy is persisted and reconciled at daemon startup.
 - Forked VMs inherit the source VM's pinned policy. A source without a policy

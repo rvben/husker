@@ -1045,7 +1045,8 @@ const PRIVATE_DEST_RANGES: &str = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 10
 /// Name of the chain that drops every IPv6 frame entering the guest bridge.
 const IPV6_GUARD_CHAIN: &str = "ipv6_guard";
 
-/// The nft script that drops all IPv6 frames arriving on a port of `bridge`.
+/// The nft script that drops all IPv6 frames and all VLAN-tagged frames
+/// arriving on a port of `bridge`.
 ///
 /// Guests are IPv4-only (no v6 NAT, address or route), so no guest has a
 /// legitimate IPv6 frame to send. The chain sits on the bridge-family
@@ -1056,11 +1057,17 @@ const IPV6_GUARD_CHAIN: &str = "ipv6_guard";
 /// guest the daemon attaches (created, forked, resumed, any network mode)
 /// without per-guest setup. The LAN bridge of `--net bridged` is a different
 /// bridge and is not matched.
+///
+/// The `ether type ip6` match reads the outer EtherType, so an 802.1Q or
+/// 802.1ad frame carrying IPv6 would pass it, and the bridge (VLAN filtering
+/// off) forwards tagged frames between guests at L2. Guests have no
+/// legitimate use for VLAN tags, so every tagged frame is dropped as well.
 fn bridge_ipv6_guard_script(bridge: &str, egress_table: &str) -> String {
     format!(
         r#"add chain bridge {egress_table} {IPV6_GUARD_CHAIN} {{ type filter hook prerouting priority -400; policy accept; }}
 flush chain bridge {egress_table} {IPV6_GUARD_CHAIN}
 add rule bridge {egress_table} {IPV6_GUARD_CHAIN} meta ibrname "{bridge}" ether type ip6 counter drop comment "husker:ipv6-guard"
+add rule bridge {egress_table} {IPV6_GUARD_CHAIN} meta ibrname "{bridge}" ether type {{ 8021q, 8021ad }} counter drop comment "husker:vlan-guard"
 "#
     )
 }
@@ -2176,7 +2183,7 @@ mod tests {
         let table = egress_table_for_bridge("husker0");
         let script = bridge_ipv6_guard_script("husker0", &table);
         let lines: Vec<&str> = script.lines().collect();
-        assert_eq!(lines.len(), 3, "{script}");
+        assert_eq!(lines.len(), 4, "{script}");
         assert!(
             lines[0].contains("hook prerouting priority -400"),
             "{script}"
@@ -2185,6 +2192,11 @@ mod tests {
         assert!(lines[1].starts_with("flush chain"), "{script}");
         assert!(
             lines[2].contains(r#"meta ibrname "husker0" ether type ip6 counter drop"#),
+            "{script}"
+        );
+        assert!(
+            lines[3]
+                .contains(r#"meta ibrname "husker0" ether type { 8021q, 8021ad } counter drop"#),
             "{script}"
         );
         assert!(lines.iter().all(|l| l.contains(&table)), "{script}");
