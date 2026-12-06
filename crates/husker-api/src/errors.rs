@@ -325,12 +325,26 @@ mod tests {
 
     #[test]
     fn host_memory_refusal_is_retryable() {
-        let (status, Json(body)) = map_error(CoreError::Vmm(husker_vmm::VmmError::HostMemory {
-            available_mib: 4600,
-            required_mib: 7424,
-        }));
+        let (status, Json(body)) = map_error(CoreError::Vmm(husker_vmm::VmmError::HostMemory(
+            husker_vmm::cgroup::HostMemoryBudget {
+                available_mib: 3240,
+                required_mib: 3776,
+                guest_mib: 1024,
+                overhead_mib: 256,
+                pending_mib: 1472,
+                reserve_mib: 1024,
+                shortfall_mib: 536,
+            },
+        )));
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(body.kind, "host_memory_reserve");
-        assert!(body.message.contains("4600 MiB available"));
+        assert!(
+            body.message
+                .contains("3240 MiB available, 3776 MiB required")
+        );
+        assert!(body.message.contains(
+            "guest 1024 + VMM overhead 256 + outstanding VM commitments 1472 + host reserve 1024"
+        ));
+        assert!(body.message.contains("short by 536 MiB"));
     }
 }

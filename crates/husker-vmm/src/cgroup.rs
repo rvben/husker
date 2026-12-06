@@ -57,19 +57,29 @@ fn vm_cgroup_dir_name(id: uuid::Uuid) -> String {
 /// Where cgroup v2 is mounted.
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
+/// Host admission accounting at the moment a VM allocation is refused.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "insufficient host memory: {available_mib} MiB available, {required_mib} MiB required (guest {guest_mib} + VMM overhead {overhead_mib} + outstanding VM commitments {pending_mib} + host reserve {reserve_mib}, all in MiB), short by {shortfall_mib} MiB (figures rounded)"
+)]
+pub struct HostMemoryBudget {
+    pub available_mib: u64,
+    pub required_mib: u64,
+    pub guest_mib: u32,
+    pub overhead_mib: u32,
+    pub pending_mib: u64,
+    pub reserve_mib: u32,
+    pub shortfall_mib: u64,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CgroupError {
     #[error("cgroup resource limits unavailable: {0}")]
     Unavailable(String),
     #[error("VM cgroup already exists for {0}")]
     AlreadyExists(uuid::Uuid),
-    #[error(
-        "insufficient host memory: {available_mib} MiB available, {required_mib} MiB required including VM commitments and host reserve"
-    )]
-    MemoryBudget {
-        available_mib: u64,
-        required_mib: u64,
-    },
+    #[error(transparent)]
+    MemoryBudget(HostMemoryBudget),
     #[error("cgroup io at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -223,23 +233,29 @@ impl MemoryAdmission {
         Ok(pending)
     }
 
-    fn admit(&self, requested: u64) -> Result<File, CgroupError> {
+    fn admit(&self, guest_mib: u32, overhead_mib: u32) -> Result<File, CgroupError> {
         // The directory inode is shared by every guarded daemon in this slice.
         // The caller holds the lock until its new memory.max is visible.
         let lock = lock_slice(&self.slice)?;
         let before = self.available()?;
-        let required = self
-            .pending()?
+        let pending = self.pending()?;
+        let requested = memory_max_bytes(guest_mib, overhead_mib);
+        let required = pending
             .checked_add(u64::from(self.reserve.get()) * MIB + requested)
             .ok_or_else(|| {
                 CgroupError::Unavailable("host VM memory requirement overflow".into())
             })?;
         let available = before.min(self.available()?);
         if available < required {
-            return Err(CgroupError::MemoryBudget {
+            return Err(CgroupError::MemoryBudget(HostMemoryBudget {
+                guest_mib,
+                overhead_mib,
+                reserve_mib: self.reserve.get(),
+                pending_mib: pending.div_ceil(MIB),
+                shortfall_mib: (required - available).div_ceil(MIB),
                 available_mib: available / MIB,
                 required_mib: required.div_ceil(MIB),
-            });
+            }));
         }
         Ok(lock)
     }
@@ -372,7 +388,7 @@ impl CgroupSupervisor {
         };
         let memory_max = memory_max_bytes(mem_size_mib, self.config.memory_overhead_mib);
         let _admission = if let Some(admission) = &self.memory_admission {
-            Some(admission.admit(memory_max)?)
+            Some(admission.admit(mem_size_mib, self.config.memory_overhead_mib)?)
         } else {
             // Publish the cap atomically to guarded daemons in the same slice.
             service_slice(base).map(lock_slice).transpose()?
@@ -564,16 +580,21 @@ mod tests {
         let (_temp, admission) = memory_fixture(5000);
         let existing = reserve_vm(&admission, "husker.service", 1, 2048, 1800);
         reserve_vm(&admission, "husker-factory.service", 2, 1024, 0);
-        assert!(admission.admit(1680 * MIB).is_ok());
+        assert!(admission.admit(1680, 0).is_ok());
         assert!(matches!(
-            admission.admit(1681 * MIB),
-            Err(CgroupError::MemoryBudget {
+            admission.admit(1425, 256),
+            Err(CgroupError::MemoryBudget(HostMemoryBudget {
                 available_mib: 5000,
-                required_mib: 5001
-            })
+                required_mib: 5001,
+                guest_mib: 1425,
+                overhead_mib: 256,
+                pending_mib: 1272,
+                reserve_mib: 2048,
+                shortfall_mib: 1
+            }))
         ));
         fs::remove_dir_all(existing).unwrap();
-        assert!(admission.admit(1681 * MIB).is_ok());
+        assert!(admission.admit(1681, 0).is_ok());
     }
 
     #[test]
@@ -585,9 +606,9 @@ mod tests {
             format!("anon 0\nfile {}\nshmem {}\n", 1600 * MIB, 1024 * MIB),
         )
         .unwrap();
-        assert!(admission.admit(1928 * MIB).is_ok());
+        assert!(admission.admit(1928, 0).is_ok());
         assert!(matches!(
-            admission.admit(1929 * MIB),
+            admission.admit(1929, 0),
             Err(CgroupError::MemoryBudget { .. })
         ));
     }
@@ -595,14 +616,14 @@ mod tests {
     #[test]
     fn a_second_daemon_sees_the_first_boot_reservation() {
         let (_temp, admission) = memory_fixture(5400);
-        let lock = admission.admit(2048 * MIB).unwrap();
+        let lock = admission.admit(2048, 0).unwrap();
         let waiter = std::thread::scope(|scope| {
             let (queued, waiting) = std::sync::mpsc::channel();
             let (finished, result) = std::sync::mpsc::channel();
             let budget = &admission;
             let second = scope.spawn(move || {
                 queued.send(()).unwrap();
-                finished.send(budget.admit(2048 * MIB)).unwrap();
+                finished.send(budget.admit(2048, 0)).unwrap();
             });
             waiting.recv().unwrap();
             let premature = result.recv_timeout(std::time::Duration::from_millis(100));
@@ -617,10 +638,11 @@ mod tests {
         });
         assert!(matches!(
             waiter,
-            Err(CgroupError::MemoryBudget {
+            Err(CgroupError::MemoryBudget(HostMemoryBudget {
                 available_mib: 5400,
-                required_mib: 6144
-            })
+                required_mib: 6144,
+                ..
+            }))
         ));
     }
 
@@ -629,11 +651,11 @@ mod tests {
         let (_temp, admission) = memory_fixture(5000);
         let group = reserve_vm(&admission, "husker.service", 1, 1024, 0);
         fs::remove_file(group.join("memory.stat")).unwrap();
-        assert!(matches!(admission.admit(MIB), Err(CgroupError::Io { .. })));
+        assert!(matches!(admission.admit(1, 0), Err(CgroupError::Io { .. })));
         fs::remove_dir_all(group).unwrap();
         fs::write(&admission.meminfo, "MemFree: 8000000 kB\n").unwrap();
         assert!(matches!(
-            admission.admit(MIB),
+            admission.admit(1, 0),
             Err(CgroupError::Unavailable(_))
         ));
     }
@@ -652,6 +674,37 @@ mod tests {
             },
         );
         (dir, sup)
+    }
+
+    #[test]
+    fn vm_creation_reports_shortfall_before_rounding_the_totals() {
+        let (_temp, mut admission) = memory_fixture(3240);
+        admission.reserve = NonZeroU32::new(1024).unwrap();
+        let group = reserve_vm(&admission, "husker.service", 1, 3328, 1856);
+        fs::write(
+            group.join("memory.stat"),
+            format!("anon {}\nfile 0\nshmem 0\n", 1856 * MIB + MIB / 2),
+        )
+        .unwrap();
+        fs::write(
+            &admission.meminfo,
+            format!("MemAvailable: {} kB\n", 3240 * 1024 + 768),
+        )
+        .unwrap();
+        let (_base, mut supervisor) = temp_supervisor(false);
+        supervisor.memory_admission = Some(admission);
+        assert!(matches!(
+            supervisor.create_vm_cgroup(uuid::Uuid::from_u128(2), 2, 1024),
+            Err(CgroupError::MemoryBudget(HostMemoryBudget {
+                available_mib: 3240,
+                required_mib: 3776,
+                guest_mib: 1024,
+                overhead_mib: 256,
+                pending_mib: 1472,
+                reserve_mib: 1024,
+                shortfall_mib: 535
+            }))
+        ));
     }
 
     #[tokio::test(start_paused = true)]

@@ -530,13 +530,8 @@ pub enum VmmError {
     VmNotFound(Uuid),
     #[error("VM already exists: {0}")]
     VmAlreadyExists(String),
-    #[error(
-        "insufficient host memory: {available_mib} MiB available, {required_mib} MiB required including VM commitments and host reserve"
-    )]
-    HostMemory {
-        available_mib: u64,
-        required_mib: u64,
-    },
+    #[error(transparent)]
+    HostMemory(cgroup::HostMemoryBudget),
     #[error("VMM process error: {0}")]
     ProcessError(String),
     #[error("API error: {0}")]
@@ -565,13 +560,7 @@ impl From<cgroup::CgroupError> for VmmError {
     fn from(error: cgroup::CgroupError) -> Self {
         match error {
             cgroup::CgroupError::AlreadyExists(id) => Self::VmAlreadyExists(id.to_string()),
-            cgroup::CgroupError::MemoryBudget {
-                available_mib,
-                required_mib,
-            } => Self::HostMemory {
-                available_mib,
-                required_mib,
-            },
+            cgroup::CgroupError::MemoryBudget(budget) => Self::HostMemory(budget),
             other => Self::ProcessError(format!("create cgroup: {other}")),
         }
     }
