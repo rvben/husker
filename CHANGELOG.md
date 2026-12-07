@@ -2,6 +2,33 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.0](https://github.com/rvben/husker/compare/v0.4.63...v0.5.0) - 2026-12-07
+
+### Breaking Changes
+
+- **api**: report how a resume brought the VM back and document Apple VZ suspend ([2a87785](https://github.com/rvben/husker/commit/2a877851181b3c10ef8ddec9ff7ede21688676c5))
+- **api,cli**: accept network, egress and a lifetime on restricted fork and checkout ([e9668fd](https://github.com/rvben/husker/commit/e9668fdfae36529273f569c7b0299580c9918810))
+- **core**: bound the pool readiness check on checkout to 30 seconds ([5ea0569](https://github.com/rvben/husker/commit/5ea05694461a7e745fe2e635e33093b750f7a7fa))
+- **core,api**: honour expires_after_secs and owner on fork and pool checkout ([abfeb31](https://github.com/rvben/husker/commit/abfeb31f30db4525ef242ce82e18f5168d4949c2))
+
+### Added
+
+- **vmm**: store only non-zero memory in Firecracker snapshots ([4032bcb](https://github.com/rvben/husker/commit/4032bcb8526acdb86c6a7265caaf0c653239b976))
+- **vmm**: zero freed guest memory so VZ save files exclude it ([b3cb6f3](https://github.com/rvben/husker/commit/b3cb6f3629e1aff30fa88d2a27cb3f2c3861a41f))
+- **core**: suspend and resume VMs per backend capability ([9135fbd](https://github.com/rvben/husker/commit/9135fbdd11bf985d7e12d21c866d3dfc20a55f0f))
+- **vmm**: save and restore Apple VZ machine state ([ecef6dc](https://github.com/rvben/husker/commit/ecef6dc95721f709c383094e1387d48a81ad0028))
+- **agent**: rename a forked guest to the fork's name ([eed1c56](https://github.com/rvben/husker/commit/eed1c5686725975dc04c9661e2938033f79ff7c8))
+- **core**: fork into an isolated or filtered network ([700eff0](https://github.com/rvben/husker/commit/700eff0458e0a1247799b70ad3a861a8c8531726))
+
+### Fixed
+
+- **deps**: update serde_json to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 ([0aa6be9](https://github.com/rvben/husker/commit/0aa6be9979a439f72b594d8c04aa1d7363e13eec))
+- explain host memory admission refusals ([5867c34](https://github.com/rvben/husker/commit/5867c34a5a6d5db6c5edfd3baf986c457ce36820))
+- **net**: drop VLAN-tagged guest frames on the husker bridge ([ecde732](https://github.com/rvben/husker/commit/ecde73262b4d456aafcef2c4bae20dd29687e8d2))
+- **net**: drop guest IPv6 on the husker bridge and keep the bridge IPv6-free ([3a84c4b](https://github.com/rvben/husker/commit/3a84c4b2863360bd39429b49ac2a2678a38d2372))
+- **vmm**: write Firecracker snapshot memory and state files 0600 ([93da7d5](https://github.com/rvben/husker/commit/93da7d557a434329465320f79288cf022c17b2a2))
+- **core**: name the kernel and the fix when a fork source lacks VMGenID ([bfe4fd8](https://github.com/rvben/husker/commit/bfe4fd896342533d5bc0bf834d26aa71bedcc2b0))
+
 ## [0.4.63](https://github.com/rvben/husker/compare/v0.4.62...v0.4.63) - 2026-12-02
 
 ### Fixed
