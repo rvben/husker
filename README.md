@@ -252,6 +252,11 @@ Notes:
    restored, `husker resume` boots the VM from its disk and says so (memory and
    running processes are lost). Fork and pools stay Firecracker-only. A VM is
    suspendable once it has booted under a daemon that includes this support.
+   The saved state holds only memory with non-zero contents, so it grows with
+   what the guest uses, not its configured size. Direct-kernel guests boot with
+   `init_on_free=1`, which zeroes memory as the guest frees it, so deleted files
+   and dropped caches are not saved either. The kernel puts the cost of this
+   at 3-5% of guest performance for most workloads.
 
 Only the two primary targets (Linux x86_64 and macOS ARM64) ship with the
 embedded guest agent. The Linux ARM64 and Intel-macOS builds are agent-less:

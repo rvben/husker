@@ -1171,7 +1171,7 @@ impl<B: VmmBackend> HuskerCore<B> {
 
         let kernel_str = kernel.to_string_lossy().into_owned();
         let rootfs_str = rootfs.to_string_lossy().into_owned();
-        let mut kernel_args = String::from("console=hvc0 root=/dev/vda rw init=/sbin/init");
+        let mut kernel_args = String::from(husker_vmm::VZ_DIRECT_KERNEL_ARGS);
         append_host_share_args(&mut kernel_args, &host_shares);
         let volume_path = volume_attachment.as_ref().map(|(_, p)| p.clone());
         let vm_config = husker_vmm::VmConfig {

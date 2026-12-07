@@ -4730,7 +4730,7 @@ mod kernel_args_composition {
         assert_eq!(
             cfg.kernel_args.as_deref(),
             Some(
-                "console=hvc0 root=/dev/vda rw init=/sbin/init husker.share=fs0=/src:ro husker.share=fs1=/out"
+                "console=hvc0 root=/dev/vda rw init=/sbin/init init_on_free=1 husker.share=fs0=/src:ro husker.share=fs1=/out"
             )
         );
         assert_eq!(cfg.host_shares.len(), 2);
@@ -4837,6 +4837,12 @@ mod kernel_args_composition {
         assert!(
             cfg.initrd_path.is_some(),
             "initrd_path must be propagated to VmConfig"
+        );
+        // Without it, pages the guest frees keep their contents and every VZ
+        // save file carries them.
+        assert!(
+            args.split_whitespace().any(|arg| arg == "init_on_free=1"),
+            "VZ kernel_args must zero freed guest pages: {args}"
         );
     }
 

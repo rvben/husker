@@ -74,6 +74,17 @@ pub use guest_stop::GUEST_SHUTDOWN_GRACE;
 /// and do not take a husker-built cmdline.
 pub const LEGACY_PROBE_SUPPRESSION: &str = "i8042.noaux i8042.nomux i8042.nopnp i8042.dumbkbd";
 
+/// Kernel command line of an Apple VZ direct-kernel boot, before host-share
+/// arguments are appended.
+///
+/// `init_on_free=1` makes the guest zero every page it frees. A VZ save file
+/// holds only non-zero pages, so freed memory (deleted tmpfs files, dropped
+/// page cache) leaves the file instead of being saved with its old contents:
+/// a 1 GiB guest that wrote and deleted 300 MiB saves 22 MiB instead of
+/// 328 MiB. The kernel documents a runtime cost of 3-5% for most workloads.
+pub const VZ_DIRECT_KERNEL_ARGS: &str =
+    "console=hvc0 root=/dev/vda rw init=/sbin/init init_on_free=1";
+
 /// Error text for backends that cannot run a macOS guest.
 pub const MACOS_GUEST_UNSUPPORTED: &str =
     "macOS guests require the Apple Virtualization.framework backend on an Apple Silicon Mac";

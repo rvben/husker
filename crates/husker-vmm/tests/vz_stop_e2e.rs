@@ -73,7 +73,7 @@ async fn stop_returns_only_after_the_guest_has_released_its_rootfs() {
         mem_size_mib: 256,
         kernel_path: kernel,
         rootfs_path: rootfs.clone(),
-        kernel_args: Some("console=hvc0 root=/dev/vda rw init=/sbin/init".into()),
+        kernel_args: Some(husker_vmm::VZ_DIRECT_KERNEL_ARGS.into()),
         initrd_path: Some(initrd),
         vsock_cid: 3,
         tap_device: None,
