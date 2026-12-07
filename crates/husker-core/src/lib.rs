@@ -1247,6 +1247,11 @@ pub fn default_ready_timeout(boot_kind: BootKind) -> std::time::Duration {
 /// layer: this is the cmdline production actually boots with. The backends'
 /// `default_boot_args` only apply when a caller supplies no `kernel_args`, which
 /// this path never does.
+///
+/// `init_on_free=1` zeroes every page the guest frees, so memory it gave back
+/// (deleted tmpfs files, dropped page cache) is zeros in a Firecracker memory
+/// file, where the snapshot path turns zero pages into holes. The kernel puts
+/// its cost at 3-5% for most workloads.
 #[cfg(feature = "linux-net")]
 fn direct_kernel_base_args(
     ip: Option<std::net::Ipv4Addr>,
@@ -1260,7 +1265,7 @@ fn direct_kernel_base_args(
         None => String::new(),
     };
     format!(
-        "console=ttyS0 reboot=k panic=1 pci=off {probe}{root}{net}",
+        "console=ttyS0 reboot=k panic=1 pci=off init_on_free=1 {probe}{root}{net}",
         probe = husker_vmm::LEGACY_PROBE_SUPPRESSION,
     )
 }
@@ -4580,6 +4585,22 @@ mod tests {
         // The rest of the cmdline is unaffected.
         assert!(args.contains("console=ttyS0"));
         assert!(args.contains("i8042.noaux"));
+    }
+
+    /// Without it, memory the guest frees keeps its contents and every
+    /// Firecracker snapshot stores it.
+    #[cfg(feature = "linux-net")]
+    #[test]
+    fn direct_kernel_base_args_zero_freed_guest_memory() {
+        let addr = |s: &str| s.parse().unwrap();
+        for (ip, has_initrd) in [(Some(addr("172.20.0.2")), true), (None, false)] {
+            let args =
+                direct_kernel_base_args(ip, addr("172.20.0.1"), addr("255.255.255.0"), has_initrd);
+            assert!(
+                args.split_whitespace().any(|arg| arg == "init_on_free=1"),
+                "direct-kernel cmdline must zero freed guest pages: {args}"
+            );
+        }
     }
 
     #[cfg(feature = "linux-net")]

@@ -1188,6 +1188,8 @@ impl VmmBackend for FirecrackerBackend {
         )
         .await?;
         restrict_snapshot_files(dst).await?;
+        #[cfg(target_os = "linux")]
+        release_zero_pages(&dst.memory).await;
 
         let vmm_version = Self::fc_instance_version(&socket_path)
             .await
@@ -1518,6 +1520,111 @@ async fn restrict_snapshot_files(dst: &SnapshotPaths) -> Result<(), VmmError> {
     Ok(())
 }
 
+/// Give the all-zero pages of a Firecracker memory file back to the filesystem.
+///
+/// Firecracker writes the whole configured guest RAM, so every suspended or
+/// snapshotted 1 GiB guest held 1 GiB of disk even when idle. Most of that is
+/// zeros: on husker01 an idle 1 GiB guest dropped to 65 MiB, at about 0.5 s per
+/// GiB. A punched hole reads back as zeros and Firecracker maps the file
+/// privately on restore, so contents and file size stay the same and only disk
+/// use changes. A failure leaves a valid, fully allocated file, so it is logged
+/// instead of failing the snapshot.
+#[cfg(target_os = "linux")]
+async fn release_zero_pages(memory: &Path) {
+    let path = memory.to_path_buf();
+    match tokio::task::spawn_blocking(move || punch_zero_pages(&path)).await {
+        Ok(Ok(bytes)) => tracing::debug!(
+            path = %memory.display(),
+            released_mib = bytes >> 20,
+            "released zero pages of snapshot memory file"
+        ),
+        Ok(Err(error)) => tracing::warn!(
+            path = %memory.display(),
+            %error,
+            "snapshot memory file stays fully allocated: releasing zero pages failed"
+        ),
+        Err(error) => tracing::warn!(
+            path = %memory.display(),
+            %error,
+            "snapshot memory file stays fully allocated: zero-page task failed"
+        ),
+    }
+}
+
+/// Punch a hole over every run of all-zero 4 KiB pages in `path`, keeping the
+/// file size. Returns the number of bytes covered by holes.
+#[cfg(target_os = "linux")]
+fn punch_zero_pages(path: &Path) -> std::io::Result<u64> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    const PAGE: usize = 4096;
+    static ZERO_PAGE: [u8; PAGE] = [0; PAGE];
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let punch = |start: u64, end: u64| -> std::io::Result<u64> {
+        let (Ok(offset), Ok(len)) = (
+            libc::off_t::try_from(start),
+            libc::off_t::try_from(end - start),
+        ) else {
+            return Err(std::io::Error::other("memory file offset exceeds off_t"));
+        };
+        // SAFETY: fallocate only reads its integer arguments; the descriptor is
+        // owned by `file`, which outlives this call.
+        let result = unsafe {
+            libc::fallocate(
+                file.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                offset,
+                len,
+            )
+        };
+        if result == 0 {
+            Ok(end - start)
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+
+    let mut buf = vec![0u8; 1 << 20];
+    let mut offset = 0u64;
+    let mut zero_run: Option<u64> = None;
+    let mut released = 0u64;
+    loop {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match (&file).read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+        for page in buf[..filled].chunks(PAGE) {
+            let zero = page == &ZERO_PAGE[..page.len()];
+            match (zero, zero_run) {
+                (true, None) => zero_run = Some(offset),
+                (false, Some(start)) => {
+                    released += punch(start, offset)?;
+                    zero_run = None;
+                }
+                _ => {}
+            }
+            offset += page.len() as u64;
+        }
+    }
+    if let Some(start) = zero_run {
+        released += punch(start, offset)?;
+    }
+    Ok(released)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1543,6 +1650,49 @@ mod tests {
         assert_eq!(mode(&paths.dir), 0o700);
         assert_eq!(mode(&paths.memory), 0o600);
         assert_eq!(mode(&paths.vmstate), 0o600);
+    }
+
+    /// Zero runs at the start, in the middle, across the 1 MiB read boundary
+    /// and at the end become holes; data pages, including one holding a single
+    /// non-zero byte, stay allocated and byte-identical.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zero_pages_of_a_memory_file_become_holes_without_changing_its_contents() {
+        use std::os::unix::fs::MetadataExt;
+        const PAGE: usize = 4096;
+        let page_count = 300; // spans more than one 1 MiB read
+        let mut image = vec![0u8; page_count * PAGE];
+        let data_pages = [3usize, 4, 100, 255, 257, 290];
+        for &page in &data_pages {
+            image[page * PAGE..(page + 1) * PAGE].fill(0xa5);
+        }
+        // A page with one non-zero byte at its very end is data, not zeros.
+        image[200 * PAGE + PAGE - 1] = 1;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("memory");
+        std::fs::write(&path, &image).unwrap();
+        let allocated = |path: &Path| std::fs::metadata(path).unwrap().blocks() * 512;
+        assert_eq!(
+            allocated(&path),
+            image.len() as u64,
+            "test file must start fully allocated"
+        );
+
+        let released = punch_zero_pages(&path).unwrap();
+
+        let data_bytes = ((data_pages.len() + 1) * PAGE) as u64;
+        assert_eq!(released, image.len() as u64 - data_bytes);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            image,
+            "contents must not change"
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), image.len() as u64);
+        assert_eq!(
+            allocated(&path),
+            data_bytes,
+            "only data pages stay allocated"
+        );
     }
 
     #[tokio::test(start_paused = true)]
