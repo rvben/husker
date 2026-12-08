@@ -493,8 +493,8 @@ impl<B: VmmBackend> HuskerCore<B> {
     }
 
     /// Connect to a just-restored fork's agent and apply its new network identity.
-    /// The agent was already running when the source was suspended, so it returns
-    /// with the snapshot; retry briefly to race the vsock rebind.
+    /// A failure logs the fork's serial console tail first: rollback deletes the
+    /// fork, and with it the only record of what the guest did after restore.
     #[cfg(feature = "linux-net")]
     async fn reconfigure_fork_network(
         &self,
@@ -503,7 +503,37 @@ impl<B: VmmBackend> HuskerCore<B> {
         fork_name: &str,
         identity: Option<(std::net::Ipv4Addr, u8, std::net::Ipv4Addr, &str)>,
     ) -> Result<(), CoreError> {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let result = self
+            .rehome_fork_guest(source, fork_id, fork_name, identity)
+            .await;
+        if let Err(error) = &result {
+            let serial = self.runtime_dir.join(self.vmm.serial_log_file(fork_id));
+            warn!(
+                fork = %fork_name,
+                %error,
+                serial_tail = crate::tail_last_lines(&serial, 40).as_deref().unwrap_or("(empty)"),
+                "fork guest re-home failed"
+            );
+        }
+        result
+    }
+
+    /// The agent was already running when the source was suspended, so it
+    /// returns with the snapshot. Restore resets the guest's vsock transport,
+    /// so the first connections can be refused or closed while the guest
+    /// settles; both are transport failures and are retried until the
+    /// deadline.
+    #[cfg(feature = "linux-net")]
+    async fn rehome_fork_guest(
+        &self,
+        source: &VmRecord,
+        fork_id: Uuid,
+        fork_name: &str,
+        identity: Option<(std::net::Ipv4Addr, u8, std::net::Ipv4Addr, &str)>,
+    ) -> Result<(), CoreError> {
+        const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + BUDGET;
+        let mut last_error: Option<CoreError> = None;
         loop {
             let attempt = tokio::time::timeout_at(deadline, async {
                 let stream = self
@@ -525,30 +555,35 @@ impl<B: VmmBackend> HuskerCore<B> {
                 }
                 Ok::<(), CoreError>(())
             })
-            .await
-            .map_err(|_| {
+            .await;
+            let timed_out = |last_error: Option<CoreError>| {
+                let detail = match last_error {
+                    Some(error) => format!(": fork restoration timed out; last attempt: {error}"),
+                    None => ": fork restoration timed out".into(),
+                };
                 CoreError::Agent(AgentError::NotReady {
-                    timeout: std::time::Duration::from_secs(10),
-                    detail: ": fork restoration timed out".into(),
+                    timeout: BUDGET,
+                    detail,
                 })
-            })?;
+            };
+            let Ok(attempt) = attempt else {
+                return Err(timed_out(last_error));
+            };
             match attempt {
                 Ok(()) => return Ok(()),
-                // The agent connected but does not implement the restore or
-                // reconfigure request: a current agent says so with the
-                // `unsupported_request` code, an older one closes the
-                // connection or answers with the wrong reply. Either way it
-                // predates `ReconfigureNetwork` and is too old for fork.
-                // Retrying for the full 10s deadline cannot help, so fail fast
-                // with an actionable message instead of an opaque agent error
-                // after a long stall.
-                Err(CoreError::Agent(
-                    AgentError::UnexpectedResponse
-                    | AgentError::Rejected {
-                        code: husker_agent_proto::AgentErrorCode::UnsupportedRequest,
-                        ..
-                    },
-                )) => {
+                // The agent decoded the request and classified it as one it
+                // does not implement, so it predates the request and retrying
+                // cannot help: fail fast with an actionable message.
+                // `restore_guest` has already refused any agent older than
+                // protocol 5, and every such agent implements
+                // `ReconfigureNetwork`, so this is a guard against a future
+                // request rather than a path today's agents reach. A closed
+                // connection is not evidence of an old agent: restore resets
+                // the guest's vsock transport, so it is retried below.
+                Err(CoreError::Agent(AgentError::Rejected {
+                    code: husker_agent_proto::AgentErrorCode::UnsupportedRequest,
+                    ..
+                })) => {
                     return Err(CoreError::InvalidArgument(
                         "fork requires live network reconfiguration, but the guest \
                          agent does not support it; rebuild the source VM's rootfs \
@@ -570,8 +605,10 @@ impl<B: VmmBackend> HuskerCore<B> {
                 }
                 Err(e) => {
                     if tokio::time::Instant::now() >= deadline {
-                        return Err(e);
+                        return Err(timed_out(Some(e)));
                     }
+                    debug!(fork = %fork_name, error = %e, "fork guest re-home attempt failed; retrying");
+                    last_error = Some(e);
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 }
             }

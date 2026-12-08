@@ -471,6 +471,8 @@ struct FailingVmm {
     /// The runtime verdict of `suspend_support`, which a request cannot
     /// predict: the backend refuses the configuration it just built.
     suspend_refusal: Option<&'static str>,
+    /// Agent connections served so far, so an injection can target the first.
+    vsock_connects: std::sync::atomic::AtomicUsize,
 }
 
 impl FailingVmm {
@@ -482,6 +484,7 @@ impl FailingVmm {
             #[cfg(feature = "linux-net")]
             restore_log: None,
             suspend_refusal: None,
+            vsock_connects: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -677,6 +680,24 @@ impl VmmBackend for FailingVmm {
             return Err(VmmError::VmNotFound(id));
         }
         let (host, mut guest) = tokio::net::UnixStream::pair().unwrap();
+        // A restored guest resets its vsock transport, which closes a
+        // connection the host made before the reset was processed: the
+        // host's request is accepted, then it reads end-of-stream instead of
+        // a reply.
+        let connection = self
+            .vsock_connects
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.should_fail("agent_closes_every_connection")
+            || (connection == 0 && self.should_fail("agent_closes_first_connection"))
+        {
+            tokio::spawn(async move {
+                let _ = husker_agent_proto::read_message::<husker_agent_proto::AgentRequest, _>(
+                    &mut guest,
+                )
+                .await;
+            });
+            return Ok(host);
+        }
         // A guest agent that cannot decode `ReconfigureNetwork` answers it
         // with the classified refusal a current agent sends for a request it
         // does not implement, and keeps the connection open.
@@ -1415,6 +1436,72 @@ async fn fork_fails_fast_when_the_guest_agent_cannot_reconfigure_its_network() {
     assert!(
         elapsed < std::time::Duration::from_secs(5),
         "fork took {elapsed:?} to report an agent that cannot reconfigure"
+    );
+    assert!(network.taps.lock().await.is_empty());
+    assert!(core.get_vm("clone").is_err());
+    assert!(!tmp.path().join("vms/clone").exists());
+    assert_eq!(
+        core.get_vm("source").unwrap().state,
+        husker_state::VmLifecycleState::Suspended
+    );
+}
+
+#[cfg(feature = "linux-net")]
+fn suspended_source_core(
+    tmp: &std::path::Path,
+    fail_ops: &[&'static str],
+) -> (Arc<HuskerCore<FailingVmm>>, Arc<TestHostNetwork>) {
+    let state = husker_state::StateStore::open_memory().unwrap();
+    let source = core_with_vm("source", "suspended", &[])
+        .get_vm("source")
+        .unwrap();
+    state.insert_vm(&source).unwrap();
+    let network = Arc::new(TestHostNetwork::default());
+    let core = fresh_linux_core_with_vmm(tmp, state, network.clone(), FailingVmm::new(fail_ops));
+    std::fs::create_dir_all(tmp.join("vms/source")).unwrap();
+    std::fs::write(tmp.join("vms/source/rootfs.ext4"), b"source disk").unwrap();
+    (core, network)
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn fork_retries_an_agent_connection_the_restored_guest_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (core, network) = suspended_source_core(tmp.path(), &["agent_closes_first_connection"]);
+
+    let fork = core.fork_vm("source", "clone").await.unwrap();
+
+    assert_eq!(fork.name, "clone");
+    assert_eq!(
+        core.get_vm("clone").unwrap().state,
+        husker_state::VmLifecycleState::Running
+    );
+    assert_eq!(network.taps.lock().await.len(), 1);
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn fork_whose_guest_keeps_closing_the_agent_connection_is_not_blamed_on_an_old_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (core, network) = suspended_source_core(tmp.path(), &["agent_closes_every_connection"]);
+
+    let error = core.fork_vm("source", "clone").await.unwrap_err();
+
+    let message = error.to_string();
+    assert!(
+        matches!(
+            error,
+            CoreError::Agent(husker_core::agent_client::AgentError::NotReady { .. })
+        ),
+        "got {error:?}"
+    );
+    assert!(
+        message.contains("last attempt:"),
+        "the timeout must name the last attempt's failure: {message}"
+    );
+    assert!(
+        !message.contains("does not support"),
+        "a closed connection is not evidence of an old agent: {message}"
     );
     assert!(network.taps.lock().await.is_empty());
     assert!(core.get_vm("clone").is_err());
