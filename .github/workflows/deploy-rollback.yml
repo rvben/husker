@@ -32,7 +32,9 @@ jobs:
           test "$(uname -s)" = Linux
           test -d /run/systemd/system
           sudo --non-interactive true
-          system_state="$(systemctl is-system-running 2>/dev/null || true)"
+          # A fresh runner VM can start the job while systemd is still booting;
+          # --wait returns the state once startup has finished.
+          system_state="$(timeout 300 systemctl is-system-running --wait 2>/dev/null || true)"
           case "$system_state" in
             running | degraded) ;;
             *)
