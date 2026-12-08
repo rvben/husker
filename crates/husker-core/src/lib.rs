@@ -1248,10 +1248,10 @@ pub fn default_ready_timeout(boot_kind: BootKind) -> std::time::Duration {
 /// `default_boot_args` only apply when a caller supplies no `kernel_args`, which
 /// this path never does.
 ///
-/// `init_on_free=1` zeroes every page the guest frees, so memory it gave back
-/// (deleted tmpfs files, dropped page cache) is zeros in a Firecracker memory
-/// file, where the snapshot path turns zero pages into holes. The kernel puts
-/// its cost at 3-5% for most workloads.
+/// The cmdline leaves out `init_on_free=1`. With it the kernel clears all guest
+/// RAM before the console starts, which touches every page: each guest becomes
+/// fully resident on the host from boot, and boot slows by about 1 s per GiB on
+/// bare metal and 24 s per GiB under nested KVM.
 #[cfg(feature = "linux-net")]
 fn direct_kernel_base_args(
     ip: Option<std::net::Ipv4Addr>,
@@ -1265,7 +1265,7 @@ fn direct_kernel_base_args(
         None => String::new(),
     };
     format!(
-        "console=ttyS0 reboot=k panic=1 pci=off init_on_free=1 {probe}{root}{net}",
+        "console=ttyS0 reboot=k panic=1 pci=off {probe}{root}{net}",
         probe = husker_vmm::LEGACY_PROBE_SUPPRESSION,
     )
 }
@@ -4587,18 +4587,21 @@ mod tests {
         assert!(args.contains("i8042.noaux"));
     }
 
-    /// Without it, memory the guest frees keeps its contents and every
-    /// Firecracker snapshot stores it.
+    /// `init_on_free=1` makes the guest clear all of its RAM at boot, so a
+    /// Firecracker guest would be fully resident on the host before its first
+    /// job and boot seconds later.
     #[cfg(feature = "linux-net")]
     #[test]
-    fn direct_kernel_base_args_zero_freed_guest_memory() {
+    fn direct_kernel_base_args_leave_guest_memory_untouched_at_boot() {
         let addr = |s: &str| s.parse().unwrap();
         for (ip, has_initrd) in [(Some(addr("172.20.0.2")), true), (None, false)] {
             let args =
                 direct_kernel_base_args(ip, addr("172.20.0.1"), addr("255.255.255.0"), has_initrd);
             assert!(
-                args.split_whitespace().any(|arg| arg == "init_on_free=1"),
-                "direct-kernel cmdline must zero freed guest pages: {args}"
+                !args
+                    .split_whitespace()
+                    .any(|arg| arg.starts_with("init_on_free")),
+                "direct-kernel cmdline must not clear guest memory at boot: {args}"
             );
         }
     }
