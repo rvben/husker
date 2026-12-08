@@ -24,7 +24,7 @@
 
 set -euo pipefail
 
-IMAGES_TAG="images-2026-11-18T200307Z"
+IMAGES_TAG="images-2026-12-08T213248Z"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 checksums="${here}/guest-images.sha256"
