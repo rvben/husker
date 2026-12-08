@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.1](https://github.com/rvben/husker/compare/v0.5.0...v0.5.1) - 2026-12-08
+
+### Added
+
+- **guest**: support rootless Docker and Podman in guests ([0ceb401](https://github.com/rvben/husker/commit/0ceb401b3aecd91fa9935d584d408b71eaaa8d96))
+
+### Fixed
+
+- **guest**: keep /tmp world-writable in the Alpine rootfs ([70676bc](https://github.com/rvben/husker/commit/70676bcc8b387416b819c49588b64de13afc8042))
+- **vmm**: stop clearing all Firecracker guest memory at boot ([d01babd](https://github.com/rvben/husker/commit/d01babda525236ed1b5437ec0bfeddc845924a1a))
+
 ## [0.5.0](https://github.com/rvben/husker/compare/v0.4.63...v0.5.0) - 2026-12-07
 
 ### Breaking Changes
