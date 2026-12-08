@@ -6,7 +6,6 @@ name: Deployment Rollback Drill
 on:
   workflow_dispatch:
   schedule:
-    # Runs after the other nightly jobs on the single Husker Linux runner.
     - cron: "30 8 * * *"
 
 permissions:
@@ -18,8 +17,8 @@ concurrency:
 
 jobs:
   rollback:
-    name: Transactional Rollback (self-hosted, systemd)
-    runs-on: [self-hosted, husker, linux]
+    name: Transactional Rollback (systemd)
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

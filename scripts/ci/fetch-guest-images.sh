@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Download the x86_64 guest kernel, rootfs and initramfs used by the self-hosted
+# Download the x86_64 guest kernel, rootfs and initramfs used by the KVM
 # e2e jobs from a PINNED `images-*` release and verify their sha256 before any
 # job uses them. Those jobs run as root, so an unverified download would be
 # code execution as root on the runner.

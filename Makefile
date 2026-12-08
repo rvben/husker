@@ -320,7 +320,7 @@ fetch-guest-images:
 # agent-supervised microVM (the OCI-native sandbox keystone). Needs Linux with
 # KVM + Firecracker + the x86_64-musl target, and TAP/Firecracker privileges
 # (run under sudo). Fetches a built-in-driver kernel unless HUSKER_E2E_KERNEL is
-# set. Intended for a self-hosted [self-hosted, husker] runner.
+# set. CI runs it in .github/workflows/oci-boot-e2e.yml.
 # Usage: HUSKER_RUN_OCI_BOOT_E2E=1 make test-oci-boot-e2e-gated
 test-oci-boot-e2e-gated: ## Gated OCI-import boot e2e (Linux/KVM/Firecracker)
 	@if [ "$${HUSKER_RUN_OCI_BOOT_E2E:-0}" = "1" ]; then \

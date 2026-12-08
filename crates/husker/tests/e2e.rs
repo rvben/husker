@@ -1285,7 +1285,7 @@ async fn logs_serial_output() {
 /// Hardware-backed regression baseline for the latency-sensitive runtime paths.
 ///
 /// The ceilings deliberately describe catastrophic regressions, not benchmark
-/// records: this suite runs on shared self-hosted hardware. It also verifies the
+/// records: this suite runs on shared CI hardware. It also verifies the
 /// semantic property that made long builds painful in practice: the first exec
 /// bytes must arrive while the command is still running.
 #[cfg(target_os = "linux")]

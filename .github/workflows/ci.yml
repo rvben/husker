@@ -203,8 +203,11 @@ jobs:
 
   # The real ignored e2e (general daemon + husker-net bridge) needs KVM +
   # Firecracker + root, which ubuntu-latest lacks - the old job here could only
-  # no-op or fail. It now runs for real nightly on the self-hosted runner:
-  # see .github/workflows/e2e-gated.yml (plus idle-policy/qemu/vz-cloud gates).
+  # no-op or fail. It runs for real nightly on a KVM-enabled hosted runner:
+  # see .github/workflows/e2e-gated.yml (plus the idle-policy, qemu, oci-boot,
+  # pool and suspend-fork gates). The VZ cloud-image e2e needs Apple Silicon with
+  # nested virtualization, which hosted macOS runners lack, so it runs locally:
+  # make test-vz-cloud-e2e-gated.
 
   check-macos:
     name: Check (macOS)

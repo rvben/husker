@@ -61,6 +61,6 @@ shutdown behavior.
   persisted stopped state, suspended-TAP reattachment, replacement-PID
   persistence, end-to-end echo after auto-resume, and the absence of leaked TAP,
   bridge, nftables, and metrics resources. The live-VM scenarios are mandatory
-  on the nightly self-hosted KVM runner.
+  on the nightly KVM runner.
 - Platform networking remains explicit and consistent with ADR-0001 and
   ADR-0005.

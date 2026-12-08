@@ -6,14 +6,14 @@ name: Idle Policy E2E
 # mock-based unit tests cannot reach (crates/husker-core/tests/idle_policy_e2e.rs,
 # #[ignore], linux-net-only).
 #
-# Needs nested KVM + Firecracker + TAP privileges, so it runs on the self-hosted
-# runner labelled (self-hosted, husker, linux) with passwordless sudo, a root
-# Rust toolchain, Firecracker, and nftables - the same host as the other e2e
-# gates. Runs nightly and on manual dispatch.
+# Needs KVM + Firecracker + TAP privileges as root. A GitHub-hosted
+# ubuntu-latest runner provides KVM once enabled; .github/actions/kvm-host does
+# that and installs the pinned Firecracker, nftables, musl-gcc, cargo-nextest
+# and the repository's Rust toolchain for root. Runs nightly and on manual
+# dispatch.
 on:
   workflow_dispatch:
   schedule:
-    # Nightly; staggered after the suspend-fork gate (one runner, runs serially).
     - cron: "30 5 * * *"
 
 permissions:
@@ -21,12 +21,13 @@ permissions:
 
 jobs:
   idle-policy-e2e:
-    name: Idle Policy E2E (self-hosted, KVM)
-    runs-on: [self-hosted, husker, linux]
+    name: Idle Policy E2E (KVM)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/kvm-host
 
       # Fetch the pinned, sha256-verified kernel + rootfs (scripts/ci/
       # fetch-guest-images.sh). The standard Firecracker/MMIO kernel boots here,
@@ -37,8 +38,8 @@ jobs:
       # and the job removes them itself in its final step. A bare `mktemp -d`
       # has neither bound: this step and its twin in e2e-gated.yml wrote a
       # ~299 MB kernel+rootfs+initramfs trio into /tmp on every nightly run and
-      # never removed it, which is what filled the self-hosted runner's root
-      # disk. Keep both bounds - they fail independently.
+      # never removed it, which once filled a long-lived runner's
+      # root disk. Keep both bounds - they fail independently.
       - name: Fetch guest images
         id: images
         run: |
@@ -50,12 +51,6 @@ jobs:
             echo "rootfs=${work}/rootfs-x86_64.ext4"
             echo "initrd=${work}/initramfs-x86_64.gz"
           } >> "$GITHUB_OUTPUT"
-
-      # The gated target uses cargo-nextest; ensure it exists for root.
-      - name: Ensure cargo-nextest (root)
-        run: |
-          sudo bash -c 'command -v /root/.cargo/bin/cargo-nextest >/dev/null \
-            || curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C /root/.cargo/bin'
 
       # Runs entirely as root (HOME=/root) on the runner's root toolchain, with an
       # out-of-tree CARGO_TARGET_DIR so the ubuntu-owned checkout stays clean.

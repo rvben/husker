@@ -7,17 +7,14 @@ name: Suspend/Fork E2E
 # with `network_overrides` -> live netlink reconfigure - the path mock-based unit
 # tests cannot reach.
 #
-# This requires nested KVM + Firecracker + TAP privileges, which GitHub-hosted
-# runners do not provide, so it runs on the self-hosted runner labelled
-# (self-hosted, husker, linux) with passwordless sudo, a root Rust toolchain,
-# Firecracker, and nftables. Runs nightly and on manual dispatch.
-#
-# The gate runs an isolated daemon (own bridge/subnet/CID range, temp data dir +
-# port), so it is safe alongside any production daemon on the same host.
+# Needs KVM + Firecracker + TAP privileges as root. A GitHub-hosted
+# ubuntu-latest runner provides KVM once enabled; .github/actions/kvm-host does
+# that and installs the pinned Firecracker, nftables, musl-gcc, cargo-nextest
+# and the repository's Rust toolchain for root. Runs nightly and on manual
+# dispatch.
 on:
   workflow_dispatch:
   schedule:
-    # Nightly; staggered an hour after oci-boot-e2e (one runner, runs serially).
     - cron: "30 4 * * *"
 
 permissions:
@@ -25,12 +22,13 @@ permissions:
 
 jobs:
   suspend-fork-e2e:
-    name: Suspend/Fork E2E (self-hosted, KVM)
-    runs-on: [self-hosted, husker, linux]
+    name: Suspend/Fork E2E (KVM)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/kvm-host
       # The gate runs entirely as root (HOME=/root) on the runner's root
       # toolchain, with an out-of-tree CARGO_TARGET_DIR so the ubuntu-owned
       # checkout stays free of root-owned build artifacts (next run's `git clean`
