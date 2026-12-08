@@ -49,7 +49,10 @@ truncate -s 256M "$IMG"
 # Extract and layer the minirootfs, agent, and inittab before injecting.
 TAR_DIR="$WORK_DIR/extract"
 mkdir -p "$TAR_DIR"
-tar xzf "$WORK_DIR/minirootfs.tar.gz" -C "$TAR_DIR"
+# -p keeps the archive's modes: without it a non-root build applies its umask,
+# which turns the world-writable sticky /tmp and /var/tmp into 0755 and leaves
+# every unprivileged guest user without a writable temporary directory.
+tar xzpf "$WORK_DIR/minirootfs.tar.gz" -C "$TAR_DIR"
 
 mkdir -p "$TAR_DIR/usr/local/bin"
 cp "$AGENT_BIN" "$TAR_DIR/usr/local/bin/husker-agent"
@@ -111,6 +114,12 @@ if ! "$DEBUGFS" -R "stat /usr/local/sbin/husker-net.sh" "$IMG" 2>/dev/null | gre
     echo "ERROR: husker-net.sh was not written to the image (debugfs populate may have failed)" >&2
     exit 1
 fi
+for dir in /tmp /var/tmp; do
+    if ! "$DEBUGFS" -R "stat $dir" "$IMG" 2>/dev/null | grep -q "Mode:  01777 "; then
+        echo "ERROR: $dir in the image is not mode 1777 (world-writable with sticky bit)" >&2
+        exit 1
+    fi
+done
 
 mkdir -p "$OUTPUT_DIR"
 OUT_PATH="$OUTPUT_DIR/alpine-${ARCH}.ext4"
