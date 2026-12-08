@@ -168,7 +168,7 @@ if [[ "${HUSKER_E2E_DOCKER:-0}" == 1 ]]; then
     # it makes a regressed image explain itself instead of only reporting the
     # first opaque error returned by nftables or runc.
     zcat /proc/config.gz > /tmp/kernel.config
-    for option in CGROUP_BPF BPF_SYSCALL NF_TABLES NFT_COMPAT VETH BRIDGE BRIDGE_NETFILTER OVERLAY_FS SECCOMP SECCOMP_FILTER; do
+    for option in CGROUP_BPF BPF_SYSCALL NF_TABLES NFT_COMPAT VETH BRIDGE BRIDGE_NETFILTER OVERLAY_FS SECCOMP SECCOMP_FILTER TUN; do
       grep -q "^CONFIG_${option}=y$" /tmp/kernel.config || {
         echo "missing CONFIG_${option}=y" >&2
         exit 1
@@ -215,8 +215,75 @@ if [[ "${HUSKER_E2E_DOCKER:-0}" == 1 ]]; then
     exit 1
   fi
 
+  # Rootless Docker runs the daemon as an unprivileged user inside a user
+  # namespace and reaches the network through a TAP device that RootlessKit
+  # creates for slirp4netns, so it depends on CONFIG_TUN, which rootful Docker
+  # never exercises. The container's DNS lookup proves that network path.
+  # Installing and running are separate execs so each gets the full timeout on
+  # a slow nested host.
+  rootless_failed() {
+    echo "nested rootless Docker regression gate failed ($1); rootless daemon log:" >&2
+    C exec "${DOCKER_VM}" -- sh -c 'tail -n 60 /tmp/dockerd-rootless.log' >&2 || true
+    exit 1
+  }
+
+  # shellcheck disable=SC2016
+  C exec --timeout 300 "${DOCKER_VM}" -- sh -c '
+    set -eu
+    attempt=1
+    until apk add --no-cache docker-rootless-extras >/tmp/docker-rootless-apk.log 2>&1; do
+      if [ "${attempt}" -ge 3 ]; then
+        tail -n 20 /tmp/docker-rootless-apk.log >&2
+        exit 1
+      fi
+      attempt=$((attempt + 1))
+      sleep 2
+    done
+    test -c /dev/net/tun
+    adduser -D -u 1500 rootless
+    echo rootless:200000:65536 >>/etc/subuid
+    echo rootless:200000:65536 >>/etc/subgid
+    install -d -o rootless -g rootless -m 0700 /run/user/1500
+  ' || rootless_failed "install"
+
+  # `docker info --format` exits 0 while the daemon is unreachable; `docker
+  # version` fails until the daemon answers.
+  # shellcheck disable=SC2016
+  C exec --timeout 300 "${DOCKER_VM}" -- sh -c '
+    set -eu
+    runtime=/run/user/1500
+    su rootless -s /bin/sh -c "
+      export XDG_RUNTIME_DIR=$runtime HOME=/home/rootless
+      exec dockerd-rootless
+    " >/tmp/dockerd-rootless.log 2>&1 &
+    rootless_pid=$!
+    trap "kill $rootless_pid 2>/dev/null || true" EXIT
+
+    as_rootless() {
+      su rootless -s /bin/sh -c "DOCKER_HOST=unix://$runtime/docker.sock $*"
+    }
+
+    i=0
+    until as_rootless "docker version --format {{.Server.Version}}" >/dev/null 2>&1; do
+      kill -0 "$rootless_pid" 2>/dev/null || { echo "rootless daemon exited" >&2; exit 1; }
+      i=$((i + 1))
+      [ "$i" -lt 120 ] || { echo "rootless daemon not ready after 120s" >&2; exit 1; }
+      sleep 1
+    done
+    as_rootless "docker info --format {{.SecurityOptions}}" | grep -q "name=rootless"
+
+    attempt=1
+    until as_rootless "docker pull alpine:latest" >/tmp/docker-rootless-pull.log 2>&1; do
+      [ "${attempt}" -lt 3 ] || { tail -n 20 /tmp/docker-rootless-pull.log >&2; exit 1; }
+      attempt=$((attempt + 1))
+      sleep 2
+    done
+    as_rootless "docker run --rm alpine:latest sh -ec \"nslookup example.com >/dev/null; echo rootless-ok\"" |
+      grep -qx rootless-ok
+  ' || rootless_failed "run"
+
   C destroy "${DOCKER_VM}" --yes >/dev/null
-  log "PASS: dockerd, bridge/NAT, cgroup BPF, seccomp, and docker run are functional"
+  log "PASS: dockerd, bridge/NAT, cgroup BPF, seccomp, docker run, and rootless Docker are functional"
 fi
 
 log "PASS: general husker e2e suite green against the isolated daemon"

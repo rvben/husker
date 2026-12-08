@@ -170,6 +170,28 @@ pub fn ensure_device_nodes() {
     }
 }
 
+/// Device nodes, relative to `/dev`, that unprivileged workloads open, with the
+/// modes systemd-udev's default rules (`50-udev-default.rules`) give them.
+/// devtmpfs creates both as root-only 0600 and leaves the policy to udev, which
+/// does not run when the agent is init. Rootless Docker and Podman open `tun`
+/// for their user-mode network and `fuse` for fuse-overlayfs; both stay
+/// unusable to them at 0600 even though the kernel supports them.
+const UNPRIVILEGED_DEVICE_MODES: &[(&str, u32)] = &[("net/tun", 0o666), ("fuse", 0o666)];
+
+/// Apply [`UNPRIVILEGED_DEVICE_MODES`] under `dev_root`. A node the kernel does
+/// not provide is skipped; any other failure is logged.
+pub fn apply_unprivileged_device_modes(dev_root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for (node, mode) in UNPRIVILEGED_DEVICE_MODES {
+        let path = dev_root.join(node);
+        match std::fs::set_permissions(&path, std::fs::Permissions::from_mode(*mode)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => warn!("could not set mode {mode:o} on {}: {e}", path.display()),
+        }
+    }
+}
+
 /// Kernel modules the agent needs, in dependency order. On the modular Alpine
 /// `-virt` guest kernel these are `.ko` files the initramfs copies into
 /// [`MODULES_DIR`]; on a monolithic kernel they are built in and the files are
@@ -472,6 +494,7 @@ pub fn run(cmdline: &str) -> ! {
         reboot_now();
     }
     ensure_device_nodes();
+    apply_unprivileged_device_modes(Path::new("/dev"));
 
     // Load the modules the agent needs: vsock (its own transport, required
     // before the child binds) and virtio_net (so the interface exists for the
@@ -633,6 +656,39 @@ mod tests {
             plan.iter().all(|m| m.target.starts_with('/')),
             "mount targets are absolute"
         );
+    }
+
+    #[test]
+    fn unprivileged_device_modes_open_tun_and_fuse_to_all_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let dev = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dev.path().join("net")).unwrap();
+        for node in ["net/tun", "fuse", "kvm"] {
+            let path = dev.path().join(node);
+            std::fs::write(&path, b"").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        apply_unprivileged_device_modes(dev.path());
+
+        let mode = |node: &str| {
+            std::fs::metadata(dev.path().join(node))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        assert_eq!(mode("net/tun"), 0o666);
+        assert_eq!(mode("fuse"), 0o666);
+        assert_eq!(mode("kvm"), 0o600, "nodes outside the list keep their mode");
+    }
+
+    #[test]
+    fn unprivileged_device_modes_skip_nodes_the_kernel_lacks() {
+        let dev = tempfile::tempdir().unwrap();
+        apply_unprivileged_device_modes(dev.path());
+        assert!(!dev.path().join("net/tun").exists());
+        assert!(!dev.path().join("fuse").exists());
     }
 
     #[test]

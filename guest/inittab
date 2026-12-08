@@ -8,6 +8,11 @@
 ::sysinit:/bin/mount -t devpts devpts /dev/pts
 ::sysinit:/bin/mount -t cgroup2 cgroup2 /sys/fs/cgroup
 
+# devtmpfs creates these root-only; no udev runs to apply its default 0666.
+# Rootless Docker and Podman open tun for their user-mode network and fuse for
+# fuse-overlayfs.
+::sysinit:/bin/sh -c 'for n in /dev/net/tun /dev/fuse; do [ ! -c "$n" ] || chmod 0666 "$n"; done'
+
 # Load vsock modules
 ::sysinit:/bin/sh -c '[ ! -e /lib/modules/vsock.ko ] || /sbin/insmod /lib/modules/vsock.ko'
 ::sysinit:/bin/sh -c '[ ! -e /lib/modules/vmw_vsock_virtio_transport_common.ko ] || /sbin/insmod /lib/modules/vmw_vsock_virtio_transport_common.ko'

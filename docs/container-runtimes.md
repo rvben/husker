@@ -63,6 +63,33 @@ The release kernel supports both nftables and legacy iptables compatibility.
 Current Alpine Docker packages use the iptables-nft frontend by default; no
 alternatives switch or `dockerd --iptables=false` workaround is required.
 
+## Rootless Docker
+
+The kernel includes TUN, which RootlessKit needs for the slirp4netns or pasta
+network of a rootless daemon. The stock Alpine rootfs, and `husker-agent` when it
+is the init of an imported image, open `/dev/net/tun` and `/dev/fuse` to all
+users (mode 0666), as udev's default rules do on a distribution that boots with
+systemd.
+
+Give the daemon's user a home, 65536 subordinate IDs in both `/etc/subuid` and
+`/etc/subgid`, and a private `XDG_RUNTIME_DIR`, then start the daemon as that
+user. On Alpine:
+
+```sh
+apk add docker-rootless-extras
+adduser -D -u 1000 builder
+echo builder:200000:65536 >>/etc/subuid
+echo builder:200000:65536 >>/etc/subgid
+install -d -o builder -g builder -m 0700 /run/user/1000
+su builder -c 'XDG_RUNTIME_DIR=/run/user/1000 dockerd-rootless' &
+su builder -c 'DOCKER_HOST=unix:///run/user/1000/docker.sock docker run --rm alpine echo ok'
+```
+
+Docker CE installs the launcher as `dockerd-rootless.sh`. Its
+`dockerd-rootless-setuptool.sh` looks for an `nf_tables` module, which a
+modules-free kernel does not have, so start the launcher directly instead of
+passing `--skip-iptables`: that flag disables the daemon's firewall handling.
+
 ## Custom and Kubernetes kernels
 
 Custom kernels must provide the same container-runtime feature set or Docker
