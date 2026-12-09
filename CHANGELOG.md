@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.4](https://github.com/rvben/husker/compare/v0.5.3...v0.5.4) - 2026-12-09
+
+### Fixed
+
+- **net**: admit a filtered guest's ARP replies to its gateway ([806dc62](https://github.com/rvben/husker/commit/806dc62e51c096fd2395d6ffb4dd103ff5817213))
+
 ## [0.5.3](https://github.com/rvben/husker/compare/v0.5.2...v0.5.3) - 2026-12-09
 
 ### Added
