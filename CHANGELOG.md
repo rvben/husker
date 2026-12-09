@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.3](https://github.com/rvben/husker/compare/v0.5.2...v0.5.3) - 2026-12-09
+
+### Added
+
+- **api**: report the embedded guest agent's sha256 in health and version ([e0872c5](https://github.com/rvben/husker/commit/e0872c5a2cab094c5804b2fb70fde7b05085375f))
+
+### Fixed
+
+- **ci**: tag default-image releases at the head of main ([9fbd5d1](https://github.com/rvben/husker/commit/9fbd5d1c89471e501fca731c3ec94fbb17688a7d))
+- **fork**: log the VMM state and its log tail when a fork's re-home fails ([cab6497](https://github.com/rvben/husker/commit/cab6497f9bb5a7f58c0cf4c9d74437337d46cb1b))
+
 ## [0.5.2](https://github.com/rvben/husker/compare/v0.5.1...v0.5.2) - 2026-12-09
 
 ### Fixed
