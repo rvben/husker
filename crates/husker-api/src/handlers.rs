@@ -275,6 +275,10 @@ pub(crate) async fn health<B: VmmBackend + 'static>(
         uptime_seconds: metrics().start.elapsed().as_secs(),
         backend: backend.to_string(),
         capabilities,
+        agent: core.embedded_agent_sha256().map(|sha256| EmbeddedAgent {
+            sha256: sha256.to_owned(),
+            protocol: husker_agent_proto::PROTOCOL_VERSION,
+        }),
     })
 }
 

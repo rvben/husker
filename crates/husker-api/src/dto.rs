@@ -722,6 +722,19 @@ pub struct HealthResponse {
     pub backend: String,
     /// What this daemon's backend and build can actually do.
     pub capabilities: DaemonCapabilities,
+    /// The guest agent this daemon injects into VMs, or `null` when the
+    /// binary embeds none (a guest then has to bring its own).
+    pub agent: Option<EmbeddedAgent>,
+}
+
+/// The guest agent embedded in the daemon binary.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct EmbeddedAgent {
+    /// Hex sha256 of the agent binary, comparable with `sha256sum` of a
+    /// guest's `/usr/local/bin/husker-agent`.
+    pub sha256: String,
+    /// The agent protocol version this daemon speaks.
+    pub protocol: u32,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

@@ -25,6 +25,14 @@ fn make_core(
     storage: husker_storage::StorageConfig,
     runtime_dir: PathBuf,
 ) -> Arc<HuskerCore<husker_vmm::firecracker::FirecrackerBackend>> {
+    Arc::new(build_core(state, storage, runtime_dir))
+}
+
+fn build_core(
+    state: husker_state::StateStore,
+    storage: husker_storage::StorageConfig,
+    runtime_dir: PathBuf,
+) -> HuskerCore<husker_vmm::firecracker::FirecrackerBackend> {
     let vmm = husker_vmm::firecracker::FirecrackerBackend::new(
         std::path::Path::new("/nonexistent"),
         std::path::Path::new("/tmp"),
@@ -34,7 +42,7 @@ fn make_core(
     #[cfg(feature = "linux-net")]
     {
         let ip_allocator = husker_net::IpAllocator::new(std::net::Ipv4Addr::new(172, 20, 0, 0), 24);
-        Arc::new(HuskerCore::new(
+        HuskerCore::new(
             vmm,
             state,
             ip_allocator,
@@ -42,12 +50,12 @@ fn make_core(
             "husker0".into(),
             vec!["8.8.8.8".into(), "1.1.1.1".into()],
             runtime_dir,
-        ))
+        )
     }
 
     #[cfg(not(feature = "linux-net"))]
     {
-        Arc::new(HuskerCore::new(vmm, state, storage, runtime_dir))
+        HuskerCore::new(vmm, state, storage, runtime_dir)
     }
 }
 
@@ -212,6 +220,49 @@ async fn health_withholds_vm_counts_when_the_state_store_cannot_answer() {
     );
     assert_eq!(json["checks"]["state_db"], "degraded", "{json}");
     assert_eq!(json["status"], "degraded", "{json}");
+}
+
+#[tokio::test]
+async fn health_reports_the_embedded_agent_digest_or_null() {
+    let storage = || husker_storage::StorageConfig {
+        data_dir: PathBuf::from("/tmp/husker-test"),
+        state_dir: PathBuf::from("/tmp/husker-test"),
+    };
+    async fn health(
+        core: HuskerCore<husker_vmm::firecracker::FirecrackerBackend>,
+    ) -> serde_json::Value {
+        let response = router(Arc::new(core))
+            .oneshot(Request::get("/v1/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response_json(response).await
+    }
+    let core = || {
+        build_core(
+            husker_state::StateStore::open_memory().unwrap(),
+            storage(),
+            PathBuf::from("/tmp/husker-test/run"),
+        )
+    };
+
+    let without = health(core()).await;
+    assert!(without["agent"].is_null(), "{without}");
+    assert!(
+        without.as_object().unwrap().contains_key("agent"),
+        "an absent agent is reported as null, not omitted: {without}"
+    );
+
+    let with = health(core().with_embedded_agent(b"fake-agent")).await;
+    // `printf 'fake-agent' | shasum -a 256`
+    assert_eq!(
+        with["agent"]["sha256"],
+        "27871e16a190afea67d957d2fa366e22b067148fff24d9dcbe2422b2b934b8ec"
+    );
+    assert_eq!(
+        with["agent"]["protocol"],
+        husker_agent_proto::PROTOCOL_VERSION
+    );
 }
 
 #[tokio::test]

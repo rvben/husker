@@ -346,6 +346,7 @@ pub(crate) static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
         WriteFileRequest,
         WriteFileResponse,
         HealthResponse,
+        EmbeddedAgent,
         ResumeResponse,
         VmCounts,
         ReadyResponse,

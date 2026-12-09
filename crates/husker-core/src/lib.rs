@@ -1094,6 +1094,9 @@ pub struct HuskerCore<B: VmmBackend> {
     #[cfg(feature = "linux-net")]
     ovmf_vars_template_path: PathBuf,
     embedded_agent: &'static [u8],
+    /// Hex sha256 of `embedded_agent`, computed once when it is set; `None`
+    /// when no agent is embedded.
+    embedded_agent_sha256: Option<String>,
     #[cfg(feature = "linux-net")]
     bridge_name: String,
     #[cfg(feature = "linux-net")]
@@ -1337,6 +1340,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             ovmf_code_path: PathBuf::from("/usr/share/OVMF/OVMF_CODE_4M.fd"),
             ovmf_vars_template_path: PathBuf::from("/usr/share/OVMF/OVMF_VARS_4M.fd"),
             embedded_agent: &[],
+            embedded_agent_sha256: None,
             bridge_name,
             lan_bridge: None,
             dns_servers,
@@ -1400,6 +1404,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             resource_limits: false,
             diagnostics_cache: parking_lot::Mutex::new(None),
             embedded_agent: &[],
+            embedded_agent_sha256: None,
             default_kernel: None,
             default_rootfs: None,
             default_initrd: None,
@@ -1444,7 +1449,14 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// default) disables cloud-image support with a clear error at create time.
     pub fn with_embedded_agent(mut self, agent: &'static [u8]) -> Self {
         self.embedded_agent = agent;
+        self.embedded_agent_sha256 = (!agent.is_empty()).then(|| sha256_hex(agent));
         self
+    }
+
+    /// Hex sha256 of the guest agent this daemon injects into VMs, or `None`
+    /// when it embeds none.
+    pub fn embedded_agent_sha256(&self) -> Option<&str> {
+        self.embedded_agent_sha256.as_deref()
     }
 
     /// Override disk materialization. The injected boundary owns complete VM
@@ -2392,10 +2404,15 @@ pub struct DiagnosticsInput<'a> {
 /// Long enough to distinguish the agents actually in circulation (five distinct
 /// ones across two hosts on 2026-08-05) while staying readable in a `doctor`
 /// line. It identifies a build; it is not a security boundary.
-fn short_sha256(bytes: &[u8]) -> String {
+fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(bytes);
-    digest.iter().take(4).map(|b| format!("{b:02x}")).collect()
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn short_sha256(bytes: &[u8]) -> String {
+    let mut hex = sha256_hex(bytes);
+    hex.truncate(8);
+    hex
 }
 
 /// Build the host diagnostics report. Pure host inspection (no backend state),
@@ -4947,6 +4964,36 @@ mod tests {
         )
         .with_embedded_agent(b"fake-agent");
         assert_eq!(core.embedded_agent, b"fake-agent");
+    }
+
+    #[cfg(not(feature = "linux-net"))]
+    #[test]
+    fn embedded_agent_sha256_is_the_full_digest_or_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime_dir = tmp.path().join("run");
+        let core = || {
+            HuskerCore::new(
+                husker_vmm::apple_vz::AppleVzBackend::new(&runtime_dir),
+                husker_state::StateStore::open_memory().unwrap(),
+                husker_storage::StorageConfig {
+                    data_dir: tmp.path().to_path_buf(),
+                    state_dir: tmp.path().to_path_buf(),
+                },
+                runtime_dir.clone(),
+            )
+        };
+        assert_eq!(core().embedded_agent_sha256(), None);
+        assert_eq!(
+            core().with_embedded_agent(b"").embedded_agent_sha256(),
+            None
+        );
+        // `printf 'fake-agent' | shasum -a 256`
+        assert_eq!(
+            core()
+                .with_embedded_agent(b"fake-agent")
+                .embedded_agent_sha256(),
+            Some("27871e16a190afea67d957d2fa366e22b067148fff24d9dcbe2422b2b934b8ec")
+        );
     }
 
     #[test]

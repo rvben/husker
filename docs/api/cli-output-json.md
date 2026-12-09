@@ -120,7 +120,11 @@ its code in `result.exit_code`, and `husker` exits with that code.
   "daemon": {
     "version": "0.4.53",
     "vms_total": 3,
-    "vms_running": 1
+    "vms_running": 1,
+    "agent": {
+      "sha256": "27871e16a190afea67d957d2fa366e22b067148fff24d9dcbe2422b2b934b8ec",
+      "protocol": 8
+    }
   }
 }
 ```
@@ -128,6 +132,12 @@ its code in `result.exit_code`, and `husker` exits with that code.
 `daemon` is `null` when no daemon answered. `vms_total` and `vms_running` are
 `null` when the daemon answered but could not read its state store, so a
 consumer can tell an unknown fleet size from an empty fleet.
+
+`agent` is the guest agent the daemon injects into VMs: the full sha256 of
+the binary, comparable with `sha256sum` of a guest's
+`/usr/local/bin/husker-agent`, and its protocol version. It is `null` when the
+daemon embeds no agent, and the key is absent when the daemon predates 0.5.3
+and does not report one.
 
 ## Errors
 

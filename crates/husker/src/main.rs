@@ -181,6 +181,50 @@ fn host_local_refusal(command: &Commands) -> Option<String> {
 
 /// Map a diagnostics report to a process exit code: 1 on any hard failure,
 /// 0 otherwise (warnings are reported but do not fail).
+/// The `daemon` object of `husker version -o json`, from the daemon's
+/// `/v1/health` answer. `vms_total` and `vms_running` are null when the daemon
+/// could not read its state store, which stays distinct from an empty fleet.
+/// `agent` is copied only when the daemon reported it: null means the daemon
+/// embeds no agent, and a missing key means a daemon too old to say.
+fn daemon_version_json(health: &serde_json::Value) -> serde_json::Value {
+    let counts = health["vms"]["total"]
+        .as_u64()
+        .zip(health["vms"]["running"].as_u64());
+    let mut daemon = serde_json::json!({
+        "version": health["version"].as_str().unwrap_or("unknown"),
+        "vms_total": counts.map(|(total, _)| total),
+        "vms_running": counts.map(|(_, running)| running),
+    });
+    if let Some(agent) = health.get("agent") {
+        daemon["agent"] = agent.clone();
+    }
+    daemon
+}
+
+/// The text lines `husker version` prints for a daemon object built by
+/// [`daemon_version_json`].
+fn daemon_version_lines(daemon: &serde_json::Value) -> Vec<String> {
+    let version = daemon["version"].as_str().unwrap_or("unknown");
+    let mut lines = vec![
+        match (daemon["vms_total"].as_u64(), daemon["vms_running"].as_u64()) {
+            (Some(total), Some(running)) => {
+                format!("daemon {version} ({total} VMs, {running} running)")
+            }
+            _ => format!("daemon {version} (VM counts unavailable)"),
+        },
+    ];
+    match daemon.get("agent") {
+        Some(serde_json::Value::Null) => lines.push("agent  none embedded".into()),
+        Some(agent) => lines.push(format!(
+            "agent  sha256 {}, protocol {}",
+            agent["sha256"].as_str().unwrap_or("unknown"),
+            agent["protocol"]
+        )),
+        None => {}
+    }
+    lines
+}
+
 fn doctor_exit_code(report: &husker_core::DiagnosticsReport) -> i32 {
     if report.has_failure() {
         exit_code::GENERAL
@@ -1891,32 +1935,16 @@ async fn run(cli: Cli) -> Result<()> {
             connect_timeout,
         } => run_shell(&target, &name, command.as_deref(), connect_timeout, output).await,
         Commands::Version => {
-            // The daemon's version and, when its state store could be read,
-            // the (total, running) VM counts. A daemon reports `vms` as null
-            // when the store is unreadable; that stays distinct from an
-            // empty fleet all the way to the output.
-            let mut daemon: Option<(String, Option<(u64, u64)>)> = None;
-
+            let mut daemon: Option<serde_json::Value> = None;
             let client = target.client_with_timeout(std::time::Duration::from_secs(2))?;
             if let Ok(resp) = client.try_send(client.get("/v1/health")).await
                 && resp.status().is_success()
                 && let Ok(health) = resp.json::<serde_json::Value>().await
             {
-                let version = health["version"].as_str().unwrap_or("unknown").to_string();
-                let counts = health["vms"]["total"]
-                    .as_u64()
-                    .zip(health["vms"]["running"].as_u64());
-                daemon = Some((version, counts));
+                daemon = Some(daemon_version_json(&health));
             }
 
             if output == OutputFormat::Json {
-                let daemon = daemon.map(|(version, counts)| {
-                    serde_json::json!({
-                        "version": version,
-                        "vms_total": counts.map(|(total, _)| total),
-                        "vms_running": counts.map(|(_, running)| running),
-                    })
-                });
                 print_output(
                     output,
                     &serde_json::json!({
@@ -1929,13 +1957,8 @@ async fn run(cli: Cli) -> Result<()> {
                 );
             } else {
                 println!("husker {}", env!("CARGO_PKG_VERSION"));
-                if let Some((version, counts)) = daemon {
-                    match counts {
-                        Some((total, running)) => {
-                            println!("daemon {version} ({total} VMs, {running} running)")
-                        }
-                        None => println!("daemon {version} (VM counts unavailable)"),
-                    }
+                for line in daemon.iter().flat_map(daemon_version_lines) {
+                    println!("{line}");
                 }
             }
             Ok(())
@@ -5195,6 +5218,52 @@ mod tests {
     use clap::Parser;
     use std::ffi::OsString;
     use std::sync::{Mutex, OnceLock};
+
+    #[test]
+    fn version_passes_the_daemon_agent_through_only_when_reported() {
+        use serde_json::json;
+        let sha = "27871e16a190afea67d957d2fa366e22b067148fff24d9dcbe2422b2b934b8ec";
+        let base = json!({"version": "0.5.3", "vms": {"total": 3, "running": 1}});
+
+        let mut with = base.clone();
+        with["agent"] = json!({"sha256": sha, "protocol": 8});
+        let daemon = daemon_version_json(&with);
+        assert_eq!(
+            daemon,
+            json!({"version": "0.5.3", "vms_total": 3, "vms_running": 1,
+                   "agent": {"sha256": sha, "protocol": 8}})
+        );
+        assert_eq!(
+            daemon_version_lines(&daemon),
+            [
+                "daemon 0.5.3 (3 VMs, 1 running)".to_string(),
+                format!("agent  sha256 {sha}, protocol 8"),
+            ]
+        );
+
+        let mut none = base.clone();
+        none["agent"] = serde_json::Value::Null;
+        let daemon = daemon_version_json(&none);
+        assert!(daemon["agent"].is_null());
+        assert!(daemon.as_object().unwrap().contains_key("agent"));
+        assert_eq!(daemon_version_lines(&daemon)[1], "agent  none embedded");
+
+        // A daemon older than the field: no key, no line, never a fake null.
+        let daemon = daemon_version_json(&base);
+        assert!(
+            !daemon.as_object().unwrap().contains_key("agent"),
+            "{daemon}"
+        );
+        assert_eq!(daemon_version_lines(&daemon).len(), 1);
+
+        let unreadable = json!({"version": "0.5.3", "vms": null});
+        let daemon = daemon_version_json(&unreadable);
+        assert!(daemon["vms_total"].is_null() && daemon["vms_running"].is_null());
+        assert_eq!(
+            daemon_version_lines(&daemon),
+            ["daemon 0.5.3 (VM counts unavailable)"]
+        );
+    }
 
     #[test]
     fn a_none_request_needs_a_record_that_says_none_without_an_address() {
