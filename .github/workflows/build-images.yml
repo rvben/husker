@@ -171,12 +171,18 @@ jobs:
             echo EOF
           } >> "$GITHUB_OUTPUT"
 
+      # The tag goes on the head of main, not on the commit the images were
+      # built from. GitHub refuses GITHUB_TOKEN a new tag on a commit whose
+      # .github/workflows differ from the default branch's, and a release
+      # run builds from its tag, which main may already have moved past with
+      # a workflow change. Consumers read only the assets; the body names
+      # the build commit.
       - name: Create release
         if: ${{ inputs.dry_run != true }}
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
-          target_commitish: ${{ github.sha }}
+          target_commitish: main
           name: Default images ${{ steps.tag.outputs.tag }}
           body: |
             Default kernel, initramfs, and rootfs images for husker. The kernel is a
@@ -186,7 +192,8 @@ jobs:
             Verify downloads against SHA256SUMS.
 
             Built from `${{ github.sha }}`,
-            triggered by `${{ github.event_name }}`.
+            triggered by `${{ github.event_name }}`. The tag marks the head of
+            `main` at publication, which can be a later commit.
 
             The rootfs bakes in guest agent protocol **${{ steps.agent.outputs.protocol }}**.
             A daemon reports its own embedded agent via `husker doctor`; when the

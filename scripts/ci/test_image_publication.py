@@ -56,7 +56,12 @@ class ImagePublication(unittest.TestCase):
         (create,) = (
             s for s in steps if s.get("uses", "").startswith("softprops/action-gh-release@")
         )
-        self.assertEqual(create["with"]["target_commitish"], "${{ github.sha }}")
+        # GITHUB_TOKEN cannot create a tag on a commit whose workflow files
+        # differ from the default branch's, which a release commit's do once
+        # main moves on with a workflow change. Tag main's head instead; the
+        # body still names the build commit.
+        self.assertEqual(create["with"]["target_commitish"], "main")
+        self.assertIn("Built from `${{ github.sha }}`", create["with"]["body"])
 
     def test_standalone_image_runs_keep_their_publish_controls(self):
         images = workflow("build-images.yml")
