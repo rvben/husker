@@ -55,6 +55,14 @@ fail() {
       sed -n '1,240p' "${file}" >&2
     fi
   done
+  # The daemon logs only show a guest stop answering; its serial console
+  # shows why (a kernel panic after a snapshot restore, for one).
+  if [[ -d "${DATA_DIR}" ]]; then
+    while IFS= read -r file; do
+      echo "${PREFIX} guest serial log (last 60 lines): ${file}" >&2
+      tail -n 60 "${file}" >&2
+    done < <(find "${DATA_DIR}" -name '*.serial.log' -type f -size +0 2>/dev/null)
+  fi
   exit 1
 }
 
