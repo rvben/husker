@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.2](https://github.com/rvben/husker/compare/v0.5.1...v0.5.2) - 2026-12-09
+
+### Fixed
+
+- **fork**: retry an agent connection the restored guest closes ([16fa731](https://github.com/rvben/husker/commit/16fa7314497d6e936cc10d82eb42dc076e0b1749))
+- **ci**: wait for udev and systemd on fresh hosted runners ([4a4a88f](https://github.com/rvben/husker/commit/4a4a88faa59e7ea3ff2a408637ad771813b651c3))
+
 ## [0.5.1](https://github.com/rvben/husker/compare/v0.5.0...v0.5.1) - 2026-12-08
 
 ### Added
