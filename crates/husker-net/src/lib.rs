@@ -951,26 +951,31 @@ fn egress_rules_for_chain(
     let mut result = Vec::new();
     let prefix = egress_comment_prefix(tap_name);
 
-    // Direct-kernel NAT guests use a static address and need only ARP for their
-    // gateway. Do not admit broad ARP: that would reopen guest-to-guest L2
-    // discovery on the shared bridge.
-    result.push(vec![
-        "iifname".into(),
-        tap_name.into(),
-        "ether".into(),
-        "type".into(),
-        "arp".into(),
-        "arp".into(),
-        "operation".into(),
-        "request".into(),
-        "arp".into(),
-        "daddr".into(),
-        "ip".into(),
-        gateway.to_string(),
-        "accept".into(),
-        "comment".into(),
-        format!("\"{prefix}arp-gateway\""),
-    ]);
+    // Direct-kernel NAT guests use a static address and exchange ARP only with
+    // their gateway: requests to resolve it, and replies to the host's own
+    // neighbour probes. Without the replies the host's entry for the guest
+    // fails once it goes stale, and return traffic stalls until the guest
+    // happens to ARP for the gateway again. Do not admit broad ARP: that would
+    // reopen guest-to-guest L2 discovery on the shared bridge.
+    for (operation, name) in [("request", "arp-gateway"), ("reply", "arp-gateway-reply")] {
+        result.push(vec![
+            "iifname".into(),
+            tap_name.into(),
+            "ether".into(),
+            "type".into(),
+            "arp".into(),
+            "arp".into(),
+            "operation".into(),
+            operation.into(),
+            "arp".into(),
+            "daddr".into(),
+            "ip".into(),
+            gateway.to_string(),
+            "accept".into(),
+            "comment".into(),
+            format!("\"{prefix}{name}\""),
+        ]);
+    }
 
     // DNS is an implementation dependency of hostname-based application
     // traffic, not a general escape hatch. Only the configured resolvers and
@@ -2313,6 +2318,7 @@ mod tests {
         assert!(joined.iter().all(|rule| rule.contains("iifname husker9")));
         assert!(joined.iter().all(|rule| !rule.contains("saddr")));
         assert!(joined[0].contains("arp operation request arp daddr ip 172.20.0.1 accept"));
+        assert!(joined[1].contains("arp operation reply arp daddr ip 172.20.0.1 accept"));
         assert!(
             joined
                 .iter()
@@ -2338,10 +2344,16 @@ mod tests {
                 .map(|rule| rule_str(rule))
                 .collect();
 
-        assert_eq!(joined.len(), 2, "gateway ARP plus default deny: {joined:?}");
-        assert!(joined[0].contains("arp daddr ip 172.20.0.1"));
-        assert!(!joined[0].contains("accept comment \"husker-egress:husker9:default"));
-        assert!(joined[1].contains("drop"));
+        assert_eq!(
+            joined.len(),
+            3,
+            "gateway ARP request and reply plus default deny: {joined:?}"
+        );
+        for arp in &joined[..2] {
+            assert!(arp.contains("arp daddr ip 172.20.0.1 accept"), "{arp}");
+        }
+        assert!(joined[2].contains("default-deny"));
+        assert!(joined[2].contains("drop"));
     }
 
     // ── Port forward rule ──────────────────────────────────────────────

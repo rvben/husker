@@ -635,6 +635,136 @@ async fn per_vm_egress_policy_installs_and_removes_real_nft_rules() {
         .expect("cleanup should remove both nftables tables");
 }
 
+/// Namespaces and links one test owns, removed in reverse order on drop so a
+/// failed assertion still leaves the host clean.
+struct OwnedNet(Vec<Owned>);
+
+impl Drop for OwnedNet {
+    fn drop(&mut self) {
+        for owned in self.0.iter().rev() {
+            match owned {
+                Owned::Netns(ns) => {
+                    let _ = cmd_output("ip", &["netns", "del", ns]);
+                }
+                Owned::Link(link) => {
+                    let _ = cmd_output("ip", &["link", "del", link]);
+                }
+            }
+        }
+    }
+}
+
+/// Adds a namespace guest at `addr` whose veth host end `port` is a bridge
+/// port, the role a TAP plays for a real guest.
+fn add_guest(
+    owned: &mut OwnedNet,
+    bridge: &str,
+    ns: &str,
+    port: &str,
+    addr: &str,
+) -> Result<(), String> {
+    let peer = format!("{port}g");
+    run_ok("ip", &["netns", "add", ns])?;
+    owned.0.push(Owned::Netns(ns.to_string()));
+    run_ok(
+        "ip",
+        &["link", "add", port, "type", "veth", "peer", "name", &peer],
+    )?;
+    owned.0.push(Owned::Link(port.to_string()));
+    run_ok("ip", &["link", "set", &peer, "netns", ns])?;
+    run_ok("ip", &["link", "set", port, "master", bridge, "up"])?;
+    run_ok("ip", &["-n", ns, "link", "set", &peer, "up"])?;
+    run_ok("ip", &["-n", ns, "addr", "add", addr, "dev", &peer])?;
+    Ok(())
+}
+
+/// The neighbour entry for `ip` as `ip neigh` prints it (empty when none),
+/// read inside `ns` when one is given.
+fn neighbour(ns: Option<&str>, dev: &str, ip: &str) -> String {
+    match ns {
+        Some(ns) => cmd_output("ip", &["-n", ns, "neigh", "show", ip, "dev", dev]),
+        None => cmd_output("ip", &["neigh", "show", ip, "dev", dev]),
+    }
+}
+
+/// Resolves `target` from the host (or from `ns`) by sending one ping and
+/// returns the resulting neighbour entry. The ping's own outcome is ignored:
+/// a deny-all policy drops the echo reply, but ARP resolution happens first.
+fn resolve(ns: Option<&str>, dev: &str, target: &str) -> String {
+    let flush = ["neigh", "flush", "to", target, "dev", dev];
+    let ping = ["ping", "-c", "1", "-W", "1", "-q", target];
+    match ns {
+        Some(ns) => {
+            let _ = cmd_output("ip", &[&["-n", ns][..], &flush[..]].concat());
+            let _ = cmd_output("ip", &[&["netns", "exec", ns][..], &ping[..]].concat());
+        }
+        None => {
+            let _ = cmd_output("ip", &flush);
+            let _ = cmd_output(ping[0], &ping[1..]);
+        }
+    }
+    neighbour(ns, dev, target)
+}
+
+/// A guest under a deny-all egress policy must still answer the host's ARP
+/// probes, or the host's neighbour entry for it fails once it goes stale and
+/// return traffic for its allowed connections stalls. Its replies to another
+/// guest must stay blocked.
+async fn arp_policy_iteration(bridge: &str) -> Result<(), String> {
+    let pid = std::process::id();
+    let (ns_a, ns_b) = (format!("hkar{pid}a"), format!("hkar{pid}b"));
+    let (port_a, port_b) = (format!("hkar{pid}p0"), format!("hkar{pid}p1"));
+    let mut owned = OwnedNet(Vec::new());
+    add_guest(&mut owned, bridge, &ns_a, &port_a, "192.0.2.10/24")?;
+    add_guest(&mut owned, bridge, &ns_b, &port_b, "192.0.2.11/24")?;
+    husker_net::apply_egress_policy(&port_a, bridge, Ipv4Addr::new(192, 0, 2, 1), &[], &[])
+        .await
+        .map_err(|e| format!("apply_egress_policy: {e}"))?;
+    // Let the bridge ports leave the learning/listening state.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+    let host_view = resolve(None, bridge, "192.0.2.10");
+    let peer_view = resolve(Some(&ns_b), &format!("{port_b}g"), "192.0.2.10");
+    husker_net::remove_egress_policy(&port_a, bridge)
+        .await
+        .map_err(|e| format!("remove_egress_policy: {e}"))?;
+    if !host_view.contains("lladdr") {
+        return Err(format!(
+            "host could not resolve the policed guest: {host_view:?}"
+        ));
+    }
+    if peer_view.contains("lladdr") {
+        return Err(format!(
+            "a sibling guest resolved the policed guest: {peer_view:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore]
+async fn egress_policy_admits_arp_replies_to_the_gateway_only() {
+    let bridge = &run_name("a0");
+    let _ = husker_net::cleanup_nat(bridge).await;
+    let _ = husker_net::delete_bridge(bridge).await;
+    husker_net::create_bridge(bridge, Ipv4Addr::new(192, 0, 2, 1), 24)
+        .await
+        .expect("create_bridge");
+    husker_net::init_nat(bridge, "192.0.2.0/24", "eth0", None)
+        .await
+        .expect("init_nat");
+
+    let result = arp_policy_iteration(bridge).await;
+
+    husker_net::cleanup_nat(bridge).await.expect("cleanup_nat");
+    husker_net::delete_bridge(bridge)
+        .await
+        .expect("delete_bridge");
+    if let Err(e) = result {
+        panic!("{e}");
+    }
+}
+
 // ── Port forwarding ──────────────────────────────────────────────────
 
 #[tokio::test]
