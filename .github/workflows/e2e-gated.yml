@@ -3,16 +3,17 @@ name: E2E (Gated)
 # The general husker daemon e2e (crates/husker/tests/e2e.rs: lifecycle, exec,
 # file transfer, interactive shell, serial logs, suspend/resume/fork) and the
 # husker-net bridge e2e (crates/husker-net/tests/e2e_bridge.rs: bridge/TAP/
-# nftables primitives).
+# nftables primitives). Both need real kernel resources - KVM + Firecracker +
+# TAP/nftables + root - that GitHub-hosted runners lack, so they run on the
+# self-hosted runner labelled (self-hosted, husker, linux).
 #
-# Needs KVM + Firecracker + TAP privileges as root. A GitHub-hosted
-# ubuntu-latest runner provides KVM once enabled; .github/actions/kvm-host does
-# that and installs the pinned Firecracker, nftables, musl-gcc, cargo-nextest
-# and the repository's Rust toolchain for root. Runs nightly and on manual
-# dispatch.
+# Previously a ci.yml job "ran" these on ubuntu-latest, where they could only
+# no-op (repo vars unset) or fail (no KVM); this workflow runs them for real.
+# Runs nightly and on manual dispatch.
 on:
   workflow_dispatch:
   schedule:
+    # Nightly; staggered after the qemu gate (one runner, runs serially).
     - cron: "30 7 * * *"
 
 permissions:
@@ -20,13 +21,12 @@ permissions:
 
 jobs:
   e2e-gated:
-    name: E2E Gated (KVM)
-    runs-on: ubuntu-latest
+    name: E2E Gated (self-hosted, KVM)
+    runs-on: [self-hosted, husker, linux]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/kvm-host
 
       # husker-net bridge primitives: root + nftables only, no images or daemon.
       - name: Bridge net e2e
@@ -46,8 +46,8 @@ jobs:
       # and the job removes them itself in its final step. A bare `mktemp -d`
       # has neither bound: this step and its twin in idle-policy-e2e.yml wrote a
       # ~299 MB kernel+rootfs+initramfs trio into /tmp on every nightly run and
-      # never removed it, which once filled a long-lived runner's
-      # root disk. Keep both bounds - they fail independently.
+      # never removed it, which is what filled the self-hosted runner's root
+      # disk. Keep both bounds - they fail independently.
       - name: Fetch guest images
         id: images
         run: |
@@ -80,7 +80,7 @@ jobs:
 
       # The general daemon e2e stands up an isolated daemon (own bridge/subnet/
       # CID/data-dir/high port) and boots real VMs against it - safe alongside
-      # any other daemon on the same host. It also installs Docker in a
+      # the production daemon on this host. It also installs Docker in a
       # disposable guest and proves bridge/NAT, cgroup BPF, seccomp, and an
       # actual container process against the published kernel. musl-gcc links
       # the embedded agent.
