@@ -493,8 +493,10 @@ impl<B: VmmBackend> HuskerCore<B> {
     }
 
     /// Connect to a just-restored fork's agent and apply its new network identity.
-    /// A failure logs the fork's serial console tail first: rollback deletes the
-    /// fork, and with it the only record of what the guest did after restore.
+    /// A failure logs what is known about the fork first: rollback deletes it,
+    /// and with it the only record of what happened after restore. The serial
+    /// tail shows the guest's side; the VMM state and its own log show whether
+    /// the VMM process was still there to accept a vsock connection at all.
     #[cfg(feature = "linux-net")]
     async fn reconfigure_fork_network(
         &self,
@@ -508,10 +510,14 @@ impl<B: VmmBackend> HuskerCore<B> {
             .await;
         if let Err(error) = &result {
             let serial = self.runtime_dir.join(self.vmm.serial_log_file(fork_id));
+            let vmm_log = self.runtime_dir.join(format!("{fork_id}.boot.log"));
+            let vmm_state = describe_vmm_state(self.vmm.vm_info(fork_id).await);
             warn!(
                 fork = %fork_name,
                 %error,
+                vmm_state,
                 serial_tail = crate::tail_last_lines(&serial, 40).as_deref().unwrap_or("(empty)"),
+                vmm_log_tail = crate::tail_last_lines(&vmm_log, 40).as_deref().unwrap_or("(empty)"),
                 "fork guest re-home failed"
             );
         }
@@ -734,9 +740,50 @@ fn explain_fork_refusal(message: &str, vm_name: &str, kernel_path: &str) -> Stri
     )
 }
 
+/// Name a fork's VMM state for a failure log. A VMM process that has exited
+/// cannot accept a vsock connection, which is a different fault from a guest
+/// agent that is not listening yet, and both surface as a refused connect.
+#[cfg(any(feature = "linux-net", test))]
+fn describe_vmm_state(info: Result<husker_vmm::VmInfo, husker_vmm::VmmError>) -> String {
+    match info {
+        Ok(info) => match info.pid {
+            Some(pid) => format!("{} (pid {pid})", info.state),
+            None => format!("{} (no VMM process)", info.state),
+        },
+        Err(error) => format!("unknown: {error}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vm_info(state: husker_vmm::VmState, pid: Option<u32>) -> husker_vmm::VmInfo {
+        husker_vmm::VmInfo {
+            id: Uuid::nil(),
+            name: "fork".into(),
+            state,
+            pid,
+            vcpu_count: 1,
+            mem_size_mib: 256,
+            vsock_cid: 3,
+        }
+    }
+
+    #[test]
+    fn vmm_state_distinguishes_a_live_vmm_from_an_exited_one() {
+        let live = describe_vmm_state(Ok(vm_info(husker_vmm::VmState::Running, Some(4242))));
+        assert!(live.contains("4242"), "{live}");
+        let exited = describe_vmm_state(Ok(vm_info(husker_vmm::VmState::Stopped, None)));
+        assert!(exited.contains("no VMM process"), "{exited}");
+        assert_ne!(
+            describe_vmm_state(Ok(vm_info(husker_vmm::VmState::Running, None))),
+            exited,
+            "the state itself must be in the description"
+        );
+        let unknown = describe_vmm_state(Err(husker_vmm::VmmError::VmNotFound(Uuid::nil())));
+        assert!(unknown.starts_with("unknown: "), "{unknown}");
+    }
 
     #[test]
     fn vmgenid_refusal_names_the_kernel_and_the_fix() {
