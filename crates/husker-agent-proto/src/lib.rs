@@ -468,14 +468,14 @@ pub struct ShellExitResponse {
 ///
 /// Wire format: 4-byte big-endian length prefix followed by JSON bytes.
 pub fn encode_message<T: Serialize>(msg: &T) -> Result<Vec<u8>, ProtocolError> {
-    let json = serde_json::to_vec(msg)?;
-    if json.len() > MAX_MESSAGE_SIZE {
-        return Err(ProtocolError::MessageTooLarge { size: json.len() });
+    let mut buf = Vec::with_capacity(256);
+    buf.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut buf, msg)?;
+    let payload_len = buf.len() - 4;
+    if payload_len > MAX_MESSAGE_SIZE {
+        return Err(ProtocolError::MessageTooLarge { size: payload_len });
     }
-    let len = (json.len() as u32).to_be_bytes();
-    let mut buf = Vec::with_capacity(4 + json.len());
-    buf.extend_from_slice(&len);
-    buf.extend_from_slice(&json);
+    buf[..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
     Ok(buf)
 }
 
@@ -640,12 +640,135 @@ where
     let mut remaining = len;
     while remaining > 0 {
         let this_chunk = remaining.min(PAYLOAD_READ_CHUNK);
-        let start = payload.len();
-        payload.resize(start + this_chunk, 0);
-        stream.read_exact(&mut payload[start..]).await?;
+        payload.reserve(this_chunk);
+        let target = payload.len() + this_chunk;
+        while payload.len() < target {
+            let need = (target - payload.len()) as u64;
+            let n = stream.take(need).read_buf(&mut payload).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "early eof",
+                ));
+            }
+        }
         remaining -= this_chunk;
     }
     Ok(payload)
+}
+
+/// Cancellation-safe incremental reader for length-prefixed JSON frames.
+///
+/// Unlike [`read_message`], which keeps partial frame state on its future's
+/// stack and desynchronizes the byte stream if cancelled inside `tokio::select!`,
+/// `FrameReader` preserves partial header and payload bytes across dropped
+/// futures so concurrent `select!` loops remain frame-aligned.
+#[derive(Debug, Default)]
+pub struct FrameReader {
+    len_buf: [u8; 4],
+    len_read: usize,
+    /// `(declared_len, payload_deadline)` once the 4-byte length prefix is read.
+    in_flight: Option<(usize, tokio::time::Instant)>,
+    payload: Vec<u8>,
+}
+
+impl FrameReader {
+    /// Create a new frame reader with empty internal state.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset(&mut self) {
+        self.len_read = 0;
+        self.in_flight = None;
+        self.payload.clear();
+    }
+
+    /// Read the next length-prefixed JSON message using [`default_read_timeout`].
+    pub async fn read_message<T, S>(&mut self, stream: &mut S) -> Result<Option<T>, ProtocolError>
+    where
+        T: for<'de> Deserialize<'de>,
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        self.read_message_with_timeout(stream, default_read_timeout())
+            .await
+    }
+
+    /// Cancellation-safe variant of [`read_message_with_timeout`].
+    pub async fn read_message_with_timeout<T, S>(
+        &mut self,
+        stream: &mut S,
+        payload_timeout: Duration,
+    ) -> Result<Option<T>, ProtocolError>
+    where
+        T: for<'de> Deserialize<'de>,
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        while self.in_flight.is_none() {
+            let n = stream.read(&mut self.len_buf[self.len_read..]).await?;
+            if n == 0 {
+                if self.len_read == 0 {
+                    return Ok(None);
+                }
+                self.reset();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated length prefix",
+                )
+                .into());
+            }
+            self.len_read += n;
+            if self.len_read == 4 {
+                let len = u32::from_be_bytes(self.len_buf) as usize;
+                if len > MAX_MESSAGE_SIZE {
+                    self.reset();
+                    return Err(ProtocolError::MessageTooLarge { size: len });
+                }
+                self.in_flight = Some((len, tokio::time::Instant::now() + payload_timeout));
+                self.payload.clear();
+            }
+        }
+
+        let (len, deadline) = self.in_flight.expect("in_flight set above");
+        let read_result = tokio::time::timeout_at(deadline, async {
+            while self.payload.len() < len {
+                let remaining = len - self.payload.len();
+                let this_chunk = remaining.min(PAYLOAD_READ_CHUNK);
+                self.payload.reserve(this_chunk);
+                let n = stream
+                    .take(this_chunk as u64)
+                    .read_buf(&mut self.payload)
+                    .await?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated frame payload",
+                    ));
+                }
+            }
+            Ok(())
+        })
+        .await;
+
+        match read_result {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                self.reset();
+                return Err(e.into());
+            }
+            Err(_) => {
+                self.reset();
+                return Err(ProtocolError::ReadTimeout {
+                    declared: len,
+                    timeout_secs: payload_timeout.as_secs(),
+                });
+            }
+        }
+
+        let parsed = serde_json::from_slice(&self.payload);
+        self.reset();
+        Ok(Some(parsed?))
+    }
 }
 
 /// Write a single length-prefixed JSON message to an async stream.
@@ -654,13 +777,8 @@ where
     T: Serialize,
     S: tokio::io::AsyncWrite + Unpin,
 {
-    let json = serde_json::to_vec(msg)?;
-    if json.len() > MAX_MESSAGE_SIZE {
-        return Err(ProtocolError::MessageTooLarge { size: json.len() });
-    }
-    let len = (json.len() as u32).to_be_bytes();
-    stream.write_all(&len).await?;
-    stream.write_all(&json).await?;
+    let frame = encode_message(msg)?;
+    stream.write_all(&frame).await?;
     stream.flush().await?;
     Ok(())
 }
@@ -680,79 +798,16 @@ pub enum ProtocolError {
 // --- Base64 encoding/decoding ---
 // Both the guest agent and host-side client need base64 for file transfer.
 
-const B64_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 pub fn base64_encode(data: &[u8]) -> String {
-    let mut output = Vec::with_capacity(data.len().div_ceil(3) * 4);
-    let mut i = 0;
-
-    while i + 2 < data.len() {
-        output.push(B64_CHARS[(data[i] >> 2) as usize]);
-        output.push(B64_CHARS[(((data[i] & 0x03) << 4) | (data[i + 1] >> 4)) as usize]);
-        output.push(B64_CHARS[(((data[i + 1] & 0x0f) << 2) | (data[i + 2] >> 6)) as usize]);
-        output.push(B64_CHARS[(data[i + 2] & 0x3f) as usize]);
-        i += 3;
-    }
-
-    let remaining = data.len() - i;
-    match remaining {
-        1 => {
-            output.push(B64_CHARS[(data[i] >> 2) as usize]);
-            output.push(B64_CHARS[((data[i] & 0x03) << 4) as usize]);
-            output.push(b'=');
-            output.push(b'=');
-        }
-        2 => {
-            output.push(B64_CHARS[(data[i] >> 2) as usize]);
-            output.push(B64_CHARS[(((data[i] & 0x03) << 4) | (data[i + 1] >> 4)) as usize]);
-            output.push(B64_CHARS[((data[i + 1] & 0x0f) << 2) as usize]);
-            output.push(b'=');
-        }
-        _ => {}
-    }
-
-    // B64_CHARS only contains ASCII bytes, so this is always valid UTF-8
-    String::from_utf8(output).expect("base64 output is always valid UTF-8")
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(data)
 }
 
 pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
-    let input = input.as_bytes();
-    let mut output = Vec::with_capacity(input.len() * 3 / 4);
-
-    let decode_char = |c: u8| -> Result<u8, String> {
-        match c {
-            b'A'..=b'Z' => Ok(c - b'A'),
-            b'a'..=b'z' => Ok(c - b'a' + 26),
-            b'0'..=b'9' => Ok(c - b'0' + 52),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            b'=' => Ok(0),
-            _ => Err(format!("invalid base64 character: {c}")),
-        }
-    };
-
-    let mut i = 0;
-    while i < input.len() {
-        if i + 4 > input.len() {
-            return Err("invalid base64 length".into());
-        }
-        let a = decode_char(input[i])?;
-        let b = decode_char(input[i + 1])?;
-        let c = decode_char(input[i + 2])?;
-        let d = decode_char(input[i + 3])?;
-
-        output.push((a << 2) | (b >> 4));
-        if input[i + 2] != b'=' {
-            output.push((b << 4) | (c >> 2));
-        }
-        if input[i + 3] != b'=' {
-            output.push((c << 6) | d);
-        }
-
-        i += 4;
-    }
-
-    Ok(output)
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(input)
+        .map_err(|e| format!("invalid base64: {e}"))
 }
 
 #[cfg(test)]
@@ -1599,6 +1654,161 @@ mod tests {
             default_read_timeout(),
             Duration::from_secs(DEFAULT_READ_TIMEOUT_SECS)
         );
+    }
+
+    #[tokio::test]
+    async fn frame_reader_survives_mid_header_and_mid_payload_cancellation() {
+        let (mut writer, mut reader) = tokio::io::duplex(256);
+        let msg1 = AgentRequest::Exec(ExecRequest {
+            command: "echo".into(),
+            args: vec!["hello-world".into()],
+            working_dir: None,
+            env: vec![],
+            timeout_secs: None,
+        });
+        let msg2 = AgentRequest::Ping;
+        let frame1 = encode_message(&msg1).unwrap();
+        let frame2 = encode_message(&msg2).unwrap();
+
+        let mut framer = FrameReader::new();
+
+        // Deliver only 2 of the 4 header bytes, cancel mid-header.
+        writer.write_all(&frame1[..2]).await.unwrap();
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(20),
+            framer
+                .read_message_with_timeout::<AgentRequest, _>(&mut reader, Duration::from_secs(1)),
+        )
+        .await;
+        assert!(cancelled.is_err(), "future should be cancelled mid-header");
+
+        // Deliver rest of header + partial payload, cancel mid-payload.
+        writer.write_all(&frame1[2..10]).await.unwrap();
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(20),
+            framer
+                .read_message_with_timeout::<AgentRequest, _>(&mut reader, Duration::from_secs(1)),
+        )
+        .await;
+        assert!(cancelled.is_err(), "future should be cancelled mid-payload");
+
+        // Deliver remainder of frame1 + full frame2.
+        writer.write_all(&frame1[10..]).await.unwrap();
+        writer.write_all(&frame2).await.unwrap();
+        drop(writer);
+
+        let decoded1: AgentRequest = framer
+            .read_message_with_timeout(&mut reader, Duration::from_secs(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(decoded1, AgentRequest::Exec(e) if e.command == "echo"));
+
+        let decoded2: AgentRequest = framer.read_message(&mut reader).await.unwrap().unwrap();
+        assert!(matches!(decoded2, AgentRequest::Ping));
+
+        // Clean EOF returns None.
+        let eof: Option<AgentRequest> = framer.read_message(&mut reader).await.unwrap();
+        assert!(eof.is_none());
+    }
+
+    #[tokio::test]
+    async fn frame_reader_resets_state_after_malformed_json_and_accepts_max_boundary() {
+        // Malformed JSON resets internal state so a subsequent valid frame decodes cleanly.
+        let (mut writer, mut reader) = tokio::io::duplex(256);
+        let bad = b"not-json";
+        writer
+            .write_all(&(bad.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        writer.write_all(bad).await.unwrap();
+        writer
+            .write_all(&encode_message(&AgentRequest::Ping).unwrap())
+            .await
+            .unwrap();
+        drop(writer);
+
+        let mut framer = FrameReader::new();
+        assert!(matches!(
+            framer
+                .read_message_with_timeout::<AgentRequest, _>(&mut reader, Duration::from_secs(1))
+                .await,
+            Err(ProtocolError::Json(_))
+        ));
+        let next: AgentRequest = framer.read_message(&mut reader).await.unwrap().unwrap();
+        assert!(matches!(next, AgentRequest::Ping));
+
+        // Exact MAX_MESSAGE_SIZE header is accepted (times out waiting for payload, not MessageTooLarge).
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer
+            .write_all(&(MAX_MESSAGE_SIZE as u32).to_be_bytes())
+            .await
+            .unwrap();
+        let mut framer = FrameReader::new();
+        let err = framer
+            .read_message_with_timeout::<AgentRequest, _>(&mut reader, Duration::from_millis(50))
+            .await
+            .expect_err("missing payload must time out");
+        assert!(matches!(
+            err,
+            ProtocolError::ReadTimeout { declared, .. } if declared == MAX_MESSAGE_SIZE
+        ));
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn frame_reader_rejects_oversize_truncated_and_timeout() {
+        // Oversize length prefix.
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer
+            .write_all(&((MAX_MESSAGE_SIZE as u32) + 1).to_be_bytes())
+            .await
+            .unwrap();
+        let mut framer = FrameReader::new();
+        let err = framer
+            .read_message_with_timeout::<AgentRequest, _>(&mut reader, Duration::from_millis(100))
+            .await
+            .expect_err("oversize prefix must fail");
+        assert!(
+            matches!(err, ProtocolError::MessageTooLarge { size } if size == MAX_MESSAGE_SIZE + 1)
+        );
+
+        // Truncated header -> UnexpectedEof error (not None).
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(&[0, 0]).await.unwrap();
+        drop(writer);
+        let mut framer = FrameReader::new();
+        let err = framer
+            .read_message_with_timeout::<AgentRequest, _>(&mut reader, Duration::from_millis(100))
+            .await
+            .expect_err("truncated header must error");
+        assert!(matches!(err, ProtocolError::Io(_)));
+
+        // Truncated payload -> UnexpectedEof error.
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(&10u32.to_be_bytes()).await.unwrap();
+        writer.write_all(b"1234").await.unwrap();
+        drop(writer);
+        let mut framer = FrameReader::new();
+        let err = framer
+            .read_message_with_timeout::<AgentRequest, _>(&mut reader, Duration::from_millis(100))
+            .await
+            .expect_err("truncated payload must error");
+        assert!(matches!(err, ProtocolError::Io(_)));
+
+        // Payload timeout.
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(&10u32.to_be_bytes()).await.unwrap();
+        let mut framer = FrameReader::new();
+        let err = framer
+            .read_message_with_timeout::<AgentRequest, _>(&mut reader, Duration::from_millis(50))
+            .await
+            .expect_err("stalled payload must time out");
+        assert!(matches!(
+            err,
+            ProtocolError::ReadTimeout { declared: 10, .. }
+        ));
+        drop(writer);
     }
 
     proptest! {

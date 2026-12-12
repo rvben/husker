@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result};
 use std::os::unix::fs::PermissionsExt;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Pause after an accept error other than "no connection pending", so a
 /// connection accept cannot take does not turn the loop into a busy spin.
@@ -14,7 +14,11 @@ const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_mill
 /// Builds its own Tokio runtime (the supervisor itself stays a minimal sync
 /// PID 1 with no async runtime).
 pub fn run_agent() -> Result<()> {
-    let runtime = tokio::runtime::Runtime::new().context("building Tokio runtime")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(16)
+        .build()
+        .context("building Tokio runtime")?;
     runtime.block_on(serve())
 }
 
@@ -127,7 +131,7 @@ async fn listen_vsock(limits: crate::AgentLimits) -> Result<()> {
             warn!("rejecting non-host vsock peer CID {}", addr.cid());
             continue;
         }
-        info!("vsock connection from CID {}", addr.cid());
+        debug!("vsock connection from CID {}", addr.cid());
         serve_connection(stream, limits, power.clone());
     }
 }
@@ -227,7 +231,7 @@ async fn listen_vsock(limits: crate::AgentLimits) -> Result<()> {
                     continue;
                 }
             };
-        info!("vsock connection accepted");
+        debug!("vsock connection accepted");
         serve_connection(stream, limits, power.clone());
     }
 }

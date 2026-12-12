@@ -284,17 +284,22 @@ mod apply {
     /// register a moment after its module loads, so the name may not resolve on
     /// the first try.
     fn interface_index_wait(name: &str) -> io::Result<u32> {
-        let mut last = io::Error::other("interface never appeared");
-        for _ in 0..40 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut backoff = std::time::Duration::from_millis(2);
+        loop {
             match interface_index(name) {
                 Ok(idx) => return Ok(idx),
                 Err(e) => {
-                    last = e;
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return Err(e);
+                    }
+                    let sleep = backoff.min(deadline - now);
+                    std::thread::sleep(sleep);
+                    backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
                 }
             }
         }
-        Err(last)
     }
 
     /// Open a `NETLINK_ROUTE` socket as an owned fd (closed on drop).

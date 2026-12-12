@@ -28,12 +28,13 @@ use std::sync::OnceLock;
 use anyhow::Result;
 use husker_agent_proto::{
     AgentErrorCode, AgentRequest, AgentResponse, ErrorResponse, ExecRequest, ExecResponse,
-    ExecStreamData, ExecStreamExit, GuestInfoResponse, GuestPowerAction, MAX_EXEC_STREAM_BYTES,
-    OCI_CONFIG_PATH, OciRuntimeConfig, ProtocolError, ReadFileResponse, ReconfigureNetworkRequest,
-    ReconfigureNetworkResponse, ShellDataResponse, ShellExitResponse, ShellStartRequest,
-    WriteFileResponse, base64_decode, base64_encode, read_message, write_message,
+    ExecStreamData, ExecStreamExit, FrameReader, GuestInfoResponse, GuestPowerAction,
+    MAX_EXEC_STREAM_BYTES, OCI_CONFIG_PATH, OciRuntimeConfig, ProtocolError, ReadFileResponse,
+    ReconfigureNetworkRequest, ReconfigureNetworkResponse, ShellDataResponse, ShellExitResponse,
+    ShellStartRequest, WriteFileResponse, base64_decode, base64_encode, read_message,
+    write_message,
 };
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::warn;
 
 /// The per-request ceilings the agent enforces: how long an exec may run when
@@ -188,7 +189,14 @@ where
                 return handle_shell(&mut stream, req).await;
             }
             AgentRequest::Shutdown { power: requested } => {
-                let planned = power.prepare(requested);
+                // `prepare` flushes dirty pages via `sync(2)`; offload it so
+                // the single-threaded agent runtime can keep serving other
+                // connections while the flush runs.
+                let power_for_prepare = std::sync::Arc::clone(&power);
+                let planned =
+                    tokio::task::spawn_blocking(move || power_for_prepare.prepare(requested))
+                        .await
+                        .unwrap_or(GuestPowerAction::Flush);
                 write_message(&mut stream, &AgentResponse::ShuttingDown { power: planned }).await?;
                 if planned == GuestPowerAction::Flush {
                     continue;
@@ -199,7 +207,8 @@ where
                 // inside a transport the VM takes down with it, so wait for
                 // the host's EOF, bounded for a host that never closes.
                 await_host_release(&mut stream).await;
-                power.apply(planned);
+                let power_for_apply = std::sync::Arc::clone(&power);
+                let _ = tokio::task::spawn_blocking(move || power_for_apply.apply(planned)).await;
                 return Ok(());
             }
             other => {
@@ -291,8 +300,8 @@ where
     let mut drain_deadline = None;
     let timeout_sleep = tokio::time::sleep(timeout);
     tokio::pin!(timeout_sleep);
-    let mut stdout_buf = [0u8; 8192];
-    let mut stderr_buf = [0u8; 8192];
+    let mut stdout_buf = [0u8; 32768];
+    let mut stderr_buf = [0u8; 32768];
 
     loop {
         if exit_code.is_some() && !stdout_open && !stderr_open {
@@ -472,7 +481,8 @@ where
 
     write_message(stream, &AgentResponse::ShellStarted).await?;
 
-    let mut pty_buf = vec![0u8; 4096];
+    let mut pty_buf = vec![0u8; 16384];
+    let mut frame_reader = FrameReader::new();
 
     loop {
         tokio::select! {
@@ -493,7 +503,7 @@ where
                     }
                 }
             }
-            msg = read_message::<AgentRequest, _>(stream) => {
+            msg = frame_reader.read_message::<AgentRequest, _>(stream) => {
                 match msg {
                     Ok(Some(AgentRequest::ShellData(req))) => {
                         if let Ok(data) = base64_decode(&req.data) {
@@ -652,7 +662,7 @@ where
 {
     use std::sync::atomic::Ordering;
     tokio::spawn(async move {
-        let mut chunk = [0u8; 8192];
+        let mut chunk = [0u8; 32768];
         loop {
             match reader.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
@@ -709,7 +719,9 @@ async fn run_exec_with_capture(
     // hit the per-stream cap so the caller can tell partial output apart from
     // complete output.
     let finalize = |buf: &Arc<Mutex<Vec<u8>>>, truncated: &Arc<AtomicBool>| {
-        let mut s = String::from_utf8_lossy(&buf.lock().expect("exec mutex")).into_owned();
+        let raw = std::mem::take(&mut *buf.lock().expect("exec mutex"));
+        let mut s = String::from_utf8(raw)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
         if truncated.load(std::sync::atomic::Ordering::Relaxed) {
             if !s.is_empty() && !s.ends_with('\n') {
                 s.push('\n');
@@ -1040,146 +1052,122 @@ async fn handle_request_with_sessions(
         }
 
         AgentRequest::ReadFile(req) => {
-            let open = tokio::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&req.path)
-                .await;
-            match open {
-                Ok(mut file) => {
-                    // Reported whatever slice is returned, so a chunking host
-                    // knows when it has the whole file and can tell whether the
-                    // file changed between its requests. Taken before the read
-                    // so both describe the same file the bytes come from.
-                    let (total_size, modified_nanos) = match file.metadata().await {
-                        Ok(m) => {
-                            let modified = m
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-                            (m.len(), modified)
-                        }
-                        Err(e) => {
-                            return AgentResponse::Error(ErrorResponse::new(format!(
-                                "read failed: {e}"
-                            )));
-                        }
-                    };
-                    let max = limits.max_read_bytes;
-                    // A request for more than the ceiling is clamped rather
-                    // than refused: the host discovers the real size from
-                    // total_size and comes back for the rest. Only an
-                    // unranged read of an oversized file still errors, since
-                    // such a caller has no way to ask for the remainder.
-                    //
-                    // An omitted `len` means "to the ceiling", so a request
-                    // that carries an offset is ranged whether or not it also
-                    // carries a length: its caller has already shown it can
-                    // ask for the remainder.
-                    let want = req.len.unwrap_or(max).min(max);
-                    let ranged = req.len.is_some() || req.offset > 0;
-                    if req.offset > 0
-                        && let Err(e) = file.seek(std::io::SeekFrom::Start(req.offset)).await
-                    {
-                        return AgentResponse::Error(ErrorResponse::new(format!(
-                            "read failed: seeking to {}: {e}",
-                            req.offset
-                        )));
-                    }
-                    // One byte past the allowance distinguishes "filled the
-                    // window" from "hit the ceiling" for the unranged case.
-                    let mut limited = file.take(want + 1);
-                    let mut data = Vec::new();
-                    match limited.read_to_end(&mut data).await {
-                        Ok(_) => {
-                            if data.len() as u64 > want {
-                                if !ranged {
-                                    return AgentResponse::Error(ErrorResponse::new(format!(
-                                        "read failed: file exceeds max read size of {max} bytes"
-                                    )));
-                                }
-                                data.truncate(want as usize);
-                            }
-                            let size = data.len() as u64;
-                            let encoded = base64_encode(&data);
-                            AgentResponse::ReadFile(ReadFileResponse {
-                                data: encoded,
-                                size,
-                                total_size: Some(total_size),
-                                modified_nanos,
-                            })
-                        }
-                        Err(e) => {
-                            AgentResponse::Error(ErrorResponse::new(format!("read failed: {e}")))
-                        }
-                    }
+            let max = limits.max_read_bytes;
+            // A request for more than the ceiling is clamped rather than
+            // refused: the host discovers the real size from total_size and
+            // comes back for the rest. Only an unranged read of an oversized
+            // file still errors, since such a caller has no way to ask for the
+            // remainder.
+            //
+            // An omitted `len` means "to the ceiling", so a request that
+            // carries an offset is ranged whether or not it also carries a
+            // length: its caller has already shown it can ask for the
+            // remainder.
+            let want = req.len.unwrap_or(max).min(max);
+            let ranged = req.len.is_some() || req.offset > 0;
+            let path = req.path;
+            let offset = req.offset;
+            match tokio::task::spawn_blocking(move || -> Result<ReadFileResponse, String> {
+                use std::io::{Read, Seek};
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&path)
+                    .map_err(|e| format!("read failed: {e}"))?;
+                // Reported whatever slice is returned, so a chunking host knows
+                // when it has the whole file and can tell whether the file
+                // changed between its requests. Taken before the read so both
+                // describe the same file the bytes come from.
+                let meta = file.metadata().map_err(|e| format!("read failed: {e}"))?;
+                let total_size = meta.len();
+                let modified_nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+                if offset > 0 {
+                    file.seek(std::io::SeekFrom::Start(offset))
+                        .map_err(|e| format!("read failed: seeking to {offset}: {e}"))?;
                 }
+                // One byte past the allowance distinguishes "filled the window"
+                // from "hit the ceiling" for the unranged case.
+                let expected_cap = total_size
+                    .saturating_sub(offset)
+                    .min(want.saturating_add(1))
+                    .min(16 * 1024 * 1024) as usize;
+                let mut data = Vec::with_capacity(expected_cap);
+                let mut limited = file.take(want.saturating_add(1));
+                limited
+                    .read_to_end(&mut data)
+                    .map_err(|e| format!("read failed: {e}"))?;
+                if data.len() as u64 > want {
+                    if !ranged {
+                        return Err(format!(
+                            "read failed: file exceeds max read size of {max} bytes"
+                        ));
+                    }
+                    data.truncate(want as usize);
+                }
+                let size = data.len() as u64;
+                let encoded = base64_encode(&data);
+                Ok(ReadFileResponse {
+                    data: encoded,
+                    size,
+                    total_size: Some(total_size),
+                    modified_nanos,
+                })
+            })
+            .await
+            {
+                Ok(Ok(resp)) => AgentResponse::ReadFile(resp),
+                Ok(Err(msg)) => AgentResponse::Error(ErrorResponse::new(msg)),
                 Err(e) => AgentResponse::Error(ErrorResponse::new(format!("read failed: {e}"))),
             }
         }
 
         AgentRequest::WriteFile(req) => {
-            let data = match base64_decode(&req.data) {
-                Ok(d) => d,
-                Err(e) => {
-                    return AgentResponse::Error(ErrorResponse::new(format!(
-                        "base64 decode failed: {e}"
-                    )));
+            let path = req.path;
+            let append = req.append;
+            let mode = req.mode;
+            let encoded = req.data;
+            match tokio::task::spawn_blocking(move || -> Result<WriteFileResponse, String> {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let data =
+                    base64_decode(&encoded).map_err(|e| format!("base64 decode failed: {e}"))?;
+                let len = data.len() as u64;
+                // `append` lets the host send a large file as a sequence of
+                // chunks: the first chunk truncates (append = false, the
+                // pre-chunking default), later chunks open for append so they
+                // add to what is already on disk instead of replacing it.
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(!append)
+                    .append(append)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&path)
+                    .map_err(|e| format!("write failed: {e}"))?;
+                file.write_all(&data)
+                    .map_err(|e| format!("write failed: {e}"))?;
+                #[cfg(unix)]
+                if let Some(mode) = mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    // Set the mode on the open fd (fchmod), not by
+                    // re-resolving the path, and surface a failure to the
+                    // caller instead of warning: a silently dropped mode (e.g.
+                    // on an executable userdata script) would otherwise be
+                    // reported as a successful write.
+                    file.set_permissions(std::fs::Permissions::from_mode(mode))
+                        .map_err(|e| format!("set mode on {path} failed: {e}"))?;
                 }
-            };
-            let len = data.len() as u64;
-            // `append` lets the host send a large file as a sequence of
-            // chunks: the first chunk truncates (append = false, the
-            // pre-chunking default), later chunks open for append so they add
-            // to what is already on disk instead of replacing it.
-            let open = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(!req.append)
-                .append(req.append)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&req.path)
-                .await;
-            match open {
-                Ok(mut file) => match file.write_all(&data).await {
-                    Ok(()) => {
-                        // Flush before responding. tokio::fs::File dispatches the
-                        // write to a background thread, so write_all can return
-                        // before the bytes reach the OS, and dropping the file does
-                        // not complete that write. Without the flush the response
-                        // claims durability the data does not yet have, so a chunked
-                        // append or a read-back can race ahead of bytes that never
-                        // landed.
-                        if let Err(e) = file.flush().await {
-                            return AgentResponse::Error(ErrorResponse::new(format!(
-                                "write failed: {e}"
-                            )));
-                        }
-                        #[cfg(unix)]
-                        if let Some(mode) = req.mode {
-                            use std::os::unix::fs::PermissionsExt;
-                            // Set the mode on the open fd (fchmod), not by
-                            // re-resolving the path, and surface a failure to the
-                            // caller instead of warning: a silently dropped mode
-                            // (e.g. on an executable userdata script) would
-                            // otherwise be reported as a successful write.
-                            if let Err(e) = file
-                                .set_permissions(std::fs::Permissions::from_mode(mode))
-                                .await
-                            {
-                                return AgentResponse::Error(ErrorResponse::new(format!(
-                                    "set mode on {} failed: {e}",
-                                    req.path
-                                )));
-                            }
-                        }
-                        AgentResponse::WriteFile(WriteFileResponse { bytes_written: len })
-                    }
-                    Err(e) => {
-                        AgentResponse::Error(ErrorResponse::new(format!("write failed: {e}")))
-                    }
-                },
+                Ok(WriteFileResponse { bytes_written: len })
+            })
+            .await
+            {
+                Ok(Ok(resp)) => AgentResponse::WriteFile(resp),
+                Ok(Err(msg)) => AgentResponse::Error(ErrorResponse::new(msg)),
                 Err(e) => AgentResponse::Error(ErrorResponse::new(format!("write failed: {e}"))),
             }
         }

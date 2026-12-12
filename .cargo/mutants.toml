@@ -12,26 +12,20 @@ features = ["serde_json/preserve_order"]
 # excluded by name without also excluding the size guard in
 # `read_message_with_timeout`, which IS tested.
 exclude_re = [
-    # base64 combines NON-overlapping bit fields, e.g. `(x & 0x03) << 4` sets
-    # bits 4-5 while `y >> 4` sets bits 0-3, so bitwise-OR and XOR are identical
-    # here. These `| -> ^` mutants are equivalent and cannot be killed. (The
-    # `& -> ^` mutants on the same lines DO differ and are caught by round trip.)
-    'replace \| with \^ in base64_encode',
-    'replace \| with \^ in base64_decode',
-
     # The 16 MiB cap is a DoS guard; whether a message of *exactly* MAX bytes is
     # accepted or rejected is a don't-care (both are safe). The strictly-greater
     # path is covered by `encode_and_write_reject_payload_larger_than_max`.
     'replace > with >= in encode_message',
     'replace > with >= in write_message',
+    'replace > with >= in FrameReader::read_message_with_timeout',
 
     # Loop-counter mutations that turn a bounded loop into a non-terminating one
     # are only observable as a wall-clock timeout, which is non-deterministic in
     # CI. Correct termination for valid inputs is covered by the round-trip and
     # chunked-read tests.
     'replace > with >= in read_exact_chunked', # `while remaining > 0`
-    'replace \+= with \*= in base64_encode',   # `i += 3`
-    'replace \+= with \*= in base64_decode',   # `i += 4`
+    'replace \+= with \*= in FrameReader::read_message_with_timeout', # `self.len_read += n`
+    'replace \+ with \* in FrameReader::read_message_with_timeout', # `Instant::now() + payload_timeout`
 
     # These call sites combine disjoint constant Unix flags (O_RDONLY is zero),
     # so OR and XOR are identical. The generic `open` helper is deliberately

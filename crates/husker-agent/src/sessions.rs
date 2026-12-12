@@ -509,12 +509,17 @@ impl SessionStore {
             file.metadata().await?.len() <= MAX_LOG_BYTES,
             unclassified("session log exceeds limit")
         );
+        #[derive(serde::Deserialize)]
+        struct SequenceHeader {
+            sequence: u64,
+        }
         let mut reader = BufReader::new(file.take(MAX_LOG_BYTES));
         let mut events = Vec::new();
         let mut has_more = false;
         let mut previous = 0;
+        let mut line = Vec::with_capacity(1024);
         loop {
-            let mut line = Vec::new();
+            line.clear();
             let n = (&mut reader)
                 .take(MAX_RECORD_BYTES)
                 .read_until(b'\n', &mut line)
@@ -527,19 +532,29 @@ impl SessionStore {
             if line.last() != Some(&b'\n') {
                 break;
             }
+            if previous < after {
+                // Skip full event decoding (including base64 payload strings) for
+                // events strictly at or before the caller's cursor while still
+                // enforcing monotonic sequence integrity.
+                let header: SequenceHeader = serde_json::from_slice(&line)?;
+                ensure!(
+                    header.sequence == previous + 1 && header.sequence <= MAX_EVENTS,
+                    unclassified("invalid session event sequence")
+                );
+                previous = header.sequence;
+                continue;
+            }
             let event: SessionEvent = serde_json::from_slice(&line)?;
             ensure!(
                 event.sequence == previous + 1 && event.sequence <= MAX_EVENTS,
                 unclassified("invalid session event sequence")
             );
             previous = event.sequence;
-            if event.sequence > after {
-                if events.len() == EVENT_PAGE_SIZE {
-                    has_more = true;
-                    break;
-                }
-                events.push(event);
+            if events.len() == EVENT_PAGE_SIZE {
+                has_more = true;
+                break;
             }
+            events.push(event);
         }
         let next_cursor = events.last().map_or(after, |e| e.sequence);
         Ok(SessionEventsResponse {
