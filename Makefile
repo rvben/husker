@@ -613,7 +613,7 @@ post-release:
 	else \
 		echo "==> local install already at $$want"; \
 	fi
-	@if [ -n "$(POST_RELEASE)" ]; then \
-		echo "==> post-release: $(POST_RELEASE)"; \
-		$(POST_RELEASE); \
-	fi
+ifneq ($(strip $(POST_RELEASE)),)
+	@printf '%s\n' '==> post-release'
+	$(POST_RELEASE)
+endif
