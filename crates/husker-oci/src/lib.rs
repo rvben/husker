@@ -149,20 +149,25 @@ const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 /// How much of an error body is read to look for the OCI error document.
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
-/// Bytes received from the registry for one image, charged as they arrive.
+/// Bytes received from the registry for one image, charged atomically as they arrive.
 struct PullBudget {
-    used: u64,
+    used: std::sync::atomic::AtomicU64,
     limit: u64,
 }
 
 impl PullBudget {
     fn new(limit: u64) -> Self {
-        Self { used: 0, limit }
+        Self {
+            used: std::sync::atomic::AtomicU64::new(0),
+            limit,
+        }
     }
 
-    fn charge(&mut self, bytes: u64) -> Result<(), OciError> {
-        self.used = self.used.saturating_add(bytes);
-        if self.used > self.limit {
+    fn charge(&self, bytes: u64) -> Result<(), OciError> {
+        let prev = self
+            .used
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        if prev.saturating_add(bytes) > self.limit {
             return Err(OciError::DownloadTooLarge { limit: self.limit });
         }
         Ok(())
@@ -249,8 +254,7 @@ pub async fn pull_image(
             limit: max_download_bytes,
         });
     }
-    let mut budget = PullBudget::new(max_download_bytes);
-
+    let budget = std::sync::Arc::new(PullBudget::new(max_download_bytes));
     let mut config_blob = Vec::new();
     download_blob(
         &client,
@@ -258,29 +262,58 @@ pub async fn pull_image(
         &manifest.config.digest,
         &token,
         &mut config_blob,
-        &mut budget,
+        &budget,
     )
     .await?;
     let config = parse_image_config(&config_blob)?;
 
     tokio::fs::create_dir_all(spool_dir).await?;
-    let mut layers = Vec::with_capacity(manifest.layers.len());
+    let layers: Vec<PathBuf> = (0..manifest.layers.len())
+        .map(|index| spool_dir.join(format!("layer-{index}")))
+        .collect();
+
+    // Download layers concurrently (up to 4 in flight) while sharing the
+    // atomic download budget and preserving manifest layer order.
+    const MAX_CONCURRENT_LAYER_PULLS: usize = 4;
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LAYER_PULLS));
+    let mut tasks = tokio::task::JoinSet::new();
     for (index, layer) in manifest.layers.iter().enumerate() {
-        // gzip and zstd layers are both flattened (codec detected by magic bytes
-        // in husker_oci::flatten); other codecs are rejected there. Spool files
-        // are named by position, never by the manifest's digest string, so a
-        // hostile manifest cannot choose a path. The path is recorded before
-        // the download so that a partial file is unwound with the rest.
-        let path = spool_dir.join(format!("layer-{index}"));
-        layers.push(path.clone());
-        if let Err(e) = spool_blob(&client, &r, &layer.digest, &token, &path, &mut budget).await {
-            for path in &layers {
-                // The pull error is the one to report; a spool file that
-                // cannot be removed changes nothing about it.
-                let _ = tokio::fs::remove_file(path).await;
+        let client = client.clone();
+        let r = r.clone();
+        let digest = layer.digest.clone();
+        let token = token.clone();
+        let path = layers[index].clone();
+        let budget = std::sync::Arc::clone(&budget);
+        let sem = std::sync::Arc::clone(&semaphore);
+        tasks.spawn(async move {
+            let _permit = sem
+                .acquire_owned()
+                .await
+                .map_err(|e| OciError::Http(format!("layer pull semaphore closed: {e}")))?;
+            spool_blob(&client, &r, &digest, &token, &path, &budget).await
+        });
+    }
+
+    let mut first_error: Option<OciError> = None;
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) if first_error.is_none() => {
+                first_error = Some(e);
+                tasks.abort_all();
             }
-            return Err(e);
+            Err(e) if !e.is_cancelled() && first_error.is_none() => {
+                first_error = Some(OciError::Http(format!("layer pull task failed: {e}")));
+                tasks.abort_all();
+            }
+            _ => {}
         }
+    }
+    if let Some(e) = first_error {
+        for path in &layers {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        return Err(e);
     }
 
     Ok(PulledImage { config, layers })
@@ -293,7 +326,7 @@ async fn spool_blob(
     digest: &str,
     token: &str,
     path: &Path,
-    budget: &mut PullBudget,
+    budget: &PullBudget,
 ) -> Result<(), OciError> {
     let mut file =
         tokio::io::BufWriter::with_capacity(1024 * 1024, tokio::fs::File::create(path).await?);
@@ -403,7 +436,7 @@ async fn download_blob<W: tokio::io::AsyncWrite + Unpin>(
     digest: &str,
     token: &str,
     sink: &mut W,
-    budget: &mut PullBudget,
+    budget: &PullBudget,
 ) -> Result<(), OciError> {
     let expected = expected_sha256(digest)?;
     let url = format!("{}/v2/{}/blobs/{digest}", r.registry_base(), r.repository);
@@ -674,7 +707,7 @@ mod tests {
 
     #[test]
     fn pull_budget_cuts_off_past_the_limit() {
-        let mut budget = PullBudget::new(100);
+        let budget = PullBudget::new(100);
         budget.charge(60).unwrap();
         budget.charge(40).unwrap();
         assert!(matches!(

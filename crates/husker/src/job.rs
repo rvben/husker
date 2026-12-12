@@ -20,8 +20,8 @@ use crate::guest_file::{GuestFile, read_guest_file_limited};
 use crate::vm_creation::PreparedVmCreationPlan;
 use crate::{
     SYNC_ARCHIVE_GUEST_PATH, SYNC_MANIFEST_GUEST_PATH, SYNC_OUTPUT_GUEST_PATH, SYNC_WORKDIR,
-    apply_dns_hosts, boot_diagnosis, build_sync_archive, collect_sync_paths, extract_archive_over,
-    wait_for_vm_ready, wrap_sync_command,
+    apply_dns_hosts, boot_diagnosis, build_sync_archive, extract_archive_over, wait_for_vm_ready,
+    wrap_sync_command,
 };
 
 /// Resolve the `(command, args)` to exec for a non-`--sync-cwd` job. An empty
@@ -218,10 +218,10 @@ where
     tokio::pin!(interrupt);
     let create = create_job_vm(&req);
     tokio::pin!(create);
-    tokio::select! {
+    let created_vm = tokio::select! {
         biased;
         result = &mut create => match result {
-            Ok(()) => (),
+            Ok(vm) => vm,
             Err(error) => return JobTermination::Failure(ApiFailure::from_error(&error)),
         },
         _ = &mut interrupt => {
@@ -230,9 +230,9 @@ where
             );
             return JobTermination::Exit(130);
         }
-    }
+    };
 
-    let execution = execute_created_job(&req);
+    let execution = execute_created_job(&req, created_vm);
     tokio::pin!(execution);
     let result = tokio::select! {
         result = &mut execution => result,
@@ -272,17 +272,22 @@ fn validate_request(req: &JobRequest<'_>) -> std::result::Result<(), ApiFailure>
     Ok(())
 }
 
-async fn create_job_vm(req: &JobRequest<'_>) -> Result<()> {
+async fn create_job_vm(req: &JobRequest<'_>) -> Result<Option<husker_api::VmResponse>> {
     let daemon = req.daemon;
     let name = req.name;
     let resp = req.creation.execute(daemon).await?;
     if !resp.status().is_success() {
         return Err(daemon.error(resp, &format!("VM '{name}'")).await.into());
     }
-    Ok(())
+    // Parse the created VM directly from the create/checkout response so
+    // `execute_created_job` can skip a redundant `GET /v1/vms/{name}` round-trip.
+    Ok(resp.json::<husker_api::VmResponse>().await.ok())
 }
 
-async fn execute_created_job(req: &JobRequest<'_>) -> Result<JobOutcome> {
+async fn execute_created_job(
+    req: &JobRequest<'_>,
+    created_vm: Option<husker_api::VmResponse>,
+) -> Result<JobOutcome> {
     let daemon = req.daemon;
     let output = req.output;
     let name = req.name;
@@ -290,6 +295,20 @@ async fn execute_created_job(req: &JobRequest<'_>) -> Result<JobOutcome> {
     if output == OutputFormat::Text {
         eprintln!("[job] vm {name} created, waiting for agent...");
     }
+
+    // Overlap `--sync-cwd` archive construction (git ls-files + tar + gzip)
+    // with VM boot readiness instead of waiting for the guest first.
+    let sync_archive_task = if req.sync_cwd {
+        let cwd = std::env::current_dir().context("resolving current directory for --sync-cwd")?;
+        if output == OutputFormat::Text {
+            eprintln!("[job] syncing working tree from {}", cwd.display());
+        }
+        let cwd_for_task = cwd.clone();
+        let handle = tokio::task::spawn_blocking(move || build_sync_archive(&cwd_for_task));
+        Some((cwd, handle))
+    } else {
+        None
+    };
 
     // Old-daemon warning: if the requested timeout exceeds the historical
     // 30-second exec default, check the daemon version. Daemons older than
@@ -318,8 +337,11 @@ async fn execute_created_job(req: &JobRequest<'_>) -> Result<JobOutcome> {
     }
 
     // 2. Boot-mode-aware readiness wait, the same wait `husker wait` performs.
-    let vm = daemon.vm(name).await?;
-    let timeout = husker_core::default_ready_timeout(vm.boot_mode);
+    let boot_mode = match created_vm {
+        Some(vm) => vm.boot_mode,
+        None => daemon.vm(name).await?.boot_mode,
+    };
+    let timeout = husker_core::default_ready_timeout(boot_mode);
     if !wait_for_vm_ready(daemon, name, timeout).await? {
         let diagnosis = boot_diagnosis(daemon, name).await;
         return Err(ApiFailure::with_kind(
@@ -343,45 +365,44 @@ async fn execute_created_job(req: &JobRequest<'_>) -> Result<JobOutcome> {
     // command's results are explicitly pulled back (--out / --write-back).
     let mut retrieve_paths: Vec<PathBuf> = Vec::new();
     let mut sync_cwd_dir: Option<PathBuf> = None;
-    let (exec_command, exec_args): (String, Vec<String>) = if req.sync_cwd {
-        let cwd = std::env::current_dir().context("resolving current directory for --sync-cwd")?;
-        if output == OutputFormat::Text {
-            eprintln!("[job] syncing working tree from {}", cwd.display());
-        }
-        let archive = build_sync_archive(&cwd)?;
-        // Say what is going up before it goes. A sync that swept in a directory
-        // nobody meant to send is only cheap to notice here, and it is invisible
-        // once the upload is under way.
-        if output == OutputFormat::Text {
-            eprintln!("[job] {}", archive.summary());
-        }
-        daemon
-            .write_file_bytes(name, SYNC_ARCHIVE_GUEST_PATH, &archive.bytes, None, None)
-            .await?;
-        // --write-back returns the synced files as the command left them
-        // (modifications only; new build artifacts are never pulled back).
-        if req.write_back {
-            retrieve_paths.extend(collect_sync_paths(&cwd)?);
-        }
-        // --out returns the named paths (files or dirs).
-        retrieve_paths.extend(req.out.iter().cloned());
-        retrieve_paths.sort();
-        retrieve_paths.dedup();
-        sync_cwd_dir = Some(cwd);
-        wrap_sync_command(
-            SYNC_ARCHIVE_GUEST_PATH,
-            SYNC_WORKDIR,
-            req.command,
-            SYNC_OUTPUT_GUEST_PATH,
-            SYNC_MANIFEST_GUEST_PATH,
-            &retrieve_paths,
-        )
-    } else {
-        // Non-sync: split the trailing command into (cmd, args). An empty
-        // command tells the guest agent to resolve the image's default
-        // entrypoint + cmd from the OCI config.
-        resolve_exec_command(req.command)
-    };
+    let (exec_command, exec_args): (String, Vec<String>) =
+        if let Some((cwd, handle)) = sync_archive_task {
+            let archive = handle
+                .await
+                .context("building --sync-cwd archive task failed")??;
+            // Say what is going up before it goes. A sync that swept in a directory
+            // nobody meant to send is only cheap to notice here, and it is invisible
+            // once the upload is under way.
+            if output == OutputFormat::Text {
+                eprintln!("[job] {}", archive.summary());
+            }
+            daemon
+                .write_file_bytes(name, SYNC_ARCHIVE_GUEST_PATH, &archive.bytes, None, None)
+                .await?;
+            // --write-back returns the synced files as the command left them
+            // (modifications only; new build artifacts are never pulled back).
+            if req.write_back {
+                retrieve_paths.extend(archive.paths);
+            }
+            // --out returns the named paths (files or dirs).
+            retrieve_paths.extend(req.out.iter().cloned());
+            retrieve_paths.sort();
+            retrieve_paths.dedup();
+            sync_cwd_dir = Some(cwd);
+            wrap_sync_command(
+                SYNC_ARCHIVE_GUEST_PATH,
+                SYNC_WORKDIR,
+                req.command,
+                SYNC_OUTPUT_GUEST_PATH,
+                SYNC_MANIFEST_GUEST_PATH,
+                &retrieve_paths,
+            )
+        } else {
+            // Non-sync: split the trailing command into (cmd, args). An empty
+            // command tells the guest agent to resolve the image's default
+            // entrypoint + cmd from the OCI config.
+            resolve_exec_command(req.command)
+        };
 
     // 3. Run the command via exec.
     if output == OutputFormat::Text {

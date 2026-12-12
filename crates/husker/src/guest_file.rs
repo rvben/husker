@@ -149,23 +149,23 @@ async fn read_guest_file_inner(
         {
             return Ok(too_large(limit));
         }
-        let chunk = match husker_agent_proto::base64_decode(&body.data) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                return Ok(GuestFile::Failed(
-                    format!("reading {path} from VM '{vm}': invalid base64 in response: {e}")
-                        .into(),
-                ));
-            }
-        };
         // Absent rather than zero when the agent predates ranged reads. Reading
         // it as a size would make every such file look empty.
         let total = body.total_size;
         let modified = body.modified_nanos;
+        let chunk = body.bytes;
         if let Some(limit) = max_bytes
             && chunk.len() as u64 > limit.saturating_sub(offset)
         {
             return Ok(too_large(limit));
+        }
+        if buf.is_empty()
+            && let Some(total_size) = total
+        {
+            let cap = max_bytes.map_or(total_size, |limit| total_size.min(limit));
+            if let Ok(cap) = usize::try_from(cap) {
+                buf.reserve(cap.min(64 * 1024 * 1024));
+            }
         }
         buf.extend_from_slice(&chunk);
 

@@ -345,6 +345,7 @@ impl SshTunnel {
 
     async fn wait_ready(&mut self) -> Result<()> {
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut backoff = Duration::from_millis(20);
         loop {
             if let Ok(Some(status)) = self.child.try_wait() {
                 anyhow::bail!(
@@ -359,10 +360,12 @@ impl SshTunnel {
             {
                 return Ok(());
             }
-            if std::time::Instant::now() >= deadline {
+            let now = std::time::Instant::now();
+            if now >= deadline {
                 anyhow::bail!("timed out establishing the ssh:// tunnel to the daemon");
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(backoff.min(deadline - now)).await;
+            backoff = (backoff * 2).min(Duration::from_millis(150));
         }
     }
 

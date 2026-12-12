@@ -202,7 +202,14 @@ pub(crate) async fn plan_vm_creation(
         });
     }
 
-    let daemon_profiles = fetch_daemon_profiles(daemon).await?.unwrap_or_default();
+    // Only fetch daemon profiles when `--profile` was explicitly requested;
+    // `build_vm_request` ignores the profile map otherwise, saving an HTTP
+    // round-trip on every `run` and `job` without `--profile`.
+    let daemon_profiles = if intent.profile.is_some() {
+        fetch_daemon_profiles(daemon).await?.unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
     let (profiles, origins) = merge_profiles(daemon_profiles, &config.profiles);
     let mut built = build_vm_request(
         &intent.name,

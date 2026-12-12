@@ -500,12 +500,13 @@ pub(crate) async fn wait_for_vm_ready(
     timeout: std::time::Duration,
 ) -> anyhow::Result<bool> {
     let deadline = std::time::Instant::now() + timeout;
-    let mut backoff = std::time::Duration::from_millis(200);
+    let mut backoff = std::time::Duration::from_millis(25);
     loop {
         if daemon.ready(name).await?.ready {
             return Ok(true);
         }
-        if std::time::Instant::now() + backoff >= deadline {
+        let now = std::time::Instant::now();
+        if now + backoff >= deadline {
             return Ok(false);
         }
         tokio::time::sleep(backoff).await;
@@ -538,9 +539,7 @@ async fn read_guest_file_or_empty(
         crate::daemon_client::FileReadOutcome::Read(result) => result,
         crate::daemon_client::FileReadOutcome::Failed { .. } => return Ok(String::new()),
     };
-    let bytes = husker_agent_proto::base64_decode(&result.data)
-        .map_err(|e| anyhow::anyhow!("invalid base64 from server: {e}"))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8_lossy(&result.bytes).into_owned())
 }
 
 /// The token a client sends. A blank `api_token` in the config file or in
@@ -4819,7 +4818,7 @@ pub(crate) const SYNC_MANIFEST_GUEST_PATH: &str = "/tmp/.husker-out.manifest";
 ///
 /// The presence of a `.git` entry is not the test. A linked worktree keeps a pointer
 /// *file* there, and a subdirectory of a repository has no entry at all; both are inside
-/// the repository and both are still governed by its ignore rules. Git being absent or
+/// the repository and both are still governed by its ignore rules. `git` being absent or
 /// failing answers "no", so an unusual environment falls back to a plain walk instead of
 /// failing the job.
 fn is_inside_git_work_tree(dir: &Path) -> bool {
@@ -4834,12 +4833,11 @@ fn is_inside_git_work_tree(dir: &Path) -> bool {
 /// Collect the set of files to sync into a `--sync-cwd` sandbox, relative to `dir`.
 ///
 /// Inside a git repository the list is git-aware: tracked plus untracked-but-not-ignored
-/// files (so gitignored build dirs like `target/` are excluded by construction). Outside
-/// one it falls back to every file under `dir`, skipping any `.git` entry.
+/// files (so gitignored build dirs like `target/` and secrets like `.env` are excluded
+/// by construction, and a broken index fails closed instead of falling back to a plain
+/// walk). Outside a git repository it walks every regular file under `dir`, skipping `.git`.
 pub(crate) fn collect_sync_paths(dir: &Path) -> Result<Vec<PathBuf>> {
     if is_inside_git_work_tree(dir) {
-        // git-aware: tracked (--cached) plus untracked-but-not-ignored (--others
-        // --exclude-standard), so gitignored build dirs are excluded by construction.
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -4907,6 +4905,9 @@ fn collect_walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 pub(crate) struct SyncArchive {
     /// The gzip-compressed tar, as it goes over the wire.
     pub(crate) bytes: Vec<u8>,
+    /// Relative paths packed into the archive (reused by `--write-back` without
+    /// running `collect_sync_paths` a second time).
+    pub(crate) paths: Vec<PathBuf>,
     /// How many files it holds.
     pub(crate) file_count: usize,
     /// Their combined size on disk, before compression.
@@ -4947,7 +4948,9 @@ fn sync_bytes(bytes: u64) -> String {
 /// Build a gzip-compressed tar archive of the `--sync-cwd` file set rooted at `dir`.
 pub(crate) fn build_sync_archive(dir: &Path) -> Result<SyncArchive> {
     let paths = collect_sync_paths(dir)?;
-    let enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    // Ephemeral local/vsock sync archives are CPU-bound; level 1 (`fast`) is
+    // 3-5x faster than level 6 with negligible wire-size increase.
+    let enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     let mut builder = tar::Builder::new(enc);
     let mut source_bytes = 0u64;
     for rel in &paths {
@@ -4960,9 +4963,11 @@ pub(crate) fn build_sync_archive(dir: &Path) -> Result<SyncArchive> {
             .len();
     }
     let enc = builder.into_inner().context("finalizing sync tar")?;
+    let file_count = paths.len();
     Ok(SyncArchive {
         bytes: enc.finish().context("finalizing sync gzip")?,
-        file_count: paths.len(),
+        paths,
+        file_count,
         source_bytes,
     })
 }
@@ -5761,6 +5766,27 @@ mod tests {
         assert!(
             !set.contains(".git"),
             "the .git pointer is skipped: {set:?}"
+        );
+    }
+
+    #[test]
+    fn collect_sync_paths_fails_closed_on_corrupt_git_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_repo(root);
+        std::fs::write(root.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(root.join("tracked.txt"), "ok\n").unwrap();
+        run_git(root, &["add", ".gitignore", "tracked.txt"]);
+        // Corrupt the git index so `git ls-files` fails while `rev-parse` still
+        // recognizes the directory as a git work tree.
+        std::fs::write(root.join(".git/index"), b"not-a-valid-git-index").unwrap();
+
+        let err = collect_sync_paths(root)
+            .expect_err("corrupt git index must fail closed instead of falling back to plain walk");
+        assert!(
+            err.to_string().contains("git ls-files"),
+            "unexpected error: {err}"
         );
     }
 

@@ -309,12 +309,28 @@ pub(crate) struct DaemonClient {
     api_token: Option<String>,
 }
 
+/// A validated guest-file read response paired with its already-decoded raw
+/// bytes so callers do not decode the same base64 payload a second time.
+#[derive(Debug)]
+pub(crate) struct DecodedReadFile {
+    pub(crate) body: ReadFileResponse,
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl std::ops::Deref for DecodedReadFile {
+    type Target = ReadFileResponse;
+
+    fn deref(&self) -> &Self::Target {
+        &self.body
+    }
+}
+
 /// A guest-file read either carries a contract-checked slice or the daemon's
 /// structured refusal. The payload-size distinction is retained because it
 /// selects the one useful compatibility diagnostic the CLI can perform.
 #[derive(Debug)]
 pub(crate) enum FileReadOutcome {
-    Read(ReadFileResponse),
+    Read(DecodedReadFile),
     Failed {
         failure: ApiFailure,
         payload_too_large: bool,
@@ -400,9 +416,11 @@ impl DaemonClient {
         Ok(socket)
     }
     pub(crate) fn new(base_url: impl Into<String>, api_token: Option<String>) -> Self {
+        let base_url = normalize_base_url(base_url.into());
+        let http = build_http_client(&base_url, None).unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            http: reqwest::Client::new(),
-            base_url: normalize_base_url(base_url.into()),
+            http,
+            base_url,
             api_token,
         }
     }
@@ -412,9 +430,10 @@ impl DaemonClient {
         api_token: Option<String>,
         timeout: Duration,
     ) -> Result<Self> {
+        let base_url = normalize_base_url(base_url.into());
         Ok(Self {
-            http: reqwest::Client::builder().timeout(timeout).build()?,
-            base_url: normalize_base_url(base_url.into()),
+            http: build_http_client(&base_url, Some(timeout))?,
+            base_url,
             api_token,
         })
     }
@@ -668,15 +687,15 @@ impl DaemonClient {
             });
         }
         let body: ReadFileResponse = self.decode_json(response, &subject).await?;
-        let decoded_size = husker_agent_proto::base64_decode(&body.data)
-            .map_err(|error| anyhow::anyhow!("{subject} returned invalid base64: {error}"))?
-            .len() as u64;
+        let bytes = husker_agent_proto::base64_decode(&body.data)
+            .map_err(|error| anyhow::anyhow!("{subject} returned invalid base64: {error}"))?;
+        let decoded_size = bytes.len() as u64;
         anyhow::ensure!(
             body.size == decoded_size,
             "{subject} file response reports {} bytes but contains {decoded_size}",
             body.size
         );
-        Ok(FileReadOutcome::Read(body))
+        Ok(FileReadOutcome::Read(DecodedReadFile { body, bytes }))
     }
 
     /// Fetch the readiness state without allowing a missing `ready` field to
@@ -698,18 +717,12 @@ impl DaemonClient {
         .await
     }
 
-    /// Write one guest-file chunk and require the daemon to report the number
-    /// of bytes accepted.
-    pub(crate) async fn write_file(
+    async fn write_file_expecting(
         &self,
         name: &str,
         request: &WriteFileRequest,
+        expected: u64,
     ) -> Result<WriteFileResponse> {
-        let expected = husker_agent_proto::base64_decode(&request.data)
-            .map_err(|error| {
-                anyhow::anyhow!("file-write request contained invalid base64: {error}")
-            })?
-            .len() as u64;
         let response: WriteFileResponse = self
             .execute_json(
                 self.post(format!("/v1/vms/{name}/files/write"))
@@ -726,6 +739,22 @@ impl DaemonClient {
         Ok(response)
     }
 
+    /// Write one guest-file chunk and require the daemon to report the number
+    /// of bytes accepted.
+    #[cfg(test)]
+    pub(crate) async fn write_file(
+        &self,
+        name: &str,
+        request: &WriteFileRequest,
+    ) -> Result<WriteFileResponse> {
+        let expected = husker_agent_proto::base64_decode(&request.data)
+            .map_err(|error| {
+                anyhow::anyhow!("file-write request contained invalid base64: {error}")
+            })?
+            .len() as u64;
+        self.write_file_expecting(name, request, expected).await
+    }
+
     /// Write a complete byte buffer, splitting large files into append-mode
     /// requests after verifying that the guest agent supports them. Every
     /// request carries `connect_timeout_secs`, the wait for the guest agent
@@ -740,7 +769,7 @@ impl DaemonClient {
     ) -> Result<u64> {
         if data.len() <= FILE_WRITE_CHUNK_BYTES {
             return Ok(self
-                .write_file(
+                .write_file_expecting(
                     name,
                     &WriteFileRequest {
                         path: path.to_string(),
@@ -749,6 +778,7 @@ impl DaemonClient {
                         append: false,
                         connect_timeout_secs,
                     },
+                    data.len() as u64,
                 )
                 .await?
                 .bytes_written);
@@ -767,7 +797,7 @@ impl DaemonClient {
         let mut bytes_written = 0u64;
         for (index, chunk) in data.chunks(FILE_WRITE_CHUNK_BYTES).enumerate() {
             bytes_written += self
-                .write_file(
+                .write_file_expecting(
                     name,
                     &WriteFileRequest {
                         path: path.to_string(),
@@ -776,6 +806,7 @@ impl DaemonClient {
                         append: index > 0,
                         connect_timeout_secs,
                     },
+                    chunk.len() as u64,
                 )
                 .await?
                 .bytes_written;
@@ -965,6 +996,29 @@ impl DaemonClient {
             format!("{}/{path}", self.base_url)
         }
     }
+}
+
+fn is_loopback_http(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url).is_ok_and(|url| {
+        url.scheme() == "http"
+            && matches!(
+                url.host_str(),
+                Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+            )
+    })
+}
+
+/// Build a `reqwest::Client`, skipping OS proxy discovery for loopback HTTP
+/// targets (`127.0.0.1`, `localhost`, `[::1]`) to avoid cold-start overhead.
+fn build_http_client(base_url: &str, timeout: Option<Duration>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder();
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
+    }
+    if is_loopback_http(base_url) {
+        builder = builder.no_proxy();
+    }
+    Ok(builder.build()?)
 }
 
 fn normalize_base_url(mut base_url: String) -> String {
@@ -2103,5 +2157,15 @@ mod tests {
 
         assert!(format!("{error:#}").contains("invalid response for listing daemon profiles"));
         task.abort();
+    }
+
+    #[test]
+    fn loopback_proxy_bypass_checks_parsed_host_not_prefix() {
+        assert!(is_loopback_http("http://127.0.0.1:7777"));
+        assert!(is_loopback_http("http://localhost:7777"));
+        assert!(is_loopback_http("http://[::1]:7777"));
+        assert!(!is_loopback_http("http://127.0.0.1.evil.com:7777"));
+        assert!(!is_loopback_http("http://localhost.evil.com:7777"));
+        assert!(!is_loopback_http("https://127.0.0.1:7777"));
     }
 }
