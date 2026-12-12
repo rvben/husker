@@ -1280,15 +1280,44 @@ impl StateStore {
     }
 
     pub fn expire_job_evidence(&self, now: jiff::Timestamp) -> Result<usize, JournalError> {
-        let ids = {
+        // Fast read-only check so idle ticks avoid taking a durable write lock.
+        let has_expired: bool = {
             let conn = self.lock()?;
-            let mut stmt = conn.prepare("SELECT id FROM execution_jobs WHERE state NOT IN ('accepted','preparing','running','deleted') AND cleanup_pending=0 AND retention_until<=?1")?;
-            stmt.query_map([now.as_second()], |r| uuid(r.get(0)?))?
+            let mut stmt = conn.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM execution_jobs WHERE state NOT IN ('accepted','preparing','running','deleted') AND cleanup_pending=0 AND retention_until<=?1)",
+            )?;
+            stmt.query_row([now.as_second()], |r| r.get(0))?
+        };
+        if !has_expired {
+            return Ok(0);
+        }
+        let mut conn = self.lock_durable()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ids: Vec<String> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT id FROM execution_jobs WHERE state NOT IN ('accepted','preparing','running','deleted') AND cleanup_pending=0 AND retention_until<=?1",
+            )?;
+            stmt.query_map([now.as_second()], |r| r.get(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        for id in &ids {
-            self.delete_job_evidence(*id)?;
+        if ids.is_empty() {
+            return Ok(0);
         }
+        {
+            let mut del_artifacts =
+                tx.prepare_cached("DELETE FROM execution_job_artifacts WHERE job_id=?1")?;
+            let mut del_events =
+                tx.prepare_cached("DELETE FROM execution_job_events WHERE job_id=?1")?;
+            let mut mark_deleted = tx.prepare_cached(
+                "UPDATE execution_jobs SET state='deleted',specification=NULL,manifest=NULL,capture_cursor=0,retained_bytes=0 WHERE id=?1",
+            )?;
+            for id in &ids {
+                del_artifacts.execute([id.as_str()])?;
+                del_events.execute([id.as_str()])?;
+                mark_deleted.execute([id.as_str()])?;
+            }
+        }
+        tx.commit()?;
         Ok(ids.len())
     }
 }

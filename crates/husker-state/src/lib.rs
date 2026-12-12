@@ -6,6 +6,7 @@ mod connection;
 mod durable;
 pub mod jobs;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -309,6 +310,18 @@ pub struct VmCounts {
     pub total: u64,
     /// Records in the `running` state.
     pub running: u64,
+}
+
+/// Aggregated VM state and per-service instance counts computed in SQL.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VmFleetStats {
+    pub total: u64,
+    pub running: u64,
+    pub stopped: u64,
+    pub failed: u64,
+    pub suspended: u64,
+    pub service_total: HashMap<Uuid, u64>,
+    pub service_running: HashMap<Uuid, u64>,
 }
 
 /// Durable ownership of host resources allocated before a VM record can
@@ -1100,7 +1113,13 @@ const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 fn init_connection(conn: &mut Connection) -> rusqlite::Result<()> {
     conn.busy_timeout(LOCK_WAIT)?;
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA foreign_keys=ON;
+         PRAGMA cache_size=-16000;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA mmap_size=67108864;
+         PRAGMA journal_size_limit=67108864;",
     )
 }
 
@@ -1379,6 +1398,11 @@ impl StateStore {
             "CREATE INDEX IF NOT EXISTS idx_vms_service_id ON vms(service_id)",
             [],
         )?;
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_vms_state ON vms(state)", [])?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_vms_created_at ON vms(created_at)",
+            [],
+        )?;
 
         // The idempotent block above has brought the schema to the baseline;
         // stamp the version and apply any newer numbered migrations.
@@ -1417,20 +1441,53 @@ impl StateStore {
     /// Return the hard-lifetime policy for a VM, if one was configured.
     pub fn get_vm_expiration(&self, vm_id: Uuid) -> Result<Option<VmExpirationRecord>, StateError> {
         let conn = self.lock()?;
-        conn.query_row(
+        let mut stmt = conn.prepare_cached(
             "SELECT vm_id, owner, expires_at FROM vm_expirations WHERE vm_id = ?1",
-            params![vm_id.to_string()],
-            row_to_vm_expiration_record,
-        )
-        .optional()
-        .map_err(StateError::Database)
+        )?;
+        stmt.query_row(params![vm_id.to_string()], row_to_vm_expiration_record)
+            .optional()
+            .map_err(StateError::Database)
+    }
+
+    /// Fetch hard-lifetime policies for a specific slice of VM IDs.
+    pub fn get_vm_expirations_for_ids(
+        &self,
+        vm_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, VmExpirationRecord>, StateError> {
+        if vm_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.lock()?;
+        // Fast O(1) B-tree peek: fleets without expirations skip per-ID lookups entirely.
+        let has_any: bool = {
+            let mut exists_stmt =
+                conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM vm_expirations)")?;
+            exists_stmt.query_row([], |row| row.get(0))?
+        };
+        if !has_any {
+            return Ok(HashMap::new());
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT vm_id, owner, expires_at FROM vm_expirations WHERE vm_id = ?1",
+        )?;
+        let mut out = HashMap::new();
+        for &id in vm_ids {
+            if let Some(exp) = stmt
+                .query_row(params![id.to_string()], row_to_vm_expiration_record)
+                .optional()?
+            {
+                out.insert(exp.vm_id, exp);
+            }
+        }
+        Ok(out)
     }
 
     /// List every configured hard-lifetime policy, ordered by deadline.
     pub fn list_vm_expirations(&self) -> Result<Vec<VmExpirationRecord>, StateError> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare("SELECT vm_id, owner, expires_at FROM vm_expirations ORDER BY expires_at")?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT vm_id, owner, expires_at FROM vm_expirations ORDER BY expires_at",
+        )?;
         Ok(stmt
             .query_map([], row_to_vm_expiration_record)?
             .collect::<Result<Vec<_>, _>>()?)
@@ -1439,13 +1496,13 @@ impl StateStore {
     /// List VM generations whose hard lifetime has elapsed.
     pub fn list_expired_vm_ids(&self, now: jiff::Timestamp) -> Result<Vec<Uuid>, StateError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT vm_id FROM vm_expirations WHERE expires_at <= ?1 ORDER BY expires_at",
         )?;
         Ok(stmt
             .query_map(params![now.as_second()], |row| {
-                let id: String = row.get(0)?;
-                parse_uuid(&id)
+                let id = row.get_ref(0)?.as_str()?;
+                parse_uuid(id)
             })?
             .collect::<Result<Vec<_>, _>>()?)
     }
@@ -1453,7 +1510,7 @@ impl StateStore {
     /// Get a VM by its ID.
     pub fn get_vm(&self, id: Uuid) -> Result<VmRecord, StateError> {
         let conn = self.lock()?;
-        conn.query_row(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, name, state, pid, vcpu_count, mem_size_mib, vsock_cid,
                     tap_device, host_ip, guest_ip, kernel_path, rootfs_path,
                     created_at, updated_at, userdata, userdata_status, userdata_env,
@@ -1461,19 +1518,18 @@ impl StateStore {
                     network, last_activity_at, suspended_at, idle_timeout_secs,
                     suspend_ttl_secs, auto_resume, forked_from, egress_policy
              FROM vms WHERE id = ?1",
-            params![id.to_string()],
-            row_to_vm_record,
-        )
-        .map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => StateError::VmNotFound(id),
-            other => StateError::Database(other),
-        })
+        )?;
+        stmt.query_row(params![id.to_string()], row_to_vm_record)
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => StateError::VmNotFound(id),
+                other => StateError::Database(other),
+            })
     }
 
     /// Get a VM by name.
     pub fn get_vm_by_name(&self, name: &str) -> Result<VmRecord, StateError> {
         let conn = self.lock()?;
-        conn.query_row(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, name, state, pid, vcpu_count, mem_size_mib, vsock_cid,
                     tap_device, host_ip, guest_ip, kernel_path, rootfs_path,
                     created_at, updated_at, userdata, userdata_status, userdata_env,
@@ -1481,19 +1537,20 @@ impl StateStore {
                     network, last_activity_at, suspended_at, idle_timeout_secs,
                     suspend_ttl_secs, auto_resume, forked_from, egress_policy
              FROM vms WHERE name = ?1",
-            params![name],
-            row_to_vm_record,
-        )
-        .map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => StateError::VmNotFoundByName(name.to_string()),
-            other => StateError::Database(other),
-        })
+        )?;
+        stmt.query_row(params![name], row_to_vm_record)
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    StateError::VmNotFoundByName(name.to_string())
+                }
+                other => StateError::Database(other),
+            })
     }
 
     /// List all VMs.
     pub fn list_vms(&self) -> Result<Vec<VmRecord>, StateError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, name, state, pid, vcpu_count, mem_size_mib, vsock_cid,
                     tap_device, host_ip, guest_ip, kernel_path, rootfs_path,
                     created_at, updated_at, userdata, userdata_status, userdata_env,
@@ -1510,6 +1567,42 @@ impl StateStore {
         Ok(records)
     }
 
+    /// List one page of VMs using SQL `LIMIT`/`OFFSET` and return `(items, total)`
+    /// from the same connection, avoiding loading the full fleet into memory.
+    pub fn list_vms_page(
+        &self,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Result<(Vec<VmRecord>, usize), StateError> {
+        let conn = self.lock()?;
+        let total: i64 = {
+            let mut count_stmt = conn.prepare_cached("SELECT COUNT(*) FROM vms")?;
+            count_stmt.query_row([], |row| row.get(0))?
+        };
+        let total = usize::try_from(total).unwrap_or(0);
+        if total == 0 || offset >= total || limit == Some(0) {
+            return Ok((Vec::new(), total));
+        }
+        let sql_limit = match limit {
+            Some(l) => i64::try_from(l).unwrap_or(i64::MAX),
+            None => -1, // SQLite treats negative LIMIT as unbounded.
+        };
+        let sql_offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, name, state, pid, vcpu_count, mem_size_mib, vsock_cid,
+                    tap_device, host_ip, guest_ip, kernel_path, rootfs_path,
+                    created_at, updated_at, userdata, userdata_status, userdata_env,
+                    service_id, service_ordinal, vmm, boot_mode, balloon, volume,
+                    network, last_activity_at, suspended_at, idle_timeout_secs,
+                    suspend_ttl_secs, auto_resume, forked_from, egress_policy
+             FROM vms ORDER BY created_at, rowid LIMIT ?1 OFFSET ?2",
+        )?;
+        let records = stmt
+            .query_map(params![sql_limit, sql_offset], row_to_vm_record)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((records, total))
+    }
+
     /// Count the VMs and the running ones in one query, so a health probe
     /// stays cheap however large the fleet grows.
     pub fn count_vms(&self) -> Result<VmCounts, StateError> {
@@ -1518,18 +1611,69 @@ impl StateStore {
             let raw: i64 = row.get(index)?;
             u64::try_from(raw).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, raw))
         };
-        let (total, running) = conn.query_row(
-            "SELECT COUNT(*), COUNT(CASE WHEN state = ?1 THEN 1 END) FROM vms",
-            params![VmLifecycleState::Running.as_str()],
-            |row| Ok((count(row, 0)?, count(row, 1)?)),
-        )?;
+        let mut stmt = conn
+            .prepare_cached("SELECT COUNT(*), COUNT(CASE WHEN state = ?1 THEN 1 END) FROM vms")?;
+        let (total, running) = stmt
+            .query_row(params![VmLifecycleState::Running.as_str()], |row| {
+                Ok((count(row, 0)?, count(row, 1)?))
+            })?;
         Ok(VmCounts { total, running })
+    }
+
+    /// Aggregate VM counts by lifecycle state and by owning service directly in
+    /// SQL, avoiding full-table VM row deserialization on `/v1/metrics` and
+    /// N+1 queries on `/v1/services`.
+    pub fn vm_fleet_stats(&self) -> Result<VmFleetStats, StateError> {
+        let conn = self.lock()?;
+        let mut stats = VmFleetStats::default();
+        {
+            let mut stmt = conn.prepare_cached("SELECT state, COUNT(*) FROM vms GROUP BY state")?;
+            let rows = stmt.query_map([], |row| {
+                let state = row.get_ref(0)?.as_str()?.to_owned();
+                let count: i64 = row.get(1)?;
+                Ok((state, u64::try_from(count).unwrap_or(0)))
+            })?;
+            for row in rows {
+                let (state, count) = row?;
+                stats.total += count;
+                match state.as_str() {
+                    "running" => stats.running += count,
+                    "stopped" => stats.stopped += count,
+                    "failed" => stats.failed += count,
+                    "suspended" => stats.suspended += count,
+                    _ => {}
+                }
+            }
+        }
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT service_id, COUNT(*), COUNT(CASE WHEN state = ?1 THEN 1 END)
+                 FROM vms WHERE service_id IS NOT NULL GROUP BY service_id",
+            )?;
+            let rows = stmt.query_map(params![VmLifecycleState::Running.as_str()], |row| {
+                let id_str = row.get_ref(0)?.as_str()?;
+                let id = parse_uuid(id_str)?;
+                let total: i64 = row.get(1)?;
+                let running: i64 = row.get(2)?;
+                Ok((
+                    id,
+                    u64::try_from(total).unwrap_or(0),
+                    u64::try_from(running).unwrap_or(0),
+                ))
+            })?;
+            for row in rows {
+                let (id, total, running) = row?;
+                stats.service_total.insert(id, total);
+                stats.service_running.insert(id, running);
+            }
+        }
+        Ok(stats)
     }
 
     /// List all VMs owned by a given service, ordered by ordinal.
     pub fn list_vms_for_service(&self, service_id: Uuid) -> Result<Vec<VmRecord>, StateError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, name, state, pid, vcpu_count, mem_size_mib, vsock_cid,
                     tap_device, host_ip, guest_ip, kernel_path, rootfs_path,
                     created_at, updated_at, userdata, userdata_status, userdata_env,
@@ -2409,18 +2553,18 @@ impl StateStore {
     /// Insert a new secret record.
     pub fn insert_secret(&self, record: &SecretRecord) -> Result<(), StateError> {
         let conn = self.lock()?;
-        conn.execute(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO secrets (id, name, ciphertext, nonce, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                record.id.to_string(),
-                record.name,
-                record.ciphertext,
-                record.nonce,
-                format_timestamp(record.created_at),
-                format_timestamp(record.updated_at),
-            ],
-        )
+        )?;
+        stmt.execute(params![
+            record.id.to_string(),
+            record.name,
+            record.ciphertext,
+            record.nonce,
+            format_timestamp(record.created_at),
+            format_timestamp(record.updated_at),
+        ])
         .map_err(|e| match &e {
             rusqlite::Error::SqliteFailure(err, _)
                 if err.code == rusqlite::ErrorCode::ConstraintViolation =>
@@ -2435,37 +2579,37 @@ impl StateStore {
     /// Get a secret by ID.
     pub fn get_secret(&self, id: Uuid) -> Result<SecretRecord, StateError> {
         let conn = self.lock()?;
-        conn.query_row(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, name, ciphertext, nonce, created_at, updated_at
              FROM secrets WHERE id = ?1",
-            params![id.to_string()],
-            row_to_secret_record,
-        )
-        .map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => StateError::SecretNotFound(id),
-            other => StateError::Database(other),
-        })
+        )?;
+        stmt.query_row(params![id.to_string()], row_to_secret_record)
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => StateError::SecretNotFound(id),
+                other => StateError::Database(other),
+            })
     }
 
     /// Get a secret by name.
     pub fn get_secret_by_name(&self, name: &str) -> Result<SecretRecord, StateError> {
         let conn = self.lock()?;
-        conn.query_row(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, name, ciphertext, nonce, created_at, updated_at
              FROM secrets WHERE name = ?1",
-            params![name],
-            row_to_secret_record,
-        )
-        .map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => StateError::SecretNotFoundByName(name.into()),
-            other => StateError::Database(other),
-        })
+        )?;
+        stmt.query_row(params![name], row_to_secret_record)
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    StateError::SecretNotFoundByName(name.into())
+                }
+                other => StateError::Database(other),
+            })
     }
 
     /// List all secrets.
     pub fn list_secrets(&self) -> Result<Vec<SecretRecord>, StateError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, name, ciphertext, nonce, created_at, updated_at
              FROM secrets ORDER BY created_at",
         )?;
@@ -3237,13 +3381,13 @@ fn parse_userdata_status(s: &str) -> rusqlite::Result<UserdataStatus> {
 }
 
 fn row_to_vm_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<VmRecord> {
-    let id_str: String = row.get(0)?;
-    let created_str: String = row.get(12)?;
-    let updated_str: String = row.get(13)?;
-    let created = parse_datetime(&created_str)?;
+    let id_str = row.get_ref(0)?.as_str()?;
+    let created_str = row.get_ref(12)?.as_str()?;
+    let updated_str = row.get_ref(13)?.as_str()?;
+    let created = parse_datetime(created_str)?;
 
     Ok(VmRecord {
-        id: parse_uuid(&id_str)?,
+        id: parse_uuid(id_str)?,
         name: row.get(1)?,
         state: row.get(2)?,
         pid: row.get(3)?,
@@ -3256,17 +3400,19 @@ fn row_to_vm_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<VmRecord> {
         kernel_path: row.get(10)?,
         rootfs_path: row.get(11)?,
         created_at: created,
-        updated_at: parse_datetime(&updated_str)?,
+        updated_at: parse_datetime(updated_str)?,
         userdata: row.get(14)?,
-        userdata_status: {
-            let status: Option<String> = row.get(15)?;
-            status.as_deref().map(parse_userdata_status).transpose()?
-        },
+        userdata_status: row
+            .get_ref(15)?
+            .as_str_or_null()?
+            .map(parse_userdata_status)
+            .transpose()?,
         userdata_env: row.get(16)?,
-        service_id: {
-            let s: Option<String> = row.get(17)?;
-            s.as_deref().map(parse_uuid).transpose()?
-        },
+        service_id: row
+            .get_ref(17)?
+            .as_str_or_null()?
+            .map(parse_uuid)
+            .transpose()?,
         service_ordinal: {
             let raw: Option<i64> = row.get(18)?;
             match raw {
@@ -3280,50 +3426,40 @@ fn row_to_vm_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<VmRecord> {
                 })?),
             }
         },
-        vmm: {
-            let value: String = row.get(19)?;
-            parse_backend_kind(&value)?
-        },
-        boot_mode: {
-            let value: String = row.get(20)?;
-            parse_boot_kind(&value)?
-        },
+        vmm: parse_backend_kind(row.get_ref(19)?.as_str()?)?,
+        boot_mode: parse_boot_kind(row.get_ref(20)?.as_str()?)?,
         balloon: {
             let raw: i64 = row.get(21)?;
             raw != 0
         },
         volume: row.get(22)?,
-        network: {
-            let value: String = row.get(23)?;
-            parse_network_mode(&value)?
+        network: parse_network_mode(row.get_ref(23)?.as_str()?)?,
+        last_activity_at: match row.get_ref(24)?.as_str_or_null()? {
+            Some(s) => parse_datetime(s)?,
+            None => created, // legacy rows: fall back to created_at
         },
-        last_activity_at: {
-            let s: Option<String> = row.get(24)?;
-            match s {
-                Some(s) => parse_datetime(&s)?,
-                None => created, // legacy rows: fall back to created_at
-            }
-        },
-        suspended_at: {
-            let s: Option<String> = row.get(25)?;
-            s.map(|s| parse_datetime(&s)).transpose()?
-        },
+        suspended_at: row
+            .get_ref(25)?
+            .as_str_or_null()?
+            .map(parse_datetime)
+            .transpose()?,
         idle_timeout_secs: row.get::<_, Option<i64>>(26)?.map(|v| v as u64),
         suspend_ttl_secs: row.get::<_, Option<i64>>(27)?.map(|v| v as u64),
         auto_resume: row.get::<_, i64>(28)? != 0,
-        forked_from: {
-            let s: Option<String> = row.get(29)?;
-            s.as_deref().map(parse_uuid).transpose()?
-        },
+        forked_from: row
+            .get_ref(29)?
+            .as_str_or_null()?
+            .map(parse_uuid)
+            .transpose()?,
         egress_policy: row.get(30)?,
     })
 }
 
 fn row_to_vm_expiration_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<VmExpirationRecord> {
-    let vm_id: String = row.get(0)?;
+    let vm_id = row.get_ref(0)?.as_str()?;
     let expires_at: i64 = row.get(2)?;
     Ok(VmExpirationRecord {
-        vm_id: parse_uuid(&vm_id)?,
+        vm_id: parse_uuid(vm_id)?,
         owner: row.get(1)?,
         expires_at: jiff::Timestamp::from_second(expires_at).map_err(|_| {
             rusqlite::Error::FromSqlConversionFailure(

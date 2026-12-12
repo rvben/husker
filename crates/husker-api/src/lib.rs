@@ -196,7 +196,21 @@ impl SlidingWindowRateLimiter {
         let mut events = self.events.lock().expect("rate limiter lock poisoned");
         let now = Instant::now();
         let window_start = now - RATE_LIMIT_WINDOW;
-        let queue = events.entry(key.to_string()).or_default();
+        // Periodically evict stale keys so rotating client IPs cannot grow the
+        // map without bound across long daemon uptimes.
+        if events.len() > 256 {
+            events.retain(|_, queue| {
+                while queue.front().is_some_and(|t| *t < window_start) {
+                    queue.pop_front();
+                }
+                !queue.is_empty()
+            });
+        }
+        let queue = if let Some(queue) = events.get_mut(key) {
+            queue
+        } else {
+            events.entry(key.to_string()).or_default()
+        };
         while queue.front().is_some_and(|t| *t < window_start) {
             queue.pop_front();
         }

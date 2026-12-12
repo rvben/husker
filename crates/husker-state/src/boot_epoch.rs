@@ -48,7 +48,7 @@ pub(crate) struct HostBoot {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn current() -> Option<HostBoot> {
+fn detect_current() -> Option<HostBoot> {
     use std::io::Read;
     let read_uuid = |path: &str| {
         let mut bytes = vec![];
@@ -71,7 +71,7 @@ pub(crate) fn current() -> Option<HostBoot> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn current() -> Option<HostBoot> {
+fn detect_current() -> Option<HostBoot> {
     let mut host = [0u8; 16];
     let timeout = libc::timespec {
         tv_sec: 1,
@@ -108,8 +108,20 @@ pub(crate) fn current() -> Option<HostBoot> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn current() -> Option<HostBoot> {
+fn detect_current() -> Option<HostBoot> {
     None
+}
+
+/// Host and kernel boot identities are immutable for the lifetime of a running
+/// process. Cache successful probes only so a transient failure is retried.
+pub(crate) fn current() -> Option<HostBoot> {
+    static CACHED: std::sync::OnceLock<HostBoot> = std::sync::OnceLock::new();
+    if let Some(boot) = CACHED.get() {
+        return Some(*boot);
+    }
+    let detected = detect_current()?;
+    let _ = CACHED.set(detected);
+    Some(detected)
 }
 
 pub(crate) fn observe_on(conn: &rusqlite::Connection, lease: Uuid) -> Result<(), StateError> {

@@ -349,11 +349,9 @@ pub(crate) async fn diagnostics<B: VmmBackend + 'static>(
 pub(crate) async fn metrics_handler<B: VmmBackend + 'static>(
     State(core): State<SharedCore<B>>,
 ) -> String {
-    // Cheap unrefreshed read - metrics deliberately mirrors the /health path
-    // and does not trigger per-VM liveness checks.
-    let vms = core.list_vms().unwrap_or_default();
-    let total = vms.len() as u64;
-    let count = |state: &str| vms.iter().filter(|vm| vm.state == state).count() as u64;
+    // Cheap SQL aggregation - metrics deliberately mirrors the /health path
+    // and does not load VM records or trigger per-VM liveness checks.
+    let stats = core.vm_fleet_stats().unwrap_or_default();
     let services = core.list_services().unwrap_or_default();
 
     let m = metrics();
@@ -385,8 +383,8 @@ husker_api_uptime_seconds {}\n",
         m.file_reads_total.load(Ordering::Relaxed),
         m.file_writes_total.load(Ordering::Relaxed),
         m.shell_sessions_total.load(Ordering::Relaxed),
-        total,
-        count("running"),
+        stats.total,
+        stats.running,
         m.start.elapsed().as_secs(),
     );
 
@@ -399,8 +397,8 @@ husker_vms_stopped {}\n\
 # TYPE husker_vms_failed gauge\n\
 husker_vms_failed {}\n",
         env!("CARGO_PKG_VERSION"),
-        count("stopped"),
-        count("failed"),
+        stats.stopped,
+        stats.failed,
     ));
 
     out.push_str(&format!(
@@ -427,10 +425,7 @@ husker_vms_failed {}\n",
         }
         out.push_str("# TYPE husker_service_current_instances gauge\n");
         for svc in &sorted {
-            let current = vms
-                .iter()
-                .filter(|vm| vm.service_id == Some(svc.id))
-                .count() as u64;
+            let current = stats.service_total.get(&svc.id).copied().unwrap_or(0);
             out.push_str(&format!(
                 "husker_service_current_instances{{service=\"{}\"}} {}\n",
                 svc.name, current,
@@ -475,7 +470,7 @@ husker_vm_auto_resumed_total{{trigger=\"connect\"}} {}\n\
         im.auto_resumed_control_plane_total.load(Ordering::Relaxed),
         im.auto_resumed_connect_total.load(Ordering::Relaxed),
         im.reaped_total.load(Ordering::Relaxed),
-        count("suspended"),
+        stats.suspended,
     ));
 
     out
@@ -579,12 +574,15 @@ pub(crate) async fn list_services<B: VmmBackend + 'static>(
     State(core): State<SharedCore<B>>,
 ) -> Result<Json<Vec<ServiceResponse>>, (StatusCode, Json<ErrorResponse>)> {
     let services = core.list_services().map_err(map_error)?;
+    let stats = core.vm_fleet_stats().map_err(map_error)?;
     Ok(Json(
         services
             .into_iter()
-            .map(|s| service_to_response(&core, s))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(map_error)?,
+            .map(|s| {
+                let running = stats.service_running.get(&s.id).copied().unwrap_or(0) as u32;
+                service_record_to_response(s, running)
+            })
+            .collect(),
     ))
 }
 
@@ -629,11 +627,13 @@ pub(crate) async fn get_service<B: VmmBackend + 'static>(
     Path(name): Path<String>,
 ) -> Result<Json<ServiceDetailResponse>, (StatusCode, Json<ErrorResponse>)> {
     let service = core.get_service(&name).map_err(map_error)?;
-    let id = service.id;
-    let service_resp = service_to_response(&core, service).map_err(map_error)?;
-    let mut instances: Vec<ServiceInstance> = core
-        .list_vms_for_service(id)
-        .map_err(map_error)?
+    let vms = core.list_vms_for_service(service.id).map_err(map_error)?;
+    let running = vms
+        .iter()
+        .filter(|v| v.state == VmLifecycleState::Running)
+        .count() as u32;
+    let service_resp = service_record_to_response(service, running);
+    let mut instances: Vec<ServiceInstance> = vms
         .into_iter()
         .filter_map(|v| {
             v.service_ordinal.map(|ord| ServiceInstance {
@@ -1171,12 +1171,8 @@ pub(crate) async fn list_vms<B: VmmBackend + 'static>(
         .list_vms_page(query.offset, query.limit)
         .await
         .map_err(map_error)?;
-    let mut expirations: HashMap<_, _> = core
-        .list_vm_expirations()
-        .map_err(map_error)?
-        .into_iter()
-        .map(|value| (value.vm_id, value))
-        .collect();
+    let ids: Vec<_> = page.items.iter().map(|vm| vm.id).collect();
+    let mut expirations = core.get_vm_expirations_for_ids(&ids).map_err(map_error)?;
     let items = page
         .items
         .into_iter()
@@ -1221,7 +1217,7 @@ pub(crate) async fn create_vm<B: VmmBackend + 'static>(
     // Admission control: cap the number of VMs a client can create so a single
     // caller cannot exhaust host CPU/memory by creating VMs without bound.
     if let Some(max) = policy.max_vms {
-        let current = core.list_vms().map_err(map_error)?.len();
+        let current = core.vm_counts().map_err(map_error)?.total as usize;
         if current >= max {
             return Err((
                 StatusCode::TOO_MANY_REQUESTS,
@@ -1809,8 +1805,8 @@ async fn run_exec_ws<B: VmmBackend + 'static>(
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
     let run_timeout = resolve_exec_run_timeout(req.timeout_secs, policy);
-    let guest_version = match conn.guest_info().await {
-        Ok(info) => info.protocol_version,
+    let guest_version = match conn.protocol_version().await {
+        Ok(version) => version,
         Err(error) => {
             return ExecWsEnd::Failed(agent_failure("guest capability check failed", error));
         }
@@ -2915,16 +2911,8 @@ fn outcome_to_response(o: husker_core::ReconcileOutcome) -> ReconcileOutcomeResp
 /// cannot answer is an error, never zero: an orchestrator reading
 /// `current_instances == 0` would scale up a service whose instances are all
 /// still running.
-fn service_to_response<B: VmmBackend + 'static>(
-    core: &SharedCore<B>,
-    r: ServiceRecord,
-) -> Result<ServiceResponse, CoreError> {
-    let current_instances = core
-        .list_vms_for_service(r.id)?
-        .iter()
-        .filter(|v| v.state == VmLifecycleState::Running)
-        .count() as u32;
-    Ok(ServiceResponse {
+fn service_record_to_response(r: ServiceRecord, current_instances: u32) -> ServiceResponse {
+    ServiceResponse {
         id: r.id.to_string(),
         name: r.name,
         host_group_id: r.host_group_id.map(|id| id.to_string()),
@@ -2939,7 +2927,19 @@ fn service_to_response<B: VmmBackend + 'static>(
         disk_size: r.disk_size,
         balloon: r.balloon,
         volume: r.volume,
-    })
+    }
+}
+
+fn service_to_response<B: VmmBackend + 'static>(
+    core: &SharedCore<B>,
+    r: ServiceRecord,
+) -> Result<ServiceResponse, CoreError> {
+    let current_instances = core
+        .list_vms_for_service(r.id)?
+        .iter()
+        .filter(|v| v.state == VmLifecycleState::Running)
+        .count() as u32;
+    Ok(service_record_to_response(r, current_instances))
 }
 
 fn image_to_response(r: ImageRecord) -> ImageResponse {

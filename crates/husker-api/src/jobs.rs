@@ -173,16 +173,27 @@ pub(crate) async fn submit<B: VmmBackend + 'static>(
             "factory commands, command deadlines and environment require operator allowlisting",
         ));
     }
-    let source = decode_bundle(
-        request.source_bundle,
-        &spec.source.digest,
-        spec.source.size_bytes,
-    )?;
-    let acceptance = decode_bundle(
-        request.acceptance_bundle,
-        &spec.acceptance.digest,
-        spec.acceptance.size_bytes,
-    )?;
+    // Offload multi-MiB base64 decoding, SHA-256 verification, and canonical
+    // tar validation off the Tokio async worker thread.
+    let source_bundle = request.source_bundle;
+    let source_digest = spec.source.digest.clone();
+    let source_size = spec.source.size_bytes;
+    let acceptance_bundle = request.acceptance_bundle;
+    let acceptance_digest = spec.acceptance.digest.clone();
+    let acceptance_size = spec.acceptance.size_bytes;
+    let (source, acceptance) = tokio::task::spawn_blocking(move || {
+        let source = decode_bundle(source_bundle, &source_digest, source_size)?;
+        let acceptance = decode_bundle(acceptance_bundle, &acceptance_digest, acceptance_size)?;
+        Ok::<_, Failure>((source, acceptance))
+    })
+    .await
+    .map_err(|e| {
+        failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            format!("bundle verification task failed: {e}"),
+        )
+    })??;
     let (job, fresh) = core
         .submit_factory_job(
             &request.submission,

@@ -458,8 +458,9 @@ async fn trace_request(
             let n = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
             format!("req-{n}")
         });
-    if let Ok(val) = HeaderValue::from_str(&request_id) {
-        req.headers_mut().insert("x-request-id", val);
+    let request_id_header = HeaderValue::from_str(&request_id).ok();
+    if let Some(ref val) = request_id_header {
+        req.headers_mut().insert("x-request-id", val.clone());
     }
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
@@ -468,7 +469,7 @@ async fn trace_request(
     if response.status().is_client_error() || response.status().is_server_error() {
         metrics().errors_total.fetch_add(1, Ordering::Relaxed);
     }
-    if let Ok(val) = HeaderValue::from_str(&request_id) {
+    if let Some(val) = request_id_header {
         response.headers_mut().insert("x-request-id", val);
     }
     info!(
