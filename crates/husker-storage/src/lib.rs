@@ -781,7 +781,7 @@ async fn ext4_needs_recovery(path: &Path) -> Result<bool, StorageError> {
         use std::io::{Read, Seek, SeekFrom};
         let mut file = std::fs::File::open(&path).map_err(|e| {
             StorageError::CommandFailed(format!(
-                "could not open ext4 superblock of {}: {e}",
+                "could not read the ext4 superblock of {}: {e}",
                 path.display()
             ))
         })?;
@@ -802,7 +802,7 @@ async fn ext4_needs_recovery(path: &Path) -> Result<bool, StorageError> {
         let magic = u16::from_le_bytes([sb[EXT4_MAGIC_OFFSET], sb[EXT4_MAGIC_OFFSET + 1]]);
         if magic != EXT4_SUPER_MAGIC {
             return Err(StorageError::CommandFailed(format!(
-                "invalid ext4 superblock magic in {} (got 0x{magic:04x}, expected 0x{EXT4_SUPER_MAGIC:04x})",
+                "could not read the ext4 superblock of {}: invalid magic 0x{magic:04x} (expected 0x{EXT4_SUPER_MAGIC:04x})",
                 path.display()
             )));
         }
@@ -2377,9 +2377,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fs.ext4");
         let mut img = vec![0u8; 2048];
-        // Invalid magic -> error.
+        // Invalid magic -> error preserving the superblock-read message contract.
         std::fs::write(&path, &img).unwrap();
-        assert!(ext4_needs_recovery(&path).await.is_err());
+        let err = ext4_needs_recovery(&path).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("could not read the ext4 superblock"),
+            "unexpected error: {err}"
+        );
 
         // Valid ext4 magic (0xEF53 at 1024 + 0x38), clean incompat flags -> false.
         img[1024 + 0x38..1024 + 0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
