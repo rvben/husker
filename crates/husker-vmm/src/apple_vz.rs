@@ -1543,11 +1543,10 @@ impl VmmBackend for AppleVzBackend {
                                     // Safety: conn is non-null and points to a valid ObjC object
                                     // from the VZ completion handler.
                                     let raw_fd = unsafe { (*conn).fileDescriptor() };
-                                    // Dup the fd NOW while the connection is still alive.
-                                    // After this handler returns, VZ may deallocate the
-                                    // connection and close raw_fd. The dup'd fd is an
-                                    // independent kernel reference that survives deallocation.
-                                    let dup_fd = unsafe { libc::dup(raw_fd) };
+                                    // Dup the fd NOW with FD_CLOEXEC while the connection is still
+                                    // alive so child processes cannot inherit a live vsock descriptor.
+                                    let dup_fd =
+                                        unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
                                     if dup_fd < 0 {
                                         Err(VmmError::ProcessError(format!(
                                             "failed to dup vsock fd: {}",

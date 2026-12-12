@@ -767,13 +767,15 @@ impl<B: VmmBackend> HuskerCore<B> {
         // The agent may not be listening yet right after a restore, so retry
         // the connection until it answers or the window closes.
         let correction = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut backoff = std::time::Duration::from_millis(10);
             loop {
                 let attempt = async {
                     let stream = self
                         .vmm
                         .vsock_connect(record.id, husker_agent_proto::AGENT_VSOCK_PORT)
                         .await?;
-                    let mut connection = crate::agent_client::AgentConnection::new(stream);
+                    let mut connection = crate::agent_client::AgentConnection::new(stream)
+                        .with_protocol_cache(Arc::clone(&self.guest_protocol_versions), record.id);
                     connection
                         .restore_guest(false, None)
                         .await
@@ -786,7 +788,10 @@ impl<B: VmmBackend> HuskerCore<B> {
                     Err(CoreError::Vmm(husker_vmm::VmmError::VmNotFound(_))) | Ok(_) => {
                         break attempt;
                     }
-                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                    Err(_) => {
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(std::time::Duration::from_millis(100));
+                    }
                 }
             }
         })
@@ -808,6 +813,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         record: &VmRecord,
         pid: Option<u32>,
     ) -> Result<(), CoreError> {
+        self.guest_protocol_versions.lock().remove(&record.id);
         if let Err(error) = self
             .state
             .update_vm_runtime(record.id, VmLifecycleState::Running, pid)

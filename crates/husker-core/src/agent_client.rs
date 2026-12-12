@@ -1,12 +1,16 @@
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use husker_agent_proto::{
-    AgentErrorCode, AgentRequest, AgentResponse, ErrorResponse, ExecRequest, GuestPowerAction,
-    ReadFileRequest, ReconfigureNetworkRequest, ShellDataRequest, ShellResizeRequest,
-    ShellStartRequest, WriteFileRequest, base64_decode, base64_encode, read_message, write_message,
+    AgentErrorCode, AgentRequest, AgentResponse, ErrorResponse, ExecRequest, FrameReader,
+    GuestPowerAction, ReadFileRequest, ReconfigureNetworkRequest, ShellDataRequest,
+    ShellResizeRequest, ShellStartRequest, WriteFileRequest, base64_decode, base64_encode,
+    read_message, write_message,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -137,9 +141,15 @@ pub struct RangedRead {
     pub modified_nanos: Option<u64>,
 }
 
+/// Shared per-VM guest protocol version cache.
+pub(crate) type ProtocolVersionCache = Arc<parking_lot::Mutex<HashMap<Uuid, u32>>>;
+
 /// A typed connection to a guest agent.
 pub struct AgentConnection<S> {
     stream: S,
+    frame_reader: FrameReader,
+    cached_protocol_version: Option<u32>,
+    vm_protocol_cache: Option<(ProtocolVersionCache, Uuid)>,
     /// Pins the connection's VM active for the idle policy for as long as
     /// this connection is held; released on drop. Attached via
     /// `with_session_guard` by callers that resolve a VM id (e.g.
@@ -167,7 +177,7 @@ where
         &mut self,
         request: AgentRequest,
     ) -> Result<AgentResponse, AgentError> {
-        let reported = self.guest_info().await?.protocol_version;
+        let reported = self.protocol_version().await?;
         let required = if matches!(request, AgentRequest::SessionStartReplay(_)) {
             husker_agent_proto::MIN_PROTOCOL_VERSION_FOR_SESSION_REPLAY
         } else {
@@ -196,7 +206,7 @@ where
         require_vmgenid: bool,
         hostname: Option<&str>,
     ) -> Result<bool, AgentError> {
-        let version = self.guest_info().await?.protocol_version;
+        let version = self.protocol_version().await?;
         if version < husker_agent_proto::MIN_PROTOCOL_VERSION_FOR_RESTORE {
             if require_vmgenid {
                 return Err(AgentError::Agent(
@@ -331,8 +341,28 @@ where
     pub fn new(stream: S) -> Self {
         Self {
             stream,
+            frame_reader: FrameReader::new(),
+            cached_protocol_version: None,
+            vm_protocol_cache: None,
             _session_guard: None,
         }
+    }
+
+    /// Attach a shared per-VM protocol version cache so repeated connections
+    /// to the same live VM skip redundant `GuestInfo` capability probes.
+    pub(crate) fn with_protocol_cache(mut self, cache: ProtocolVersionCache, vm_id: Uuid) -> Self {
+        self.cached_protocol_version = cache.lock().get(&vm_id).copied();
+        self.vm_protocol_cache = Some((cache, vm_id));
+        self
+    }
+
+    /// Return the guest's wire protocol version, querying `GuestInfo` at most
+    /// once per VM generation / connection.
+    pub async fn protocol_version(&mut self) -> Result<u32, AgentError> {
+        if let Some(version) = self.cached_protocol_version {
+            return Ok(version);
+        }
+        Ok(self.guest_info().await?.protocol_version)
     }
 
     /// Attach a session guard so this connection keeps its VM pinned active
@@ -389,6 +419,10 @@ where
         match response {
             AgentResponse::GuestInfo(info) => {
                 warn_on_protocol_mismatch(info.protocol_version);
+                self.cached_protocol_version = Some(info.protocol_version);
+                if let Some((ref cache, vm_id)) = self.vm_protocol_cache {
+                    cache.lock().insert(vm_id, info.protocol_version);
+                }
                 Ok(info)
             }
             AgentResponse::Error(e) => Err(refusal(e)),
@@ -617,7 +651,7 @@ where
         append: bool,
     ) -> Result<u64, AgentError> {
         if append {
-            let reported = self.guest_info().await?.protocol_version;
+            let reported = self.protocol_version().await?;
             let required = husker_agent_proto::MIN_PROTOCOL_VERSION_FOR_APPEND;
             if reported < required {
                 return Err(AgentError::AppendUnsupported { reported, required });
@@ -679,8 +713,12 @@ where
     }
 
     /// Receive output or exit event from the shell.
+    ///
+    /// Cancellation-safe for use inside `tokio::select!`.
     pub async fn shell_recv(&mut self) -> Result<ShellEvent, AgentError> {
-        let response: AgentResponse = read_message(&mut self.stream)
+        let response: AgentResponse = self
+            .frame_reader
+            .read_message(&mut self.stream)
             .await?
             .ok_or(AgentError::UnexpectedResponse)?;
         match response {
@@ -784,4 +822,48 @@ pub enum ShellEvent {
     Data(Vec<u8>),
     /// Shell process exited.
     Exit(i32),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use husker_agent_proto::{GuestInfoResponse, PROTOCOL_VERSION};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn protocol_version_caches_across_calls_and_connections() {
+        let cache: ProtocolVersionCache = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let vm_id = Uuid::new_v4();
+        let guest_info_calls = Arc::new(AtomicUsize::new(0));
+
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let calls_ref = Arc::clone(&guest_info_calls);
+        let server = tokio::spawn(async move {
+            while let Ok(Some(req)) = read_message::<AgentRequest, _>(&mut server_io).await {
+                if matches!(req, AgentRequest::GuestInfo) {
+                    calls_ref.fetch_add(1, Ordering::SeqCst);
+                    let resp = AgentResponse::GuestInfo(GuestInfoResponse {
+                        ipv4: vec![],
+                        protocol_version: PROTOCOL_VERSION,
+                    });
+                    write_message(&mut server_io, &resp).await.unwrap();
+                }
+            }
+        });
+
+        let mut conn1 =
+            AgentConnection::new(client_io).with_protocol_cache(Arc::clone(&cache), vm_id);
+        assert_eq!(conn1.protocol_version().await.unwrap(), PROTOCOL_VERSION);
+        assert_eq!(conn1.protocol_version().await.unwrap(), PROTOCOL_VERSION);
+        drop(conn1);
+        server.await.unwrap();
+        assert_eq!(guest_info_calls.load(Ordering::SeqCst), 1);
+
+        // Second connection seeded from the same VM cache makes zero GuestInfo RPCs.
+        let (client_io2, _server_io2) = tokio::io::duplex(64);
+        let mut conn2 =
+            AgentConnection::new(client_io2).with_protocol_cache(Arc::clone(&cache), vm_id);
+        assert_eq!(conn2.protocol_version().await.unwrap(), PROTOCOL_VERSION);
+        assert_eq!(guest_info_calls.load(Ordering::SeqCst), 1);
+    }
 }

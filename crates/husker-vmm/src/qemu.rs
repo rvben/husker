@@ -70,14 +70,21 @@ fn virtiofsd_bin() -> &'static str {
     "virtiofsd"
 }
 
-/// Poll for a Unix socket path to appear, mirroring the QMP socket-wait loop.
-/// Bounded to 50 * 100ms = 5 seconds.
+/// Poll for a Unix socket path to appear, using fast exponential backoff
+/// capped at 25ms (bounded to 5 seconds total).
 async fn wait_for_socket(path: &std::path::Path) -> Result<(), VmmError> {
-    for _ in 0..50 {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut backoff = std::time::Duration::from_millis(2);
+    loop {
         if path.exists() {
             return Ok(());
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        tokio::time::sleep(backoff.min(deadline - now)).await;
+        backoff = (backoff * 2).min(std::time::Duration::from_millis(25));
     }
     Err(VmmError::ProcessError(format!(
         "virtiofsd socket did not appear within 5s: {}",
@@ -481,13 +488,20 @@ impl QemuKvmBackend {
         drop(instances);
 
         let qmp_path = self.qmp_socket(id);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut backoff = std::time::Duration::from_millis(2);
         let mut appeared = false;
-        for _ in 0..50 {
+        loop {
             if qmp_path.exists() {
                 appeared = true;
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            tokio::time::sleep(backoff.min(deadline - now)).await;
+            backoff = (backoff * 2).min(std::time::Duration::from_millis(25));
         }
         if !appeared {
             let serial_tail = crate::tail_lines(&self.serial_log(id), 20);

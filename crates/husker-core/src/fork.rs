@@ -540,13 +540,15 @@ impl<B: VmmBackend> HuskerCore<B> {
         const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
         let deadline = tokio::time::Instant::now() + BUDGET;
         let mut last_error: Option<CoreError> = None;
+        let mut backoff = std::time::Duration::from_millis(10);
         loop {
             let attempt = tokio::time::timeout_at(deadline, async {
                 let stream = self
                     .vmm
                     .vsock_connect(fork_id, husker_agent_proto::AGENT_VSOCK_PORT)
                     .await?;
-                let mut conn = crate::agent_client::AgentConnection::new(stream);
+                let mut conn = crate::agent_client::AgentConnection::new(stream)
+                    .with_protocol_cache(Arc::clone(&self.guest_protocol_versions), fork_id);
                 conn.restore_guest(true, Some(fork_name)).await?;
                 if let Some((guest_ip, prefix_len, gateway, mac)) = identity {
                     conn.reconfigure_network(
@@ -610,12 +612,15 @@ impl<B: VmmBackend> HuskerCore<B> {
                     )));
                 }
                 Err(e) => {
-                    if tokio::time::Instant::now() >= deadline {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
                         return Err(timed_out(Some(e)));
                     }
                     debug!(fork = %fork_name, error = %e, "fork guest re-home attempt failed; retrying");
                     last_error = Some(e);
-                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    let sleep = backoff.min(deadline - now);
+                    tokio::time::sleep(sleep).await;
+                    backoff = (backoff * 2).min(std::time::Duration::from_millis(300));
                 }
             }
         }

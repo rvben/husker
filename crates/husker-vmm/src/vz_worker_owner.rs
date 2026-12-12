@@ -192,7 +192,10 @@ impl WorkerOwner {
         if tokio::time::Instant::now() >= self.deadline {
             return Err(error("worker lifetime expired before launch"));
         }
-        self.executable.verify()?;
+        let executable = self.executable.clone();
+        tokio::task::spawn_blocking(move || executable.verify())
+            .await
+            .map_err(error)??;
         let directory = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -352,6 +355,7 @@ impl WorkerOwner {
         };
         vz_worker::validate_request(&request, id)?;
         let connection = async {
+            let mut backoff = Duration::from_millis(2);
             let mut stream = loop {
                 {
                     let mut state = self.process.lock().await;
@@ -374,7 +378,8 @@ impl WorkerOwner {
                             std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                         ) =>
                     {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_millis(20));
                     }
                     Err(failure) => return Err(error(failure)),
                 }

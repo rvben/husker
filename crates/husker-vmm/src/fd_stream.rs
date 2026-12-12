@@ -89,11 +89,16 @@ impl AsyncRead for FdStream {
                 let b = buf.initialize_unfilled();
                 // Safety: fd is a valid open descriptor (owned by AsyncFd).
                 // b is a valid, writable buffer. read(2) returns bytes read or -1.
-                let n = unsafe { libc::read(fd, b.as_mut_ptr().cast::<libc::c_void>(), b.len()) };
-                if n >= 0 {
-                    Ok(n as usize)
-                } else {
-                    Err(io::Error::last_os_error())
+                loop {
+                    let n =
+                        unsafe { libc::read(fd, b.as_mut_ptr().cast::<libc::c_void>(), b.len()) };
+                    if n >= 0 {
+                        return Ok(n as usize);
+                    }
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::Interrupted {
+                        return Err(err);
+                    }
                 }
             }) {
                 Ok(result) => {
@@ -119,11 +124,16 @@ impl AsyncWrite for FdStream {
                 let fd = inner.get_ref().as_raw_fd();
                 // Safety: fd is a valid open descriptor. buf is a valid readable
                 // slice. write(2) returns bytes written or -1.
-                let n = unsafe { libc::write(fd, buf.as_ptr().cast::<libc::c_void>(), buf.len()) };
-                if n >= 0 {
-                    Ok(n as usize)
-                } else {
-                    Err(io::Error::last_os_error())
+                loop {
+                    let n =
+                        unsafe { libc::write(fd, buf.as_ptr().cast::<libc::c_void>(), buf.len()) };
+                    if n >= 0 {
+                        return Ok(n as usize);
+                    }
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::Interrupted {
+                        return Err(err);
+                    }
                 }
             }) {
                 Ok(result) => return Poll::Ready(result),

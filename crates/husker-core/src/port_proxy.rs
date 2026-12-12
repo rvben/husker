@@ -37,7 +37,9 @@ pub struct DirectIpDialer;
 impl GuestDialer for DirectIpDialer {
     type Stream = TcpStream;
     async fn dial(&self, guest_ip: Ipv4Addr, guest_port: u16) -> io::Result<TcpStream> {
-        TcpStream::connect(SocketAddr::new(IpAddr::V4(guest_ip), guest_port)).await
+        let stream = TcpStream::connect(SocketAddr::new(IpAddr::V4(guest_ip), guest_port)).await?;
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
     }
 }
 
@@ -400,12 +402,25 @@ fn set_cloexec(stream: &std::net::TcpStream) -> io::Result<()> {
     Ok(())
 }
 
+/// Upper bound on concurrent relay tasks per macOS userspace forward. A client
+/// that opens many connections and lets them idle cannot spawn unbounded relay
+/// tasks; once the cap is reached the accept loop applies backpressure (new
+/// connections wait in the kernel backlog) until an existing relay finishes.
 #[cfg(not(feature = "linux-net"))]
-/// Upper bound on concurrent relay tasks per forward. A client that opens many
-/// connections and lets them idle cannot spawn unbounded relay tasks; once the
-/// cap is reached the accept loop applies backpressure (new connections wait in
-/// the kernel backlog) until an existing relay finishes.
 const MAX_CONCURRENT_RELAYS: usize = 512;
+
+/// Buffer size per direction for userspace TCP port-forward relays (64 KiB vs
+/// Tokio's 8 KiB default, cutting copy syscalls 8x on bulk traffic).
+const RELAY_BUF_SIZE: usize = 64 * 1024;
+
+/// Whether an `accept(2)` error indicates a permanently broken listener socket
+/// rather than a transient resource condition (`EMFILE`, `ENFILE`, `ECONNABORTED`).
+fn is_fatal_accept_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP)
+    )
+}
 
 #[cfg(not(feature = "linux-net"))]
 async fn accept_loop<D: GuestDialer>(
@@ -415,20 +430,36 @@ async fn accept_loop<D: GuestDialer>(
     guest_port: u16,
 ) {
     let relay_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_RELAYS));
+    let mut err_backoff = std::time::Duration::from_millis(50);
     loop {
-        let (mut inbound, peer) = match listener.accept().await {
-            Ok(pair) => pair,
-            Err(e) => {
-                warn!(error = %e, "port-forward accept failed; stopping listener");
-                return;
-            }
-        };
-        // Wait for a relay slot before taking on the connection. The permit is
-        // held for the connection's lifetime and released when the relay task ends.
+        // Wait for a relay slot before accepting so excess connections remain
+        // in the kernel backlog instead of consuming file descriptors.
         let permit = match Arc::clone(&relay_slots).acquire_owned().await {
             Ok(p) => p,
             Err(_) => return, // semaphore closed: proxy shutting down
         };
+        let (mut inbound, peer) = match listener.accept().await {
+            Ok(pair) => {
+                err_backoff = std::time::Duration::from_millis(50);
+                pair
+            }
+            Err(e) => {
+                drop(permit);
+                if is_fatal_accept_error(&e) {
+                    warn!(error = %e, "port-forward listener closed; stopping accept loop");
+                    return;
+                }
+                warn!(
+                    error = %e,
+                    backoff_ms = err_backoff.as_millis() as u64,
+                    "port-forward accept failed; retrying after backoff"
+                );
+                tokio::time::sleep(err_backoff).await;
+                err_backoff = (err_backoff * 2).min(std::time::Duration::from_secs(1));
+                continue;
+            }
+        };
+        let _ = inbound.set_nodelay(true);
         // Clone the dialer INTO the task so the returned future owns its
         // captures and is `'static` for tokio::spawn.
         let dialer = dialer.clone();
@@ -437,7 +468,13 @@ async fn accept_loop<D: GuestDialer>(
             match dialer.dial(guest_ip, guest_port).await {
                 Ok(mut upstream) => {
                     debug!(%peer, %guest_ip, guest_port, "port-forward connection open");
-                    if let Err(e) = tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await
+                    if let Err(e) = tokio::io::copy_bidirectional_with_sizes(
+                        &mut inbound,
+                        &mut upstream,
+                        RELAY_BUF_SIZE,
+                        RELAY_BUF_SIZE,
+                    )
+                    .await
                     {
                         debug!(%peer, error = %e, "port-forward connection closed with error");
                     }
@@ -463,12 +500,26 @@ async fn guarded_accept_loop<D: GuestDialer>(
     vm_id: Uuid,
     sessions: Arc<Mutex<HashMap<Uuid, u64>>>,
 ) {
+    let mut err_backoff = std::time::Duration::from_millis(50);
     loop {
         let (inbound, peer) = match listener.accept().await {
-            Ok(pair) => pair,
+            Ok(pair) => {
+                err_backoff = std::time::Duration::from_millis(50);
+                pair
+            }
             Err(e) => {
-                warn!(error = %e, "guarded port-forward accept failed; stopping listener");
-                return;
+                if is_fatal_accept_error(&e) {
+                    warn!(error = %e, "guarded port-forward listener closed; stopping accept loop");
+                    return;
+                }
+                warn!(
+                    error = %e,
+                    backoff_ms = err_backoff.as_millis() as u64,
+                    "guarded port-forward accept failed; retrying after backoff"
+                );
+                tokio::time::sleep(err_backoff).await;
+                err_backoff = (err_backoff * 2).min(std::time::Duration::from_secs(1));
+                continue;
             }
         };
         spawn_guarded_relay(
@@ -497,13 +548,21 @@ fn spawn_guarded_relay<D: GuestDialer>(
     vm_id: Uuid,
     sessions: Arc<Mutex<HashMap<Uuid, u64>>>,
 ) {
+    let _ = inbound.set_nodelay(true);
     tokio::spawn(async move {
         *sessions.lock().entry(vm_id).or_insert(0) += 1;
         let _guard = ActiveSessionGuard::from_parts(Arc::clone(&sessions), vm_id);
         match dialer.dial(guest_ip, guest_port).await {
             Ok(mut upstream) => {
                 debug!(%peer, %guest_ip, guest_port, "guarded port-forward connection open");
-                if let Err(e) = tokio::io::copy_bidirectional(&mut inbound, &mut upstream).await {
+                if let Err(e) = tokio::io::copy_bidirectional_with_sizes(
+                    &mut inbound,
+                    &mut upstream,
+                    RELAY_BUF_SIZE,
+                    RELAY_BUF_SIZE,
+                )
+                .await
+                {
                     debug!(%peer, error = %e, "guarded port-forward connection closed with error");
                 }
             }

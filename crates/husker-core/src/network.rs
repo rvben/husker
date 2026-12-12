@@ -213,6 +213,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         guest_port: u16,
         bind_addr: Option<std::net::IpAddr>,
     ) -> Result<husker_state::PortForwardRecord, CoreError> {
+        let _guard = self.vm_name_lock(name).lock_owned().await;
         let record = self.lookup_vm(name)?;
 
         if record.network != NetworkMode::Nat {
@@ -301,11 +302,24 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// Remove a port forward.
     #[cfg(feature = "linux-net")]
     pub async fn remove_port_forward(&self, name: &str, host_port: u16) -> Result<(), CoreError> {
+        let _guard = self.vm_name_lock(name).lock_owned().await;
         let record = self.lookup_vm(name)?;
         let tap_name = record
             .tap_device
             .as_deref()
             .ok_or_else(|| CoreError::VmNotFound(format!("{name}: no TAP device")))?;
+
+        // Match macOS semantics: only remove a forward owned by this VM.
+        // Deleting an unscoped host_port could drop another VM's row and orphan
+        // its nftables rule; treat non-owned ports as an idempotent no-op.
+        let owned = self
+            .state
+            .list_port_forwards_for_vm(record.id)?
+            .into_iter()
+            .any(|pf| pf.host_port == host_port);
+        if !owned {
+            return Ok(());
+        }
 
         self.host_network
             .remove_port_forward(host_port, tap_name, &self.bridge_name)

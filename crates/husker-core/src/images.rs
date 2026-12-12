@@ -1,6 +1,5 @@
 use super::*;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
 
 impl<B: VmmBackend> HuskerCore<B> {
     /// Import an image into the managed image catalog.
@@ -373,22 +372,25 @@ async fn verify_catalog_artifact(image: &ImageRecord, expected: &str) -> Result<
 }
 
 async fn sha256_file(path: &Path) -> Result<String, CoreError> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(husker_storage::StorageError::Io)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 1024 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .await
-            .map_err(husker_storage::StorageError::Io)?;
-        if read == 0 {
-            break;
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut file = std::fs::File::open(&path).map_err(husker_storage::StorageError::Io)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0_u8; 1024 * 1024];
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .map_err(husker_storage::StorageError::Io)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
         }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+        Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+    })
+    .await
+    .map_err(|e| CoreError::Storage(husker_storage::StorageError::Io(std::io::Error::other(e))))?
 }
 
 #[cfg(feature = "linux-net")]

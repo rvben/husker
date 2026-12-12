@@ -1401,6 +1401,7 @@ impl<B: VmmBackend> HuskerCore<B> {
                 self.cancel_userdata_job(record.id).await;
                 let _ = tokio::fs::remove_dir_all(self.suspend_slot_dir(record.id)).await;
                 self.state.mark_vm_stopped(record.id)?;
+                self.guest_protocol_versions.lock().remove(&record.id);
                 self.finish_userdata_interruption(record.id);
                 return Ok(());
             }
@@ -1423,6 +1424,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             self.finish_userdata_interruption(record.id);
             return Err(error.into());
         }
+        self.guest_protocol_versions.lock().remove(&record.id);
         self.finish_userdata_interruption(record.id);
         // macOS userspace forwards are bound to the running instance: tear them
         // down on stop. The name lock acquired above is still held.
@@ -1802,6 +1804,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         self.control_plane_last_active.lock().remove(&record.id);
         self.network_last_active.lock().remove(&record.id);
         self.active_sessions.lock().remove(&record.id);
+        self.guest_protocol_versions.lock().remove(&record.id);
 
         if let Some(pool) = owning_pool {
             self.state.retire_pool_template(pool.id, record.id)?;
@@ -1822,9 +1825,22 @@ impl<B: VmmBackend> HuskerCore<B> {
         Ok(self.state.count_vms()?)
     }
 
+    /// Aggregate VM state and per-service counts directly in SQL.
+    pub fn vm_fleet_stats(&self) -> Result<husker_state::VmFleetStats, CoreError> {
+        Ok(self.state.vm_fleet_stats()?)
+    }
+
     /// Return the durable hard-lifetime policy for a VM generation.
     pub fn get_vm_expiration(&self, vm_id: Uuid) -> Result<Option<VmExpirationRecord>, CoreError> {
         Ok(self.state.get_vm_expiration(vm_id)?)
+    }
+
+    /// Fetch hard-lifetime policies for a specific set of VM IDs.
+    pub fn get_vm_expirations_for_ids(
+        &self,
+        vm_ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, VmExpirationRecord>, CoreError> {
+        Ok(self.state.get_vm_expirations_for_ids(vm_ids)?)
     }
 
     /// List all configured hard-lifetime policies.
@@ -1918,12 +1934,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         limit: Option<usize>,
     ) -> Result<VmPage, CoreError> {
         use futures_util::stream::StreamExt;
-        let vms = self.state.list_vms()?;
-        let total = vms.len();
-        let page = vms
-            .into_iter()
-            .skip(offset)
-            .take(limit.unwrap_or(usize::MAX));
+        let (page, total) = self.state.list_vms_page(offset, limit)?;
         // Each VM's refresh does a backend liveness probe and (for EFI VMs) a vsock
         // round-trip that can each block up to ~1s. Running them sequentially makes
         // `list` O(N x 2s) worst-case; overlap the I/O waits with bounded, in-order

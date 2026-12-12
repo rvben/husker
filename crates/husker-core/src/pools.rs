@@ -161,20 +161,36 @@ impl<B: VmmBackend> HuskerCore<B> {
         let args: Vec<_> = check.argv[1..].iter().map(String::as_str).collect();
         let mut last_failure = None;
         let poll = async {
+            let mut conn: Option<agent_client::AgentConnection<B::VsockStream>> = None;
+            let mut backoff = Duration::from_millis(25);
             loop {
                 let attempt = async {
-                    let stream = self
-                        .vmm
-                        .vsock_connect(vm, husker_agent_proto::AGENT_VSOCK_PORT)
-                        .await?;
+                    if conn.is_none() {
+                        let stream = self
+                            .vmm
+                            .vsock_connect(vm, husker_agent_proto::AGENT_VSOCK_PORT)
+                            .await?;
+                        conn = Some(
+                            agent_client::AgentConnection::new(stream)
+                                .with_protocol_cache(Arc::clone(&self.guest_protocol_versions), vm),
+                        );
+                    }
                     let remaining = deadline
                         .saturating_duration_since(Instant::now())
                         .as_secs()
                         .max(1);
-                    let result = agent_client::AgentConnection::new(stream)
+                    let result = conn
+                        .as_mut()
+                        .expect("connection established above")
                         .exec_with_timeout(&check.argv[0], &args, None, &[], Some(remaining))
-                        .await?;
-                    Ok::<i32, CoreError>(result.exit_code)
+                        .await;
+                    match result {
+                        Ok(res) => Ok::<i32, CoreError>(res.exit_code),
+                        Err(err) => {
+                            conn = None;
+                            Err(err.into())
+                        }
+                    }
                 };
                 last_failure = Some(match attempt.await {
                     Ok(0) => return Ok(()),
@@ -188,10 +204,14 @@ impl<B: VmmBackend> HuskerCore<B> {
                             AgentError::Protocol(husker_agent_proto::ProtocolError::Io(_))
                             | AgentError::UnexpectedResponse,
                         )),
-                    ) => error,
+                    ) => {
+                        conn = None;
+                        error
+                    }
                     Err(error) => return Err(error),
                 });
-                sleep(Duration::from_millis(250)).await;
+                sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_millis(250));
             }
         };
         match timeout_at(deadline, poll).await {

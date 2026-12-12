@@ -159,6 +159,9 @@ impl Drop for RootfsAlias {
     }
 }
 
+/// Cached `firecracker --version` result keyed by binary `(dev, ino, size, mtime)`.
+type CachedFcVersion = ((u64, u64, u64, std::time::SystemTime), (u32, u32, u32));
+
 /// Firecracker VMM backend.
 ///
 /// Communicates with each Firecracker process via its HTTP-over-Unix-socket API.
@@ -169,6 +172,7 @@ pub struct FirecrackerBackend {
     instances: Arc<Mutex<HashMap<Uuid, FcInstance>>>,
     /// Pre-allocation children survive cancelled observations until confirmed reap.
     version_probes: Mutex<HashMap<Uuid, tokio::process::Child>>,
+    cached_version: std::sync::Mutex<Option<CachedFcVersion>>,
     cgroup: std::sync::Arc<crate::cgroup::CgroupSupervisor>,
 }
 
@@ -228,6 +232,135 @@ fn parse_firecracker_version(output: &str) -> Option<(u32, u32, u32)> {
     })
 }
 
+/// Reusable HTTP/1.1 keep-alive connection to a Firecracker API Unix socket.
+///
+/// Reuses one UDS connection and HTTP handshake across a sequence of config
+/// calls (such as `spawn_and_configure`), transparently opening a fresh
+/// connection if the server closes the previous one between calls.
+struct FcKeepAlive<'a> {
+    socket_path: &'a Path,
+    pending_stream: Option<UnixStream>,
+    conn: Option<(
+        hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+        tokio::task::JoinHandle<()>,
+    )>,
+}
+
+impl<'a> FcKeepAlive<'a> {
+    fn new(socket_path: &'a Path, initial_stream: Option<UnixStream>) -> Self {
+        Self {
+            socket_path,
+            pending_stream: initial_stream,
+            conn: None,
+        }
+    }
+
+    async fn put(&mut self, path: &str, body: &serde_json::Value) -> Result<(), VmmError> {
+        const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+        let budget = std::time::Duration::from_secs(10);
+        let body_bytes =
+            serde_json::to_vec(body).map_err(|e| VmmError::ApiError(format!("serialize: {e}")))?;
+
+        tokio::time::timeout(budget, async {
+            // Confirm any cached keep-alive connection is ready BEFORE writing
+            // request bytes. If the server closed it between calls, reconnect
+            // cleanly; once `send_request` is invoked we never blindly resend
+            // (so non-idempotent actions like `InstanceStart` are sent at most once).
+            if let Some((sender, _)) = self.conn.as_mut()
+                && sender.ready().await.is_err()
+                && let Some((_, old)) = self.conn.take()
+            {
+                old.abort();
+            }
+
+            let (sender, _) = match self.conn.as_mut() {
+                Some(existing) => existing,
+                None => {
+                    let stream = match self.pending_stream.take() {
+                        Some(s) => s,
+                        None => UnixStream::connect(self.socket_path).await.map_err(|e| {
+                            VmmError::ApiError(format!("connect Firecracker API: {e}"))
+                        })?,
+                    };
+                    let (mut sender, connection) =
+                        hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                            .await
+                            .map_err(|e| {
+                                VmmError::ApiError(format!("Firecracker HTTP handshake: {e}"))
+                            })?;
+                    let handle = tokio::spawn(async move {
+                        let _ = connection.await;
+                    });
+                    sender.ready().await.map_err(|e| {
+                        handle.abort();
+                        VmmError::ApiError(format!("Firecracker HTTP ready: {e}"))
+                    })?;
+                    self.conn = Some((sender, handle));
+                    self.conn.as_mut().expect("inserted above")
+                }
+            };
+
+            let req = Request::builder()
+                .method("PUT")
+                .uri(path)
+                .header("Host", "localhost")
+                .header("Content-Type", "application/json")
+                .body(Full::new(Bytes::from(body_bytes)))
+                .map_err(|e| VmmError::ApiError(format!("build request: {e}")))?;
+
+            let resp = match sender.send_request(req).await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    if let Some((_, old)) = self.conn.take() {
+                        old.abort();
+                    }
+                    return Err(VmmError::ApiError(format!("PUT {path}: {e}")));
+                }
+            };
+
+            let status = resp.status();
+            let mut response = resp.into_body();
+            let mut retained = Vec::new();
+            while let Some(frame) = response.frame().await {
+                let frame =
+                    frame.map_err(|e| VmmError::ApiError(format!("read response body: {e}")))?;
+                if let Ok(data) = frame.into_data() {
+                    if data.len() > MAX_RESPONSE_BYTES - retained.len() {
+                        return Err(VmmError::ApiError(format!(
+                            "PUT {path} response exceeds 64 KiB"
+                        )));
+                    }
+                    retained.extend_from_slice(&data);
+                }
+            }
+            if !status.is_success() {
+                let detail = String::from_utf8_lossy(&retained[..retained.len().min(4096)]);
+                return Err(VmmError::ApiError(format!(
+                    "PUT {path} returned {status}: {detail}{}",
+                    if retained.len() > 4096 {
+                        " [error body truncated]"
+                    } else {
+                        ""
+                    }
+                )));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| {
+            VmmError::ApiError(format!("PUT {path} timed out after {}s", budget.as_secs()))
+        })?
+    }
+}
+
+impl Drop for FcKeepAlive<'_> {
+    fn drop(&mut self) {
+        if let Some((_, handle)) = self.conn.take() {
+            handle.abort();
+        }
+    }
+}
+
 impl FirecrackerBackend {
     #[cfg(target_os = "linux")]
     async fn remove_recovered_runtime(&self, id: Uuid) -> Result<(), VmmError> {
@@ -252,16 +385,45 @@ impl FirecrackerBackend {
             runtime_dir: runtime_dir.into(),
             instances: Arc::new(Mutex::new(HashMap::new())),
             version_probes: Mutex::new(HashMap::new()),
+            cached_version: std::sync::Mutex::new(None),
             creation_locks: crate::creation::CreationLocks::default(),
             cgroup,
         }
     }
 
+    fn binary_identity(&self) -> Option<(u64, u64, u64, std::time::SystemTime)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(&self.firecracker_bin).ok()?;
+        let mtime = meta.modified().ok()?;
+        Some((meta.dev(), meta.ino(), meta.len(), mtime))
+    }
+
     /// Fail with a clear message when the installed Firecracker is too old to
     /// fork (it would otherwise reject the `network_overrides` / `vsock_override`
-    /// fields with an opaque 400). Run `firecracker --version` and compare.
+    /// fields with an opaque 400). Run `firecracker --version` and compare,
+    /// caching the result by binary identity so concurrent forks never
+    /// serialize on a subprocess spawn.
     async fn assert_firecracker_supports_fork(&self, id: Uuid) -> Result<(), VmmError> {
         use tokio::io::AsyncReadExt;
+        let identity = self.binary_identity();
+        if let Some(identity) = identity
+            && let Some((cached_id, version)) = *self
+                .cached_version
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+            && cached_id == identity
+        {
+            if version < FORK_MIN_FIRECRACKER {
+                let (mi, mj, mp) = FORK_MIN_FIRECRACKER;
+                let (a, b, c) = version;
+                return Err(VmmError::Unsupported(format!(
+                    "husker fork requires Firecracker >= {mi}.{mj}.{mp} (it rebinds the host TAP and \
+                     the vsock socket on snapshot restore via `network_overrides` + `vsock_override`); \
+                     found {a}.{b}.{c}. Upgrade firecracker."
+                )));
+            }
+            return Ok(());
+        }
         let mut probes = self.version_probes.lock().await;
         if probes.contains_key(&id) {
             return Err(VmmError::InvalidConfig(
@@ -320,6 +482,12 @@ impl FirecrackerBackend {
                 text.trim()
             ))
         })?;
+        if let Some(identity) = identity {
+            *self
+                .cached_version
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((identity, version));
+        }
         if version < FORK_MIN_FIRECRACKER {
             let (mi, mj, mp) = FORK_MIN_FIRECRACKER;
             let (a, b, c) = version;
@@ -339,11 +507,13 @@ impl FirecrackerBackend {
         use std::time::Duration;
 
         tokio::time::timeout(Duration::from_secs(5), async {
+            let mut backoff = Duration::from_millis(2);
             loop {
                 match UnixStream::connect(path).await {
                     Ok(stream) => return Ok(stream),
                     Err(error) if matches!(error.kind(), NotFound | ConnectionRefused) => {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_millis(25));
                     }
                     Err(error) => {
                         return Err(VmmError::ApiError(format!(
@@ -686,55 +856,54 @@ impl FirecrackerBackend {
             .map(|path| Self::path_to_str(path, "initrd_path"))
             .transpose()?;
 
+        // Keep a single HTTP/1.1 connection open across all configuration PUTs
+        // (Firecracker's micro_http supports keep-alive), falling back to a fresh
+        // UDS connect if the server closes the connection between calls.
+        let mut fc_conn = FcKeepAlive::new(socket_path, Some(api));
+
         // Boot source
         let boot_source = Self::boot_source_payload(kernel_path_str, &kernel_args, initrd_path_str);
-        Self::fc_request(
-            std::future::ready(Ok(api)),
-            "PUT",
-            "/boot-source",
-            Some(&boot_source),
-        )
-        .await?;
+        fc_conn.put("/boot-source", &boot_source).await?;
 
         // Root drive
-        Self::fc_put(
-            socket_path,
-            "/drives/rootfs",
-            &serde_json::json!({
-                "drive_id": "rootfs",
-                "path_on_host": rootfs_path_str,
-                "is_root_device": true,
-                "is_read_only": false,
-            }),
-        )
-        .await?;
-
-        // Volume drive (second virtio disk, /dev/vdb in the guest)
-        if let Some(ref vol_path) = config.volume_path {
-            let vol_path_str = Self::path_to_str(vol_path, "volume_path")?;
-            Self::fc_put(
-                socket_path,
-                "/drives/volume",
+        fc_conn
+            .put(
+                "/drives/rootfs",
                 &serde_json::json!({
-                    "drive_id": "volume",
-                    "path_on_host": vol_path_str,
-                    "is_root_device": false,
+                    "drive_id": "rootfs",
+                    "path_on_host": rootfs_path_str,
+                    "is_root_device": true,
                     "is_read_only": false,
                 }),
             )
             .await?;
+
+        // Volume drive (second virtio disk, /dev/vdb in the guest)
+        if let Some(ref vol_path) = config.volume_path {
+            let vol_path_str = Self::path_to_str(vol_path, "volume_path")?;
+            fc_conn
+                .put(
+                    "/drives/volume",
+                    &serde_json::json!({
+                        "drive_id": "volume",
+                        "path_on_host": vol_path_str,
+                        "is_root_device": false,
+                        "is_read_only": false,
+                    }),
+                )
+                .await?;
         }
 
         // Machine config
-        Self::fc_put(
-            socket_path,
-            "/machine-config",
-            &serde_json::json!({
-                "vcpu_count": config.vcpu_count,
-                "mem_size_mib": config.mem_size_mib,
-            }),
-        )
-        .await?;
+        fc_conn
+            .put(
+                "/machine-config",
+                &serde_json::json!({
+                    "vcpu_count": config.vcpu_count,
+                    "mem_size_mib": config.mem_size_mib,
+                }),
+            )
+            .await?;
 
         // Network interface (optional)
         if let Some(ref tap) = config.tap_device {
@@ -742,52 +911,52 @@ impl FirecrackerBackend {
                 .guest_mac
                 .clone()
                 .unwrap_or_else(|| "AA:FC:00:00:00:01".into());
-            Self::fc_put(
-                socket_path,
-                "/network-interfaces/eth0",
-                &serde_json::json!({
-                    "iface_id": "eth0",
-                    "guest_mac": mac,
-                    "host_dev_name": tap,
-                }),
-            )
-            .await?;
+            fc_conn
+                .put(
+                    "/network-interfaces/eth0",
+                    &serde_json::json!({
+                        "iface_id": "eth0",
+                        "guest_mac": mac,
+                        "host_dev_name": tap,
+                    }),
+                )
+                .await?;
         }
 
         // Vsock
-        Self::fc_put(
-            socket_path,
-            "/vsock",
-            &serde_json::json!({
-                "guest_cid": config.vsock_cid,
-                "uds_path": vsock_path_str,
-            }),
-        )
-        .await?;
-
-        // Balloon device (must be configured before InstanceStart)
-        if config.balloon {
-            Self::fc_put(
-                socket_path,
-                "/balloon",
+        fc_conn
+            .put(
+                "/vsock",
                 &serde_json::json!({
-                    "amount_mib": 0,
-                    "deflate_on_oom": true,
-                    "stats_polling_interval_s": 0,
+                    "guest_cid": config.vsock_cid,
+                    "uds_path": vsock_path_str,
                 }),
             )
             .await?;
+
+        // Balloon device (must be configured before InstanceStart)
+        if config.balloon {
+            fc_conn
+                .put(
+                    "/balloon",
+                    &serde_json::json!({
+                        "amount_mib": 0,
+                        "deflate_on_oom": true,
+                        "stats_polling_interval_s": 0,
+                    }),
+                )
+                .await?;
         }
 
         // Start the VM
-        Self::fc_put(
-            socket_path,
-            "/actions",
-            &serde_json::json!({
-                "action_type": "InstanceStart",
-            }),
-        )
-        .await?;
+        fc_conn
+            .put(
+                "/actions",
+                &serde_json::json!({
+                    "action_type": "InstanceStart",
+                }),
+            )
+            .await?;
 
         let info = VmInfo {
             id,
@@ -2897,6 +3066,90 @@ mod tests {
         assert!(
             matches!(err, VmmError::Unsupported(_)),
             "expected Unsupported, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fc_keep_alive_reuses_connection_reconnects_on_close_and_never_resends() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("fc-keepalive.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let requests_srv = Arc::clone(&requests);
+
+        let server = tokio::spawn(async move {
+            // Connection 1: serve two keep-alive requests, then close cleanly.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            for _ in 0..2 {
+                let n = s1.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                requests_srv.fetch_add(1, Ordering::SeqCst);
+                s1.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+            drop(s1);
+
+            // Connection 2: server closes mid-request (after reading the PUT)
+            // without sending a response. FcKeepAlive must return Err and MUST
+            // NOT open a 3rd connection to resend the request.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let n = s2.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            requests_srv.fetch_add(1, Ordering::SeqCst);
+            drop(s2);
+        });
+
+        let mut fc = FcKeepAlive::new(&sock_path, None);
+        fc.put("/boot-source", &serde_json::json!({"a": 1}))
+            .await
+            .unwrap();
+        fc.put("/drives/rootfs", &serde_json::json!({"b": 2}))
+            .await
+            .unwrap();
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "first two PUTs must share one UDS connection"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+        // Give the server's close on connection 1 a moment to propagate so
+        // `sender.ready().await` observes EOF before sending request 3.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let err = fc
+            .put(
+                "/actions",
+                &serde_json::json!({"action_type": "InstanceStart"}),
+            )
+            .await
+            .expect_err("mid-request EOF must fail without resending");
+        assert!(
+            matches!(err, VmmError::ApiError(_)),
+            "expected ApiError, got {err:?}"
+        );
+
+        server.await.unwrap();
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "must reconnect once after idle close, never resend after send_request"
+        );
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            3,
+            "InstanceStart must be sent at most once"
         );
     }
 }

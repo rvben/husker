@@ -181,15 +181,15 @@ pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
     write: &mut W,
     value: &T,
 ) -> Result<(), VmmError> {
-    let data = serde_json::to_vec(value).map_err(protocol_error)?;
-    if !(1..=MAX_FRAME_BYTES).contains(&data.len()) {
+    let mut frame = Vec::with_capacity(256);
+    frame.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut frame, value).map_err(protocol_error)?;
+    let len = frame.len() - 4;
+    if !(1..=MAX_FRAME_BYTES).contains(&len) {
         return Err(protocol_error("frame outside 1..=64 KiB bound"));
     }
-    write
-        .write_u32(data.len() as u32)
-        .await
-        .map_err(protocol_error)?;
-    write.write_all(&data).await.map_err(protocol_error)?;
+    frame[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    write.write_all(&frame).await.map_err(protocol_error)?;
     write.flush().await.map_err(protocol_error)
 }
 
@@ -396,8 +396,13 @@ pub async fn serve(
                                     .await,
                                     Ok(Ok(()))
                                 ) {
-                                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut guest)
-                                        .await;
+                                    let _ = tokio::io::copy_bidirectional_with_sizes(
+                                        &mut stream,
+                                        &mut guest,
+                                        64 * 1024,
+                                        64 * 1024,
+                                    )
+                                    .await;
                                 }
                                 return;
                             }

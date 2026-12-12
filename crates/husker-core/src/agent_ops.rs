@@ -165,7 +165,7 @@ impl<B: VmmBackend> HuskerCore<B> {
     where
         B: 'static,
     {
-        let record = self.lookup_vm(name)?;
+        let mut record = self.lookup_vm(name)?;
         if record.state == VmLifecycleState::Suspended {
             if record.auto_resume {
                 if self.resume_vm(name).await? {
@@ -173,6 +173,9 @@ impl<B: VmmBackend> HuskerCore<B> {
                         .auto_resumed_control_plane_total
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                // Re-read after resume: the state (and, on Linux, the vsock CID)
+                // may have changed.
+                record = self.lookup_vm(name)?;
             } else {
                 return Err(CoreError::InvalidState {
                     name: name.into(),
@@ -181,9 +184,6 @@ impl<B: VmmBackend> HuskerCore<B> {
                 });
             }
         }
-        // Re-read after a possible resume: the state (and, on Linux, the
-        // vsock CID) may have changed.
-        let record = self.lookup_vm(name)?;
         if record.state != VmLifecycleState::Running {
             return Err(CoreError::InvalidState {
                 name: name.into(),
@@ -210,7 +210,9 @@ impl<B: VmmBackend> HuskerCore<B> {
             .vmm
             .vsock_connect(record.id, husker_agent_proto::AGENT_VSOCK_PORT)
             .await?;
-        Ok(AgentConnection::new(stream).with_session_guard(guard))
+        Ok(AgentConnection::new(stream)
+            .with_protocol_cache(Arc::clone(&self.guest_protocol_versions), record.id)
+            .with_session_guard(guard))
     }
 
     /// Connect to the guest agent, retrying transient failures with backoff.
@@ -245,11 +247,11 @@ impl<B: VmmBackend> HuskerCore<B> {
         let _hold_guard = self.begin_session(record.id);
 
         let started = tokio::time::Instant::now();
-        // VZ returns from starting a direct-kernel VM before the guest agent
-        // binds. Probe more frequently during that short startup window.
-        let fast_retry_until = (record.vmm == husker_vmm::BackendKind::AppleVz
-            && record.boot_mode == BootKind::DirectKernel)
-            .then_some(started + std::time::Duration::from_millis(400));
+        // Direct-kernel microVMs (Firecracker, QEMU, Apple VZ) bind the guest
+        // agent within ~100-1000ms. Poll frequently during that first second
+        // (avoiding multi-hundred-millisecond gaps) before exponentially backing off.
+        let fast_retry_until = (record.boot_mode == BootKind::DirectKernel)
+            .then_some(started + std::time::Duration::from_secs(1));
         let mut backoff = std::time::Duration::from_millis(200);
         let max_backoff = std::time::Duration::from_secs(2);
         // Shrink the deadline by one attempt window so a final attempt that

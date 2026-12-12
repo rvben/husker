@@ -1089,6 +1089,10 @@ pub struct HuskerCore<B: VmmBackend> {
     /// that work to once per `DIAGNOSTICS_CACHE_TTL` even under frequent metrics
     /// scrapes. Shared by `/v1/metrics` and `/v1/diagnostics`.
     diagnostics_cache: parking_lot::Mutex<Option<(std::time::Instant, DiagnosticsReport)>>,
+    /// Cached guest agent protocol version per live VM generation, avoiding
+    /// redundant `GuestInfo` vsock round-trips on chunked writes, execs, and
+    /// session calls.
+    guest_protocol_versions: Arc<parking_lot::Mutex<std::collections::HashMap<Uuid, u32>>>,
     #[cfg(feature = "linux-net")]
     ovmf_code_path: PathBuf,
     #[cfg(feature = "linux-net")]
@@ -1337,6 +1341,9 @@ impl<B: VmmBackend> HuskerCore<B> {
             storage_volume: false,
             resource_limits: false,
             diagnostics_cache: parking_lot::Mutex::new(None),
+            guest_protocol_versions: Arc::new(parking_lot::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             ovmf_code_path: PathBuf::from("/usr/share/OVMF/OVMF_CODE_4M.fd"),
             ovmf_vars_template_path: PathBuf::from("/usr/share/OVMF/OVMF_VARS_4M.fd"),
             embedded_agent: &[],
@@ -1403,6 +1410,9 @@ impl<B: VmmBackend> HuskerCore<B> {
             storage_volume: false,
             resource_limits: false,
             diagnostics_cache: parking_lot::Mutex::new(None),
+            guest_protocol_versions: Arc::new(parking_lot::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             embedded_agent: &[],
             embedded_agent_sha256: None,
             default_kernel: None,
