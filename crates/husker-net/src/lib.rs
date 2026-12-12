@@ -1259,173 +1259,82 @@ pub async fn init_nat(
     );
 
     // IP forwarding is required for NAT to route packets between bridge
-    // and external interfaces.
-    run_cmd("sysctl", &["-w", "net.ipv4.ip_forward=1"]).await?;
+    // and external interfaces. Write `/proc/sys` directly to avoid spawning
+    // `sysctl`, falling back to `sysctl -w` if direct write fails.
+    if tokio::fs::write("/proc/sys/net/ipv4/ip_forward", b"1\n")
+        .await
+        .is_err()
+    {
+        run_cmd("sysctl", &["-w", "net.ipv4.ip_forward=1"]).await?;
+    }
 
     let table = nft_table_for_bridge(bridge_name);
-
-    // Delete only THIS bridge's table (ignore error if absent), then recreate.
-    // Other daemons' tables are untouched.
-    let _ = run_cmd("nft", &["delete", "table", "ip", &table]).await;
-
-    run_cmd("nft", &["add", "table", "ip", &table]).await?;
-
     // Per-VM egress policies live in the bridge family so the firewall can key
     // decisions on the ingress TAP. The ip-family forward hook sees only the
     // shared bridge interface, which would force source-IP matching and allow a
     // malicious guest to spoof around its policy.
     let egress_table = egress_table_for_bridge(bridge_name);
-    let _ = run_cmd("nft", &["delete", "table", "bridge", &egress_table]).await;
-    run_cmd("nft", &["add", "table", "bridge", &egress_table]).await?;
-    run_cmd_with_input(
-        "nft",
-        &["-f", "-"],
-        bridge_ipv6_guard_script(bridge_name, &egress_table).as_bytes(),
-    )
-    .await?;
+
+    // Apply both tables in a single atomic `nft -f -` transaction:
+    // `add table` + `delete table` + `add table` idempotently replaces existing
+    // tables without ever exposing a fail-open window between delete and add,
+    // and cuts 15-28 sequential `nft` subprocess spawns down to 1.
+    let mut script = String::with_capacity(2048);
+    script.push_str(&format!(
+        "add table ip {table}\n\
+         delete table ip {table}\n\
+         add table ip {table}\n\
+         add table bridge {egress_table}\n\
+         delete table bridge {egress_table}\n\
+         add table bridge {egress_table}\n"
+    ));
+    script.push_str(&bridge_ipv6_guard_script(bridge_name, &egress_table));
     for chain in ["input", "forward"] {
-        run_cmd(
-            "nft",
-            &[
-                "add",
-                "chain",
-                "bridge",
-                &egress_table,
-                chain,
-                &format!("{{ type filter hook {chain} priority -10; policy accept; }}"),
-            ],
-        )
-        .await?;
+        script.push_str(&format!(
+            "add chain bridge {egress_table} {chain} {{ type filter hook {chain} priority -10; policy accept; }}\n"
+        ));
     }
 
     // Postrouting chain with masquerade rule
-    run_cmd(
-        "nft",
-        &[
-            "add",
-            "chain",
-            "ip",
-            &table,
-            "postrouting",
-            "{ type nat hook postrouting priority srcnat; policy accept; }",
-        ],
-    )
-    .await?;
-    run_cmd(
-        "nft",
-        &[
-            "add",
-            "rule",
-            "ip",
-            &table,
-            "postrouting",
-            "ip",
-            "saddr",
-            bridge_subnet,
-            "oifname",
-            host_interface,
-            "masquerade",
-            "comment",
-            "\"husker:bridge-masq\"",
-        ],
-    )
-    .await?;
-
-    // Forward chain with bridge accept rules
-    run_cmd(
-        "nft",
-        &[
-            "add",
-            "chain",
-            "ip",
-            &table,
-            "forward",
-            "{ type filter hook forward priority filter; policy accept; }",
-        ],
-    )
-    .await?;
+    script.push_str(&format!(
+        "add chain ip {table} postrouting {{ type nat hook postrouting priority srcnat; policy accept; }}\n\
+         add rule ip {table} postrouting ip saddr {bridge_subnet} oifname \"{host_interface}\" masquerade comment \"husker:bridge-masq\"\n"
+    ));
 
     // Isolation forward rules (DNS carve-out + private-destination deny) MUST
     // precede the broad bridge accepts below, or the accept shadows them.
+    script.push_str(&format!(
+        "add chain ip {table} forward {{ type filter hook forward priority filter; policy accept; }}\n"
+    ));
     if let Some(policy) = isolation {
         for rule in isolation_forward_rules(bridge_name, policy) {
-            let mut args = vec!["add", "rule", "ip", &table, "forward"];
-            args.extend(rule.iter().map(String::as_str));
-            run_cmd("nft", &args).await?;
+            script.push_str(&format!("add rule ip {table} forward {}\n", rule.join(" ")));
         }
     }
-
-    run_cmd(
-        "nft",
-        &[
-            "add",
-            "rule",
-            "ip",
-            &table,
-            "forward",
-            "iifname",
-            bridge_name,
-            "accept",
-            "comment",
-            "\"husker:bridge-fwd-out\"",
-        ],
-    )
-    .await?;
-    run_cmd(
-        "nft",
-        &[
-            "add",
-            "rule",
-            "ip",
-            &table,
-            "forward",
-            "oifname",
-            bridge_name,
-            "accept",
-            "comment",
-            "\"husker:bridge-fwd-in\"",
-        ],
-    )
-    .await?;
+    script.push_str(&format!(
+        "add rule ip {table} forward iifname \"{bridge_name}\" accept comment \"husker:bridge-fwd-out\"\n\
+         add rule ip {table} forward oifname \"{bridge_name}\" accept comment \"husker:bridge-fwd-in\"\n"
+    ));
 
     // Prerouting chain for per-VM port forwards
-    run_cmd(
-        "nft",
-        &[
-            "add",
-            "chain",
-            "ip",
-            &table,
-            "prerouting",
-            "{ type nat hook prerouting priority dstnat; policy accept; }",
-        ],
-    )
-    .await?;
+    script.push_str(&format!(
+        "add chain ip {table} prerouting {{ type nat hook prerouting priority dstnat; policy accept; }}\n"
+    ));
 
     // Isolation host guard: a separate input chain so the guest cannot reach the
     // host's own addresses (which are local delivery, hitting INPUT, not the
     // forward chain above). Lives in this same table so `cleanup_nat` removes it.
+    // DNS carve-outs (for a host-local resolver) precede the host-guard drop.
     if let Some(policy) = isolation {
-        run_cmd(
-            "nft",
-            &[
-                "add",
-                "chain",
-                "ip",
-                &table,
-                "input",
-                "{ type filter hook input priority filter; policy accept; }",
-            ],
-        )
-        .await?;
-        // DNS carve-outs (for a host-local resolver) precede the host-guard drop.
+        script.push_str(&format!(
+            "add chain ip {table} input {{ type filter hook input priority filter; policy accept; }}\n"
+        ));
         for rule in isolation_input_rules(bridge_name, policy) {
-            let mut args = vec!["add", "rule", "ip", &table, "input"];
-            args.extend(rule.iter().map(String::as_str));
-            run_cmd("nft", &args).await?;
+            script.push_str(&format!("add rule ip {table} input {}\n", rule.join(" ")));
         }
     }
 
+    run_cmd_with_input("nft", &["-f", "-"], script.as_bytes()).await?;
     Ok(())
 }
 
@@ -1461,14 +1370,14 @@ pub async fn apply_egress_policy(
     }
 
     // Install both guards before their allow rules. nft applies the complete
-    // script atomically, and `insert` places every allow ahead of the guard.
-    // If validation or execution fails, the previous policy remains intact.
+    // script atomically, and `insert` prepends at index 0, so iterating in
+    // reverse preserves the intended rule order (ARP/DNS first) ahead of deny.
     for chain in ["input", "forward"] {
         transaction.push_str(&format!(
             "add rule bridge {table} {chain} {}\n",
             default_deny.join(" ")
         ));
-        for rule in allows {
+        for rule in allows.iter().rev() {
             transaction.push_str(&format!(
                 "insert rule bridge {table} {chain} {}\n",
                 rule.join(" ")
@@ -1496,33 +1405,7 @@ pub async fn remove_egress_policy(tap_name: &str, bridge_name: &str) -> Result<(
     };
     let prefix = egress_comment_prefix(tap_name);
     let matches = find_rules_by_comment_prefix(&output, &prefix);
-    let mut failures = Vec::new();
-    for (chain, handle) in matches {
-        if let Err(error) = run_cmd(
-            "nft",
-            &[
-                "delete",
-                "rule",
-                "bridge",
-                &table,
-                &chain,
-                "handle",
-                &handle.to_string(),
-            ],
-        )
-        .await
-        {
-            failures.push(error.to_string());
-        }
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(NetError::CommandFailed {
-            cmd: "nft delete bridge egress rules".into(),
-            message: failures.join("; "),
-        })
-    }
+    delete_nft_rules_batched("bridge", &table, &matches, "nft delete bridge egress rules").await
 }
 
 // ── Host uplink resolution ─────────────────────────────────────────────
@@ -1760,35 +1643,7 @@ pub async fn remove_port_forward(
 
     let comment_tag = format!("husker-pf:{}:{}", tap_name, host_port);
     let rules = find_rules_by_comment(&output, &comment_tag);
-
-    let mut failures = Vec::new();
-    for (chain, handle) in rules {
-        debug!(chain = %chain, handle, "deleting port forward rule");
-        if let Err(e) = run_cmd(
-            "nft",
-            &[
-                "delete",
-                "rule",
-                "ip",
-                &table,
-                &chain,
-                "handle",
-                &handle.to_string(),
-            ],
-        )
-        .await
-        {
-            failures.push(format!("{chain} handle {handle}: {e}"));
-        }
-    }
-
-    if !failures.is_empty() {
-        return Err(NetError::CommandFailed {
-            cmd: "nft delete rule".into(),
-            message: failures.join("; "),
-        });
-    }
-    Ok(())
+    delete_nft_rules_batched("ip", &table, &rules, "nft delete rule").await
 }
 
 /// Remove all port forwards for a VM identified by its TAP name, from the nftables table for `bridge_name`.
@@ -1809,35 +1664,63 @@ pub async fn remove_all_port_forwards(tap_name: &str, bridge_name: &str) -> Resu
 
     let prefix = format!("husker-pf:{tap_name}:");
     let rules = find_rules_by_comment_prefix(&output, &prefix);
+    delete_nft_rules_batched("ip", &table, &rules, "nft delete rule").await
+}
 
+/// Delete a set of `(chain, handle)` rules in a single `nft -f -` batch,
+/// falling back to per-handle deletes if the batch fails (e.g., if one handle
+/// was removed concurrently) so a single stale handle never leaves other rules
+/// behind.
+async fn delete_nft_rules_batched(
+    family: &str,
+    table: &str,
+    rules: &[(String, u64)],
+    cmd_label: &str,
+) -> Result<(), NetError> {
+    if rules.is_empty() {
+        return Ok(());
+    }
+    let mut batch = String::with_capacity(rules.len() * 64);
+    for (chain, handle) in rules {
+        debug!(family, table, chain = %chain, handle, "deleting nft rule");
+        batch.push_str(&format!(
+            "delete rule {family} {table} {chain} handle {handle}\n"
+        ));
+    }
+    if run_cmd_with_input("nft", &["-f", "-"], batch.as_bytes())
+        .await
+        .is_ok()
+    {
+        return Ok(());
+    }
     let mut failures = Vec::new();
     for (chain, handle) in rules {
-        debug!(chain = %chain, handle, "deleting port forward rule");
-        if let Err(e) = run_cmd(
+        if let Err(err) = run_cmd(
             "nft",
             &[
                 "delete",
                 "rule",
-                "ip",
-                &table,
-                &chain,
+                family,
+                table,
+                chain,
                 "handle",
                 &handle.to_string(),
             ],
         )
         .await
+            && !is_missing_nft_table_error(&err)
         {
-            failures.push(format!("{chain} handle {handle}: {e}"));
+            failures.push(format!("{chain} handle {handle}: {err}"));
         }
     }
-
-    if !failures.is_empty() {
-        return Err(NetError::CommandFailed {
-            cmd: "nft delete rule".into(),
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(NetError::CommandFailed {
+            cmd: cmd_label.into(),
             message: failures.join("; "),
-        });
+        })
     }
-    Ok(())
 }
 
 fn is_missing_nft_table_error(error: &NetError) -> bool {
@@ -2004,6 +1887,7 @@ async fn run_cmd(cmd: &str, args: &[&str]) -> Result<String, NetError> {
 
     let output = tokio::process::Command::new(cmd)
         .args(args)
+        .kill_on_drop(true)
         .output()
         .await?;
 
@@ -2019,7 +1903,7 @@ async fn run_cmd(cmd: &str, args: &[&str]) -> Result<String, NetError> {
 
 async fn run_cmd_with_input(cmd: &str, args: &[&str], input: &[u8]) -> Result<String, NetError> {
     use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::process::Command;
 
     debug!(cmd, args = args.join(" "), "executing command with input");
@@ -2028,23 +1912,54 @@ async fn run_cmd_with_input(cmd: &str, args: &[&str], input: &[u8]) -> Result<St
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()?;
     let mut stdin = child.stdin.take().ok_or_else(|| NetError::CommandFailed {
         cmd: format!("{cmd} {}", args.join(" ")),
         message: "failed to open command stdin".into(),
     })?;
-    stdin.write_all(input).await?;
-    drop(stdin);
-    let output = child.wait_with_output().await?;
+    let mut stdout = child.stdout.take().ok_or_else(|| NetError::CommandFailed {
+        cmd: format!("{cmd} {}", args.join(" ")),
+        message: "failed to open command stdout".into(),
+    })?;
+    let mut stderr = child.stderr.take().ok_or_else(|| NetError::CommandFailed {
+        cmd: format!("{cmd} {}", args.join(" ")),
+        message: "failed to open command stderr".into(),
+    })?;
 
-    if !output.status.success() {
+    // Drain stdout and stderr concurrently with feeding stdin so a large batch
+    // cannot deadlock on a full pipe buffer.
+    let write_fut = async move {
+        let res = stdin.write_all(input).await;
+        drop(stdin);
+        res
+    };
+    let read_out = async move {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).await?;
+        Ok::<_, std::io::Error>(buf)
+    };
+    let read_err = async move {
+        let mut buf = Vec::new();
+        stderr.read_to_end(&mut buf).await?;
+        Ok::<_, std::io::Error>(buf)
+    };
+
+    let (write_res, out_bytes, err_bytes) = tokio::join!(write_fut, read_out, read_err);
+    let status = child.wait().await?;
+    let out_bytes = out_bytes?;
+    let err_bytes = err_bytes?;
+    // If the child exited with an error before consuming all of stdin (BrokenPipe),
+    // prefer surfacing the child's stderr error message over a raw EPIPE.
+    if !status.success() {
         return Err(NetError::CommandFailed {
             cmd: format!("{cmd} {}", args.join(" ")),
-            message: String::from_utf8_lossy(&output.stderr).into_owned(),
+            message: String::from_utf8_lossy(&err_bytes).into_owned(),
         });
     }
+    write_res?;
 
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&out_bytes).into_owned())
 }
 
 // ── Subnet conflict detection ──────────────────────────────────────────

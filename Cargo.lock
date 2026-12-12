@@ -1171,6 +1171,7 @@ dependencies = [
 name = "husker-agent-proto"
 version = "0.5.4"
 dependencies = [
+ "base64 0.22.1",
  "hex",
  "jiff",
  "libc",
@@ -1319,7 +1320,6 @@ dependencies = [
  "libc",
  "reflink-copy",
  "serde",
- "serde_json",
  "tempfile",
  "thiserror",
  "tokio",

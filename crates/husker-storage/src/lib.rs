@@ -135,22 +135,57 @@ pub trait StorageDriver: Send + Sync {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
                 Err(error) => return Err(error.into()),
             }
+            // Capture source identity BEFORE cloning so a concurrent replacement
+            // of the catalog image cannot alias a cached refresh verdict.
+            let source_id_before = file_identity(request.source);
             self.clone_rootfs(request.source, request.destination)
                 .await?;
             let prepared = async {
                 // A prepared image is sealed read-only. Cloning retains its
                 // permissions, but only the fresh VM disk must be writable.
                 // Do not change generic clone/export behavior or the source.
-                make_private_root_disk_writable(request.source, request.destination)?;
+                let src_for_writable = request.source.to_owned();
+                let dst_for_writable = request.destination.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    make_private_root_disk_writable(&src_for_writable, &dst_for_writable)
+                })
+                .await
+                .map_err(|e| {
+                    StorageError::Io(std::io::Error::other(format!(
+                        "make_private_root_disk_writable join error: {e}"
+                    )))
+                })??;
                 if let Some(size) = request.size_bytes {
                     grow_rootfs_ext4(request.destination, size).await?;
                 }
                 if request.guest_agent.is_empty() {
                     Ok(None)
                 } else {
-                    refresh_guest_agent(request.destination, request.guest_agent)
-                        .await
-                        .map(Some)
+                    let source_unchanged = source_id_before.is_some()
+                        && source_id_before == file_identity(request.source);
+                    if source_unchanged
+                        && let Some(id) = source_id_before
+                        && let Some(cached) = lookup_cached_agent_refresh(&id, request.guest_agent)
+                    {
+                        return Ok(Some(cached));
+                    }
+                    // Check whether the untouched source image has a clean
+                    // journal (not `request.destination`, whose journal may
+                    // have been replayed by `grow_rootfs_ext4` above). Only
+                    // clean catalog images are safe to cache for future clones.
+                    let source_clean =
+                        matches!(ext4_needs_recovery(request.source).await, Ok(false));
+                    let outcome =
+                        refresh_guest_agent(request.destination, request.guest_agent).await?;
+                    if source_clean
+                        && source_id_before.is_some()
+                        && source_id_before == file_identity(request.source)
+                        && let Some(id) = source_id_before
+                        && matches!(outcome, AgentRefresh::UpToDate | AgentRefresh::Absent)
+                    {
+                        store_cached_agent_refresh(id, request.guest_agent, outcome.clone());
+                    }
+                    Ok(Some(outcome))
                 }
             }
             .await;
@@ -256,6 +291,49 @@ impl StorageDriver for LocalStorageDriver {
 
 pub fn default_storage_driver() -> Arc<dyn StorageDriver> {
     Arc::new(LocalStorageDriver)
+}
+
+#[cfg(unix)]
+type FileIdentity = (u64, u64, u64, std::time::SystemTime);
+#[cfg(not(unix))]
+type FileIdentity = (u64, std::time::SystemTime);
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    Some((meta.dev(), meta.ino(), meta.len(), mtime))
+}
+
+#[cfg(not(unix))]
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    Some((meta.len(), mtime))
+}
+
+type AgentRefreshCache =
+    std::sync::Mutex<std::collections::HashMap<FileIdentity, (Vec<u8>, AgentRefresh)>>;
+
+fn agent_refresh_cache() -> &'static AgentRefreshCache {
+    static CACHE: std::sync::OnceLock<AgentRefreshCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn lookup_cached_agent_refresh(id: &FileIdentity, agent: &[u8]) -> Option<AgentRefresh> {
+    let guard = agent_refresh_cache().lock().ok()?;
+    let (cached_agent, outcome) = guard.get(id)?;
+    (cached_agent.as_slice() == agent).then(|| outcome.clone())
+}
+
+fn store_cached_agent_refresh(id: FileIdentity, agent: &[u8], outcome: AgentRefresh) {
+    if let Ok(mut guard) = agent_refresh_cache().lock() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(id, (agent.to_vec(), outcome));
+    }
 }
 
 #[cfg(unix)]
@@ -479,6 +557,37 @@ pub async fn resize_disk(
     format: CloudDiskFormat,
     new_size_bytes: u64,
 ) -> Result<(), StorageError> {
+    if matches!(format, CloudDiskFormat::Raw) {
+        if !new_size_bytes.is_multiple_of(512) {
+            return Err(StorageError::CommandFailed(format!(
+                "resize raw disk {} failed: size {new_size_bytes} is not a multiple of 512 bytes",
+                path.display()
+            )));
+        }
+        let path = path.to_owned();
+        return tokio::task::spawn_blocking(move || {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .map_err(|e| {
+                    StorageError::CommandFailed(format!(
+                        "resize raw disk {} failed: {e}",
+                        path.display()
+                    ))
+                })?;
+            let current = file.metadata()?.len();
+            if new_size_bytes < current {
+                return Err(StorageError::CommandFailed(format!(
+                    "refusing to shrink raw disk {} from {current} to {new_size_bytes} bytes",
+                    path.display()
+                )));
+            }
+            file.set_len(new_size_bytes)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| StorageError::CommandFailed(format!("resize_disk join error: {e}")))?;
+    }
     let output = tokio::process::Command::new("qemu-img")
         .args(["resize", "-f", format.qemu_name()])
         .arg(path)
@@ -498,10 +607,10 @@ pub async fn resize_disk(
 }
 
 /// The e2fsprogs tools husker invokes on the host: `e2fsck` and `resize2fs`
-/// grow rootfs images, `dumpe2fs` and `e2fsck` replay a pending journal,
-/// `debugfs` refreshes the guest agent inside a rootfs clone, and `mkfs.ext4`
-/// formats volumes and OCI imports.
-pub const E2FSPROGS_TOOLS: [&str; 5] = ["e2fsck", "resize2fs", "dumpe2fs", "debugfs", "mkfs.ext4"];
+/// grow rootfs images and replay pending journals, `debugfs` refreshes the
+/// guest agent inside a rootfs clone, and `mkfs.ext4` formats volumes and OCI
+/// imports.
+pub const E2FSPROGS_TOOLS: [&str; 4] = ["e2fsck", "resize2fs", "debugfs", "mkfs.ext4"];
 
 /// Directories searched for e2fsprogs tools after `PATH`.
 ///
@@ -656,34 +765,57 @@ pub enum JournalReplay {
 /// Whether the superblock of the ext4 image at `path` carries
 /// `needs_recovery`, i.e. holds a journal the kernel would replay on mount.
 ///
-/// A filesystem whose features cannot be read at all is an error, never
-/// "clean": the callers use a clean answer to justify editing or publishing
-/// the image.
+/// Reads the primary ext4 superblock directly at offset 1024 (magic `0xEF53`
+/// at `+0x38`, `EXT3_FEATURE_INCOMPAT_RECOVER = 0x0004` in `s_feature_incompat`
+/// at `+0x60`) without spawning `dumpe2fs`. A filesystem whose superblock
+/// cannot be validated is an error, never "clean".
 async fn ext4_needs_recovery(path: &Path) -> Result<bool, StorageError> {
-    let out = tokio::process::Command::new(e2fsprogs_tool("dumpe2fs"))
-        .arg("-h")
-        .arg(path)
-        .output()
-        .await
-        .map_err(|e| {
-            StorageError::CommandFailed(e2fsprogs_not_runnable(
-                "dumpe2fs",
-                "inspecting an ext4 journal",
-                &e,
-            ))
-        })?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let features = stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("Filesystem features:"))
-        .ok_or_else(|| {
+    const EXT4_SUPERBLOCK_OFFSET: u64 = 1024;
+    const EXT4_SUPER_MAGIC: u16 = 0xEF53;
+    const EXT4_MAGIC_OFFSET: usize = 0x38;
+    const EXT4_FEATURE_INCOMPAT_OFFSET: usize = 0x60;
+    const EXT3_FEATURE_INCOMPAT_RECOVER: u32 = 0x0004;
+
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(&path).map_err(|e| {
             StorageError::CommandFailed(format!(
-                "dumpe2fs could not read the ext4 superblock of {}: {}",
-                path.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
+                "could not open ext4 superblock of {}: {e}",
+                path.display()
             ))
         })?;
-    Ok(features.split_whitespace().any(|f| f == "needs_recovery"))
+        file.seek(SeekFrom::Start(EXT4_SUPERBLOCK_OFFSET))
+            .map_err(|e| {
+                StorageError::CommandFailed(format!(
+                    "could not read the ext4 superblock of {}: {e}",
+                    path.display()
+                ))
+            })?;
+        let mut sb = [0u8; 128];
+        file.read_exact(&mut sb).map_err(|e| {
+            StorageError::CommandFailed(format!(
+                "could not read the ext4 superblock of {}: {e}",
+                path.display()
+            ))
+        })?;
+        let magic = u16::from_le_bytes([sb[EXT4_MAGIC_OFFSET], sb[EXT4_MAGIC_OFFSET + 1]]);
+        if magic != EXT4_SUPER_MAGIC {
+            return Err(StorageError::CommandFailed(format!(
+                "invalid ext4 superblock magic in {} (got 0x{magic:04x}, expected 0x{EXT4_SUPER_MAGIC:04x})",
+                path.display()
+            )));
+        }
+        let incompat = u32::from_le_bytes([
+            sb[EXT4_FEATURE_INCOMPAT_OFFSET],
+            sb[EXT4_FEATURE_INCOMPAT_OFFSET + 1],
+            sb[EXT4_FEATURE_INCOMPAT_OFFSET + 2],
+            sb[EXT4_FEATURE_INCOMPAT_OFFSET + 3],
+        ]);
+        Ok((incompat & EXT3_FEATURE_INCOMPAT_RECOVER) != 0)
+    })
+    .await
+    .map_err(|e| StorageError::CommandFailed(format!("ext4_needs_recovery join error: {e}")))?
 }
 
 /// Replay a pending ext4 journal into the image at `path`.
@@ -1003,7 +1135,8 @@ fn agent_inode_is_bootable(stat: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Virtual size of a qcow2 image in bytes, via `qemu-img info`.
+/// Virtual size of a qcow2 image in bytes, read directly from the qcow2 header
+/// (big-endian `u64` at byte offset 24) without spawning `qemu-img info`.
 ///
 /// Returns the number of bytes the guest OS sees as the disk's capacity,
 /// regardless of how much host space the qcow2 file actually occupies.
@@ -1014,23 +1147,41 @@ pub async fn qcow2_virtual_size(path: &Path) -> Result<u64, StorageError> {
             path.display()
         )));
     }
-    let out = tokio::process::Command::new("qemu-img")
-        .args(["info", "-f", "qcow2", "--output=json"])
-        .arg(path)
-        .output()
-        .await
-        .map_err(|e| StorageError::QemuImg(format!("qemu-img spawn failed: {e}")))?;
-    if !out.status.success() {
-        return Err(StorageError::QemuImg(format!(
-            "qemu-img info failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .map_err(|e| StorageError::QemuImg(format!("qemu-img info parse: {e}")))?;
-    v["virtual-size"]
-        .as_u64()
-        .ok_or_else(|| StorageError::QemuImg("qemu-img info: no virtual-size".into()))
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut file = std::fs::File::open(&path)
+            .map_err(|e| StorageError::QemuImg(format!("open qcow2 header: {e}")))?;
+        let mut hdr = [0u8; 32];
+        file.read_exact(&mut hdr)
+            .map_err(|e| StorageError::QemuImg(format!("read qcow2 header: {e}")))?;
+        if &hdr[0..4] != b"QFI\xfb" {
+            return Err(StorageError::QemuImg(format!(
+                "{} is not a qcow2 image (bad magic)",
+                path.display()
+            )));
+        }
+        let version = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        if !matches!(version, 2 | 3) {
+            return Err(StorageError::QemuImg(format!(
+                "{} has unsupported qcow2 version {version}",
+                path.display()
+            )));
+        }
+        let size = u64::from_be_bytes([
+            hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
+        ]);
+        // Reject signed-negative / absurd virtual sizes (matching qemu-img's i64 limit).
+        if size == 0 || size > i64::MAX as u64 {
+            return Err(StorageError::QemuImg(format!(
+                "{} declares invalid qcow2 virtual size {size}",
+                path.display()
+            )));
+        }
+        Ok(size)
+    })
+    .await
+    .map_err(|e| StorageError::QemuImg(format!("qcow2_virtual_size join error: {e}")))?
 }
 
 /// Convert a qcow2 image to a sparse raw file.
@@ -2219,5 +2370,118 @@ mod tests {
         let leftover_vms: Vec<_> = std::fs::read_dir(&vms).unwrap().collect();
         assert!(leftover_images.is_empty(), "probe left files in images dir");
         assert!(leftover_vms.is_empty(), "probe left files in vms dir");
+    }
+
+    #[tokio::test]
+    async fn ext4_needs_recovery_parses_superblock_directly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fs.ext4");
+        let mut img = vec![0u8; 2048];
+        // Invalid magic -> error.
+        std::fs::write(&path, &img).unwrap();
+        assert!(ext4_needs_recovery(&path).await.is_err());
+
+        // Valid ext4 magic (0xEF53 at 1024 + 0x38), clean incompat flags -> false.
+        img[1024 + 0x38..1024 + 0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
+        std::fs::write(&path, &img).unwrap();
+        assert!(!ext4_needs_recovery(&path).await.unwrap());
+
+        // EXT3_FEATURE_INCOMPAT_RECOVER (0x0004 at 1024 + 0x60) -> true.
+        img[1024 + 0x60..1024 + 0x64].copy_from_slice(&0x0004u32.to_le_bytes());
+        std::fs::write(&path, &img).unwrap();
+        assert!(ext4_needs_recovery(&path).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn resize_raw_rejects_unaligned_and_shrink_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disk.raw");
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+
+        assert!(
+            resize_disk(&path, CloudDiskFormat::Raw, 4097)
+                .await
+                .is_err()
+        );
+        assert!(
+            resize_disk(&path, CloudDiskFormat::Raw, 2048)
+                .await
+                .is_err()
+        );
+        resize_disk(&path, CloudDiskFormat::Raw, 8192)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+    }
+
+    #[tokio::test]
+    async fn qcow2_virtual_size_parses_valid_and_rejects_bad_headers() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Truncated file (< 32 bytes).
+        let truncated = dir.path().join("short.qcow2");
+        std::fs::write(&truncated, b"QFI\xfb\x00\x00\x00\x03").unwrap();
+        assert!(qcow2_virtual_size(&truncated).await.is_err());
+
+        // Helper to build a 32-byte qcow2 header.
+        let write_hdr = |name: &str, magic: &[u8; 4], version: u32, size: u64| {
+            let p = dir.path().join(name);
+            let mut hdr = [0u8; 32];
+            hdr[0..4].copy_from_slice(magic);
+            hdr[4..8].copy_from_slice(&version.to_be_bytes());
+            hdr[24..32].copy_from_slice(&size.to_be_bytes());
+            std::fs::write(&p, hdr).unwrap();
+            p
+        };
+
+        // Bad magic.
+        let bad_magic = write_hdr("bad-magic.qcow2", b"RAW\x00", 3, 4096);
+        assert!(qcow2_virtual_size(&bad_magic).await.is_err());
+
+        // Unsupported version (< 2).
+        let v1 = write_hdr("v1.qcow2", b"QFI\xfb", 1, 4096);
+        assert!(qcow2_virtual_size(&v1).await.is_err());
+
+        // Zero virtual size.
+        let zero = write_hdr("zero.qcow2", b"QFI\xfb", 3, 0);
+        assert!(qcow2_virtual_size(&zero).await.is_err());
+
+        // Size exceeding i64::MAX.
+        let huge = write_hdr("huge.qcow2", b"QFI\xfb", 3, (i64::MAX as u64) + 1);
+        assert!(qcow2_virtual_size(&huge).await.is_err());
+
+        // Valid v2 and v3 headers.
+        let v2 = write_hdr("v2.qcow2", b"QFI\xfb", 2, 16 * 1024 * 1024);
+        assert_eq!(qcow2_virtual_size(&v2).await.unwrap(), 16 * 1024 * 1024);
+        let v3 = write_hdr("v3.qcow2", b"QFI\xfb", 3, 64 * 1024 * 1024);
+        assert_eq!(qcow2_virtual_size(&v3).await.unwrap(), 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn agent_refresh_cache_keys_on_source_identity_and_agent_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("catalog.ext4");
+        std::fs::write(&src, vec![0u8; 4096]).unwrap();
+        let id = file_identity(&src).expect("file identity");
+
+        let agent_v1 = b"agent-binary-v1";
+        let agent_v2 = b"agent-binary-v2";
+        assert_eq!(lookup_cached_agent_refresh(&id, agent_v1), None);
+
+        store_cached_agent_refresh(id, agent_v1, AgentRefresh::UpToDate);
+        assert_eq!(
+            lookup_cached_agent_refresh(&id, agent_v1),
+            Some(AgentRefresh::UpToDate)
+        );
+        // Different guest agent bytes must miss the cache.
+        assert_eq!(lookup_cached_agent_refresh(&id, agent_v2), None);
+
+        // Replacing the file changes its identity and misses the cache.
+        let replacement = dir.path().join("catalog-new.ext4");
+        std::fs::write(&replacement, vec![1u8; 8192]).unwrap();
+        std::fs::rename(&replacement, &src).unwrap();
+        let new_id = file_identity(&src).expect("new file identity");
+        assert_ne!(id, new_id);
+        assert_eq!(lookup_cached_agent_refresh(&new_id, agent_v1), None);
     }
 }

@@ -153,8 +153,23 @@ pub fn build_seed(spec: &SeedSpec) -> Result<Vec<u8>, CloudInitError> {
     Ok(buf)
 }
 
+fn cached_agent_base64(agent: &[u8]) -> String {
+    static CACHE: std::sync::Mutex<Option<(Vec<u8>, String)>> = std::sync::Mutex::new(None);
+    if let Ok(guard) = CACHE.lock()
+        && let Some((ref bytes, ref encoded)) = *guard
+        && bytes.as_slice() == agent
+    {
+        return encoded.clone();
+    }
+    let encoded = husker_agent_proto::base64_encode(agent);
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((agent.to_vec(), encoded.clone()));
+    }
+    encoded
+}
+
 fn render_user_data(spec: &SeedSpec) -> String {
-    let agent_b64 = husker_agent_proto::base64_encode(spec.agent);
+    let agent_b64 = cached_agent_base64(spec.agent);
     let mut s = String::from("#cloud-config\n");
     s.push_str("write_files:\n");
     s.push_str("  - path: /usr/local/bin/husker-agent\n");
