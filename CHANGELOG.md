@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.5](https://github.com/rvben/husker/compare/v0.5.4...v0.5.5) - 2026-12-12
+
+### Performance
+
+- **agent-proto,agent**: optimize framing, base64, and guest I/O with cancellation-safe `FrameReader` ([47ab4b3](https://github.com/rvben/husker/commit/47ab4b32e8938a9645a002a87602d3e8842e4a74))
+- **storage,cloudinit,net**: parse ext4/qcow2 headers directly, cache clean-source agent refresh verdicts, and batch nftables atomically ([3b568bb](https://github.com/rvben/husker/commit/3b568bba72d9815c2aae8b5612eead38987497bf))
+- **vmm,core**: eliminate boot/fork/pool polling cliffs, reuse Firecracker HTTP/1.1 keep-alive connections, cache guest protocol version, and harden vsock/port-proxy ([60b5786](https://github.com/rvben/husker/commit/60b5786c5edc48fe3ae5245d5a6510401ac4f4aa))
+- **state,api**: tune SQLite, add SQL `LIMIT`/`OFFSET` pagination and fleet aggregations, and fix rate-limiter map leak ([ad589da](https://github.com/rvben/husker/commit/ad589dabac2a0a6035332c550c20f2abf33556d3))
+- **cli,oci**: overlap `--sync-cwd` archiving with VM readiness, eliminate redundant RPCs, and parallelize OCI layer pulls ([529d593](https://github.com/rvben/husker/commit/529d59358651605f97fcbb68a75c7006e5c3fb97))
+
+### Fixed
+
+- **storage**: preserve ext4 superblock error prefix on invalid magic ([184f360](https://github.com/rvben/husker/commit/184f360a5f4f8d3853ae04a0412844ac4977b812))
+
 ## [0.5.4](https://github.com/rvben/husker/compare/v0.5.3...v0.5.4) - 2026-12-09
 
 ### Fixed
