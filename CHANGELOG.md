@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+### Breaking Changes
+
+- **api**: `GET /v1/images` now returns the paged worker boot-bundle image inventory (`images`, `next_cursor`, `total`) required by the Fleet image contract; the legacy image catalog list moved to `GET /v1/images/catalog`. Catalog get/delete are also available at `/v1/images/catalog/{name}`, and the old `/v1/images/{name}` routes remain as compatibility aliases. Catalog names `catalog`, `ensure`, `prune` and `import-oci` are reserved and rejected for new imports; existing entries using them are warned about at daemon startup. The OpenAPI API version is now `0.2.0`.
+- **api,core**: add the digest-pinned worker boot-bundle image store: `/v1/images/ensure`, `/v1/images/{digest}`, `/v1/images/prune`, `/v1/image-policies`, `capabilities.images: 1`, and `image_digest`/`trust_policy` on VM creation.
+
 ## [0.5.5](https://github.com/rvben/husker/compare/v0.5.4...v0.5.5) - 2026-12-12
 
 ### Performance

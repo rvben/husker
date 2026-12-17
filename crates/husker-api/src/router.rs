@@ -209,11 +209,31 @@ pub fn router_with_auth<B: VmmBackend + 'static>(
             "/v1/pools/{name}/checkout-restricted",
             post(checkout_pool_restricted::<B>),
         )
-        .route("/v1/images", get(list_images::<B>).post(import_image::<B>))
+        .route(
+            "/v1/images",
+            get(crate::image_store::list_stored_images::<B>).post(import_image::<B>),
+        )
+        .route("/v1/images/catalog", get(list_images::<B>))
+        .route(
+            "/v1/images/catalog/{name}",
+            get(get_image::<B>).delete(delete_image::<B>),
+        )
+        .route(
+            "/v1/images/ensure",
+            post(crate::image_store::ensure_image::<B>),
+        )
+        .route(
+            "/v1/images/prune",
+            post(crate::image_store::prune_stored_images::<B>),
+        )
+        .route(
+            "/v1/image-policies",
+            get(crate::image_store::list_image_policies::<B>),
+        )
         .route("/v1/images/import-oci", post(import_oci_image::<B>))
         .route(
             "/v1/images/{name}",
-            get(get_image::<B>).delete(delete_image::<B>),
+            get(crate::image_store::get_image_or_stored::<B>).delete(delete_image::<B>),
         )
         .route("/v1/images/{name}/export", post(export_image::<B>))
         .route(

@@ -522,6 +522,10 @@ pub(crate) async fn start_daemon(
     } else if config.factory_jobs_enabled {
         anyhow::bail!("factory_jobs_enabled requires an explicit factory_resource_budget");
     }
+    config
+        .image_store
+        .validate()
+        .map_err(|error| anyhow::anyhow!("invalid [image_store] configuration: {error}"))?;
 
     // Resolve firecracker_bin to an absolute path before handing it to the
     // VMM backend. Auto-installed Firecracker lands at `{data_dir}/bin/firecracker`
@@ -604,6 +608,19 @@ pub(crate) async fn start_daemon(
         }
     }
 
+    if let Ok(images) = state.list_images() {
+        for image in images {
+            if matches!(
+                image.name.as_str(),
+                "catalog" | "ensure" | "prune" | "import-oci"
+            ) {
+                tracing::warn!(
+                    image = %image.name,
+                    "catalog image uses a name reserved by the worker image API; rename it (import under a new name and delete the old entry) to reach it by name"
+                );
+            }
+        }
+    }
     let stale_count = state
         .mark_stale_vms_stopped()
         .context("reconciling stale VM state")?;
@@ -770,6 +787,7 @@ pub(crate) async fn start_daemon(
                     .with_host_network(host_network.clone())
                     .with_guest_source_binding(config.guest_isolation)
                     .with_embedded_agent(husker::EMBEDDED_AGENT)
+                    .with_image_store_config(config.image_store.clone())
                     .with_storage_volume(config.storage_volume)
                     .with_resource_limits(config.resource_limits)
                     .with_factory_resource_budget(config.factory_resource_budget)
@@ -818,6 +836,7 @@ pub(crate) async fn start_daemon(
                     )
                     .with_host_network(host_network.clone())
                     .with_guest_source_binding(config.guest_isolation)
+                    .with_image_store_config(config.image_store.clone())
                     .with_storage_volume(config.storage_volume)
                     .with_resource_limits(config.resource_limits)
                     .with_factory_resource_budget(config.factory_resource_budget)
@@ -869,6 +888,7 @@ pub(crate) async fn start_daemon(
         let core = Arc::new(
             husker_core::HuskerCore::new(vmm, state, storage, runtime_dir.clone())
                 .with_embedded_agent(husker::EMBEDDED_AGENT)
+                .with_image_store_config(config.image_store.clone())
                 .with_storage_volume(config.storage_volume)
                 .with_resource_limits(config.resource_limits)
                 .with_factory_resource_budget(config.factory_resource_budget)
@@ -904,6 +924,7 @@ fn build_mac_core<B: husker_vmm::VmmBackend + 'static>(
     Arc::new(
         husker_core::HuskerCore::new(vmm, state, storage, runtime_dir)
             .with_embedded_agent(husker::EMBEDDED_AGENT)
+            .with_image_store_config(config.image_store.clone())
             .with_storage_volume(config.storage_volume)
             .with_resource_limits(config.resource_limits)
             .with_factory_resource_budget(config.factory_resource_budget)

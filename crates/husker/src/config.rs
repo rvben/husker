@@ -161,6 +161,10 @@ pub(crate) struct Config {
     pub(crate) lan_bridge: Option<String>,
     #[serde(default)]
     pub(crate) profiles: std::collections::HashMap<String, Profile>,
+    /// Worker boot-bundle image store limits, registry credentials, URL
+    /// allowlists and named trust policies.
+    #[serde(default)]
+    pub(crate) image_store: husker_core::ImageStoreConfig,
     /// Idle-suspend policy defaults for the idle-loop reconciler. Only VMs
     /// that opt in (via `--idle-timeout` or a profile) are affected.
     #[serde(default)]
@@ -495,6 +499,7 @@ impl Default for Config {
             #[cfg(all(feature = "linux-net", target_os = "linux"))]
             lan_bridge: None,
             profiles: Default::default(),
+            image_store: husker_core::ImageStoreConfig::default(),
             idle_policy: IdlePolicyToml::default(),
         }
     }

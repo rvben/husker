@@ -110,7 +110,12 @@ async fn openapi_contains_critical_paths() {
         "/v1/vms/{name}/fork-restricted",
         "/v1/vms/{name}/generation/{id}",
         "/v1/images",
-        "/v1/images/{name}",
+        "/v1/images/catalog",
+        "/v1/images/catalog/{name}",
+        "/v1/images/{digest}",
+        "/v1/images/ensure",
+        "/v1/images/prune",
+        "/v1/image-policies",
         "/v1/images/{name}/export",
         "/v1/volumes",
         "/v1/volumes/{name}",
@@ -517,4 +522,76 @@ async fn factory_openapi_requires_bearer_authentication_on_every_operation() {
         }
     }
     assert!(doc["paths"]["/v1/health"]["get"]["security"].is_null());
+}
+
+#[tokio::test]
+async fn openapi_advertises_worker_image_contract() {
+    let document = fetch_openapi().await;
+    for pointer in [
+        "/paths/~1v1~1images/get",
+        "/paths/~1v1~1images~1ensure/post",
+        "/paths/~1v1~1images~1{digest}/get",
+        "/paths/~1v1~1images~1prune/post",
+        "/paths/~1v1~1image-policies/get",
+    ] {
+        assert!(document.pointer(pointer).is_some(), "missing {pointer}");
+    }
+    let create = document
+        .pointer("/components/schemas/CreateVmRequest")
+        .expect("CreateVmRequest schema");
+    assert!(create["properties"].get("image_digest").is_some());
+    assert!(create["properties"].get("trust_policy").is_some());
+    let required = create["required"].as_array().cloned().unwrap_or_default();
+    for path_field in ["rootfs_path", "kernel_path", "initrd_path"] {
+        assert!(
+            !required
+                .iter()
+                .any(|field| field.as_str() == Some(path_field)),
+            "{path_field} must not be required on CreateVmRequest"
+        );
+    }
+    assert!(
+        document
+            .pointer("/components/schemas/StoredImageRecord")
+            .is_some()
+    );
+    assert!(
+        document
+            .pointer("/components/schemas/ImageErrorEnvelope")
+            .is_some()
+    );
+    let responses = &document["paths"]["/v1/vms"]["post"]["responses"];
+    for status in ["409", "422"] {
+        let encoded = serde_json::to_string(&responses[status]).unwrap();
+        assert!(
+            encoded.contains("ImageErrorEnvelope"),
+            "create {status} must advertise ImageErrorEnvelope: {encoded}"
+        );
+    }
+    let conflict = serde_json::to_string(&responses["409"]).unwrap();
+    assert!(
+        conflict.contains("ErrorResponse"),
+        "create 409 must keep the legacy ErrorResponse schema: {conflict}"
+    );
+    let paths = document["paths"].as_object().unwrap();
+    let mut templates = std::collections::HashSet::new();
+    for path in paths.keys() {
+        let mut normalized = String::new();
+        let mut in_parameter = false;
+        for ch in path.chars() {
+            match ch {
+                '{' => {
+                    in_parameter = true;
+                    normalized.push_str("{}");
+                }
+                '}' => in_parameter = false,
+                _ if !in_parameter => normalized.push(ch),
+                _ => {}
+            }
+        }
+        assert!(
+            templates.insert(normalized.clone()),
+            "duplicate OpenAPI path template: {path} -> {normalized}"
+        );
+    }
 }

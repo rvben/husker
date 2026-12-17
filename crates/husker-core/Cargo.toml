@@ -21,6 +21,9 @@ husker-state = { workspace = true }
 husker-agent-proto = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
+base64 = "0.22"
+tar = { workspace = true }
+reqwest = { workspace = true }
 tokio = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true }
@@ -39,6 +42,7 @@ parking_lot = "0.12"
 libc = "0.2"
 
 [dev-dependencies]
+axum = { workspace = true }
 rusqlite = { workspace = true }
 husker-agent = { path = "../husker-agent" }
 tempfile = "3"

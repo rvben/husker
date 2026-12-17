@@ -144,6 +144,14 @@ pub(crate) fn map_error(err: CoreError) -> Failure {
             (StatusCode::CONFLICT, "volume_attached", err.to_string())
         }
         CoreError::ImageBusy(_) => (StatusCode::CONFLICT, "image_busy", err.to_string()),
+        CoreError::ImageNotPresent(_) => {
+            (StatusCode::CONFLICT, "image_not_present", err.to_string())
+        }
+        CoreError::ImagePolicyUnverified { .. } => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "image_policy_unverified",
+            err.to_string(),
+        ),
         CoreError::SecretAlreadyExists(_) => (
             StatusCode::CONFLICT,
             "secret_already_exists",

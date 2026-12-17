@@ -210,6 +210,44 @@ impl<B: VmmBackend> HuskerCore<B> {
         prepared_boot: Option<&PreparedBoot>,
     ) -> Result<VmRecord, CoreError> {
         validate_resource_name("vm", &req.name)?;
+        if req.trust_policy.is_some() && req.image_digest.is_none() {
+            return Err(CoreError::InvalidArgument(
+                "trust_policy requires image_digest".into(),
+            ));
+        }
+        if req.image_digest.is_some() && (req.cloud_image.is_some() || req.macos_image.is_some()) {
+            return Err(CoreError::InvalidArgument(
+                "image_digest cannot be combined with cloud_image or macos_image".into(),
+            ));
+        }
+        // Hold the image-store reservation for the whole creation attempt.
+        // It counts as an in-use reference under the same per-digest lock prune
+        // checks, so the verified files cannot be deleted between path resolution
+        // and the committed VM record that keeps referencing them.
+        let _image_reservation = if let Some(digest) = req.image_digest.as_deref() {
+            let reservation = self
+                .reserve_image_for_create(digest, req.trust_policy.as_deref())
+                .await
+                .map_err(|failure| match failure.code {
+                    crate::ImageErrorCode::ImageNotPresent => {
+                        CoreError::ImageNotPresent(digest.to_string())
+                    }
+                    crate::ImageErrorCode::ImagePolicyUnverified => {
+                        CoreError::ImagePolicyUnverified {
+                            digest: digest.to_string(),
+                            policy: req.trust_policy.clone().unwrap_or_default(),
+                        }
+                    }
+                    _ => CoreError::ImageNotPresent(digest.to_string()),
+                })?;
+            let paths = reservation.paths();
+            req.rootfs_path = Some(paths.rootfs_path.clone());
+            req.kernel_path = Some(paths.kernel_path.clone());
+            req.initrd_path = paths.initrd_path.clone();
+            Some(reservation)
+        } else {
+            None
+        };
         crate::validate_egress_network_contract(req.network.as_deref(), !req.egress.is_empty())?;
         #[cfg(feature = "linux-net")]
         let resolved_egress = crate::egress::resolve_egress_rules(&req.egress).await?;
@@ -371,6 +409,7 @@ impl<B: VmmBackend> HuskerCore<B> {
                     .into(),
             ));
         }
+        let image_pinned = req.image_digest.is_some();
         // Validate + default the network mode before touching any host resources.
         let network_mode = validate_network_mode(req.network.as_deref())?;
         // Bridged mode preconditions: must have a cloud image and a configured LAN bridge.
@@ -700,7 +739,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         // Resolve initrd: prefer explicit path, then daemon default (if it exists on
         // the daemon host), then the conventional data-dir location as a last resort.
         // Resolved before kernel_args so the root= flag reflects the actual initrd state.
-        let initrd_path = if prepared_boot.is_some() {
+        let initrd_path = if prepared_boot.is_some() || image_pinned {
             req.initrd_path.clone()
         } else {
             req.initrd_path
@@ -852,6 +891,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         prepared_boot: Option<&PreparedBoot>,
         resources: &mut AllocatedResources,
     ) -> Result<VmRecord, CoreError> {
+        let image_pinned = req.image_digest.is_some();
         // Bridged mode was rejected with the rest of the request validation.
         let network_mode = validate_network_mode(req.network.as_deref())?;
 
@@ -1157,7 +1197,7 @@ impl<B: VmmBackend> HuskerCore<B> {
 
         // Resolve initrd: prefer explicit path, then daemon default (if it exists on
         // the daemon host), then the conventional data-dir location as a last resort.
-        let initrd_path = if prepared_boot.is_some() {
+        let initrd_path = if prepared_boot.is_some() || image_pinned {
             req.initrd_path.clone()
         } else {
             req.initrd_path

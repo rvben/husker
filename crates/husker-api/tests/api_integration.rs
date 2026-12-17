@@ -655,7 +655,11 @@ async fn image_endpoints_roundtrip() {
 
     let response = app
         .clone()
-        .oneshot(Request::get("/v1/images").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::get("/v1/images/catalog")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);

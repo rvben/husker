@@ -23,6 +23,7 @@ mod fork;
 mod guest_shutdown;
 mod host_resources;
 mod idle;
+mod image_store;
 mod images;
 mod long_ops;
 pub mod macos_guest;
@@ -70,6 +71,12 @@ pub use agent_client::{
 };
 pub use diagnostics::{DRAIN_STOP_TIMEOUT, DrainReport};
 pub use guest_shutdown::{GUEST_EXIT_TIMEOUT, GUEST_FLUSH_TIMEOUT, GUEST_SHUTDOWN_CONNECT_TIMEOUT};
+pub use image_store::{
+    BootFile, BootManifest, ImageEnsureOutcome, ImageErrorBody, ImageErrorCode, ImageFailure,
+    ImageInventoryPage, ImagePruneResult, ImageRecordError, ImageStoreConfig, KeyAlgorithm,
+    PolicyCheck, PrunedImage, RegistryCredential, StoredImageRecord, TrustKeyConfig,
+    TrustPolicyConfig,
+};
 #[cfg(feature = "linux-net")]
 pub use oci_materializer::{
     LocalOciImageMaterializer, MaterializedOciImage, OciImageMaterializer, OciMaterializationError,
@@ -113,6 +120,10 @@ pub enum CoreError {
     SnapshotAlreadyExists(String),
     #[error("image not found: {0}")]
     ImageNotFound(String),
+    #[error("image is not present in the worker image store: {0}")]
+    ImageNotPresent(String),
+    #[error("image {digest} is not verified under trust policy '{policy}'")]
+    ImagePolicyUnverified { digest: String, policy: String },
     #[error("image already exists: {0}")]
     ImageAlreadyExists(String),
     #[error("volume not found: {0}")]
@@ -333,6 +344,15 @@ pub struct CreateVmRequest {
     /// meaningful when the idle policy is enabled.
     #[serde(default)]
     pub auto_resume: Option<bool>,
+    /// Digest identity of a boot bundle cached in the worker image store. When
+    /// present, the worker resolves its own verified rootfs/kernel/initrd paths
+    /// and ignores the path fields, refusing the create if the image is missing
+    /// or its requested trust policy is unverified.
+    #[serde(default)]
+    pub image_digest: Option<String>,
+    /// Named local trust policy that must be verified for `image_digest`.
+    #[serde(default)]
+    pub trust_policy: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1076,6 +1096,8 @@ pub struct HuskerCore<B: VmmBackend> {
     guest_source_binding: bool,
     storage: husker_storage::StorageConfig,
     storage_driver: Arc<dyn husker_storage::StorageDriver>,
+    /// Content-addressed worker boot-bundle store and trust checks.
+    image_store: Arc<image_store::ImageStore>,
     #[cfg(feature = "linux-net")]
     oci_materializer: Arc<dyn OciImageMaterializer>,
     /// Whether the data dir is a mounted reflink storage volume (config flag);
@@ -1329,6 +1351,12 @@ impl<B: VmmBackend> HuskerCore<B> {
         dns_servers: Vec<String>,
         runtime_dir: PathBuf,
     ) -> Self {
+        let image_root = storage.images_dir().join("store");
+        let image_store = Arc::new(image_store::ImageStore::new(
+            image_root,
+            image_store::ImageStoreConfig::default(),
+            &state,
+        ));
         Self {
             vmm,
             state,
@@ -1337,6 +1365,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             guest_source_binding: false,
             storage,
             storage_driver: husker_storage::default_storage_driver(),
+            image_store,
             oci_materializer: Arc::new(LocalOciImageMaterializer),
             storage_volume: false,
             resource_limits: false,
@@ -1402,11 +1431,18 @@ impl<B: VmmBackend> HuskerCore<B> {
         storage: husker_storage::StorageConfig,
         runtime_dir: PathBuf,
     ) -> Self {
+        let image_root = storage.images_dir().join("store");
+        let image_store = Arc::new(image_store::ImageStore::new(
+            image_root,
+            image_store::ImageStoreConfig::default(),
+            &state,
+        ));
         Self {
             vmm,
             state,
             storage,
             storage_driver: husker_storage::default_storage_driver(),
+            image_store,
             storage_volume: false,
             resource_limits: false,
             diagnostics_cache: parking_lot::Mutex::new(None),
@@ -1633,6 +1669,17 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// Return the named VM presets stored in this daemon instance.
     pub fn profiles(&self) -> &std::collections::HashMap<String, DaemonProfile> {
         &self.profiles
+    }
+
+    /// Configure the worker boot-bundle image store: local trust policies,
+    /// registry credentials, URL allowlists, redirect/timeout behavior, size
+    /// caps, disk reserve and retry rate limits. The store reloads any cached
+    /// content from `<data_dir>/images/store`.
+    pub fn with_image_store_config(mut self, config: ImageStoreConfig) -> Self {
+        let root = self.storage.images_dir().join("store");
+        let store = Arc::new(image_store::ImageStore::new(root, config, &self.state));
+        self.image_store = store;
+        self
     }
 
     /// Override the OVMF firmware paths used for UEFI/cloud-image boot.

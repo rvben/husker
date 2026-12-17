@@ -1,10 +1,23 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
+/// Catalog names share URL space with the worker image-store routes
+/// (`/v1/images/catalog`, `/v1/images/ensure`, `/v1/images/prune` and the
+/// existing `/v1/images/import-oci`), so they cannot be catalog image names.
+fn validate_catalog_image_name(name: &str) -> Result<(), CoreError> {
+    validate_resource_name("image", name)?;
+    if matches!(name, "catalog" | "ensure" | "prune" | "import-oci") {
+        return Err(CoreError::InvalidArgument(format!(
+            "image name '{name}' is reserved for the worker image API"
+        )));
+    }
+    Ok(())
+}
+
 impl<B: VmmBackend> HuskerCore<B> {
     /// Import an image into the managed image catalog.
     pub async fn import_image(&self, req: ImportImageRequest) -> Result<ImageRecord, CoreError> {
-        validate_resource_name("image", &req.name)?;
+        validate_catalog_image_name(&req.name)?;
         let _image_guard = self.image_name_lock(&req.name).lock_owned().await;
         validate_host_path("import source", &req.source_path)?;
         let kind = validate_image_kind(req.kind.as_deref())?;
@@ -83,7 +96,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         name: &str,
         reference: &str,
     ) -> Result<ImageRecord, CoreError> {
-        validate_resource_name("image", name)?;
+        validate_catalog_image_name(name)?;
         let _image_guard = self.image_name_lock(name).lock_owned().await;
         // Canonicalise before anything records or reports it: an image's
         // `source_path` is `oci://<reference>`, and re-importing that value must
@@ -151,7 +164,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         vm_name: &str,
         req: CommitVmImageRequest,
     ) -> Result<ImageRecord, CoreError> {
-        validate_resource_name("image", &req.name)?;
+        validate_catalog_image_name(&req.name)?;
         let _vm_guard = self.vm_name_lock(vm_name).lock_owned().await;
         let _image_guard = self.image_name_lock(&req.name).lock_owned().await;
 
@@ -472,5 +485,21 @@ mod tests {
                 "the scheme must not be read as a registry host"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod reserved_name_tests {
+    use super::*;
+
+    #[test]
+    fn reserved_catalog_names_are_rejected() {
+        for name in ["catalog", "ensure", "prune", "import-oci"] {
+            assert!(
+                validate_catalog_image_name(name).is_err(),
+                "{name} must be reserved"
+            );
+        }
+        assert!(validate_catalog_image_name("ubuntu-base").is_ok());
     }
 }

@@ -212,6 +212,50 @@
 # default_suspend_ttl_secs = 0       # 0 = never reap a suspended VM
 # default_auto_resume = true         # wake on control-plane call or inbound connection
 
+# ── Worker boot-bundle image store ──────────────────────────────────
+#
+# Digest-pinned OCI/HTTPS boot bundles for Fleet image profiles are cached
+# under <data_dir>/images/store, keyed by identity digest. Registry credentials
+# and trust policy keys stay on the worker; GET /v1/image-policies exposes
+# policy names only.
+#
+# [image_store]
+# # Registry hosts allowed for oci:// pulls and HTTPS origins for https://
+# # pulls. With both lists empty, pulls are denied unless allow_public_pulls is
+# # true; loopback hosts also require one of those two opt-ins.
+# allowed_registries = ["ghcr.io"]
+# allowed_https_origins = ["https://bundles.example.com"]
+# allowed_redirect_hosts = ["pkg-containers.githubusercontent.com"]
+# allow_loopback_pulls = false      # opt in to localhost/127.0.0.1 pull targets
+# allow_public_pulls = false
+# allow_redirects = true
+# max_redirects = 5
+# connect_timeout_secs = 15
+# request_timeout_secs = 300
+# pull_timeout_secs = 3600
+# max_download_bytes = 17179869184
+# max_extracted_bytes = 17179869184
+# max_archive_entries = 16
+# reserve_bytes = 268435456
+# retry_rate_limit_per_minute = 6
+#
+# # Private registry credentials, keyed by registry host[:port]. Use either
+# # token or username/password; secrets are never returned by the API.
+# [image_store.registry_credentials."ghcr.io"]
+# username = "worker-pull"
+# password = "replace-with-registry-token"
+#
+# # Named trust policies verify cosign simple-signing signature artifacts at
+# # the OCI tag sha256-<manifest-hex>.sig. Each trusted key binds the subject
+# # and issuer identities recorded in policy_checks to a public key. Policy
+# # changes alter policy_fingerprint and force re-verification.
+# [image_store.trust_policies.production]
+# [[image_store.trust_policies.production.keys]]
+# subject = "release-bot"
+# issuer = "local-ci"
+# algorithm = "ed25519"          # or "ecdsa-p256-sha256"
+# public_key = "0123...64-hex-chars"
+
 # ── Profiles ─────────────────────────────────────────────────────────
 #
 # Named presets selected with `husker run --profile <name>` (and job/service).

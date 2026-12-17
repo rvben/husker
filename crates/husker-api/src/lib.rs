@@ -14,7 +14,8 @@ use husker_core::{
     CheckResult, CheckStatus, CommitVmImageRequest, CreateHostGroupRequest, CreatePoolRequest,
     CreateSecretRequest, CreateServiceRequest, CreateSnapshotRequest, CreateVmRequest,
     DaemonProfile, DiagnosticsReport, EgressRuleRequest, ExportImageRequest, HuskerCore,
-    ImportImageRequest, RestoreSnapshotRequest, RotateSecretRequest,
+    ImageErrorBody, ImagePruneResult, ImageRecordError, ImportImageRequest, PolicyCheck,
+    PrunedImage, RestoreSnapshotRequest, RotateSecretRequest, StoredImageRecord,
 };
 use husker_vmm::VmmBackend;
 
@@ -57,6 +58,7 @@ mod dto;
 mod errors;
 mod extract;
 mod handlers;
+mod image_store;
 mod jobs;
 mod router;
 mod sessions;
@@ -71,6 +73,7 @@ pub use router::{
 };
 
 use handlers::*;
+use image_store::*;
 
 #[cfg(test)]
 use axum::http::Method;
@@ -260,8 +263,8 @@ pub(crate) static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 #[openapi(
     info(
         title = "Husker API",
-        description = "REST API for managing Firecracker microVMs",
-        version = "0.1.0",
+        description = "REST API for managing Firecracker microVMs. GET /v1/images is the paged worker boot-bundle inventory (contract v1); the legacy image catalog list lives at /v1/images/catalog.",
+        version = "0.2.0",
         license(name = "MIT")
     ),
     paths(
@@ -283,10 +286,14 @@ pub(crate) static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
         checkout_pool,
         checkout_pool_restricted,
         list_images,
+        list_stored_images,
+        ensure_image,
+        prune_stored_images,
+        get_stored_image,
+        list_image_policies,
         import_image,
         import_oci_image,
         commit_vm_image,
-        get_image,
         delete_image,
         export_image,
         list_volumes,
@@ -346,6 +353,19 @@ pub(crate) static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
         ReconcileFailure,
         SnapshotResponse,
         ImageResponse,
+        ImageEnsureRequest,
+        ImageEnsureResponse,
+        ImageErrorEnvelope,
+        CreateVmConflictEnvelope,
+        ImageInventoryResponse,
+        ImagePruneRequest,
+        ImagePoliciesResponse,
+        StoredImageRecord,
+        PolicyCheck,
+        ImageRecordError,
+        ImageErrorBody,
+        ImagePruneResult,
+        PrunedImage,
         CommitVmImageRequest,
         ExportImageResponse,
         VolumeResponse,
@@ -662,6 +682,7 @@ mod tests {
             cfg!(feature = "linux-net"),
             "fork networking is advertised exactly when the build can apply it"
         );
+        assert_eq!(caps["images"], 1, "worker image contract v1 is advertised");
     }
 
     async fn post_raw_json(
@@ -1165,7 +1186,11 @@ mod tests {
 
         let response = app
             .clone()
-            .oneshot(Request::get("/v1/images").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/v1/images/catalog")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);

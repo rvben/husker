@@ -743,6 +743,76 @@ pub struct VmCounts {
     pub running: u64,
 }
 
+// ── Worker boot-bundle image store types ──────────────────────────────
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ImageEnsureRequest {
+    pub reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_policy: Option<String>,
+    #[serde(default)]
+    pub retry: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct ImageEnsureResponse {
+    pub state: String,
+    pub image: husker_core::StoredImageRecord,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct ImageErrorEnvelope {
+    pub error: husker_core::ImageErrorBody,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<husker_core::StoredImageRecord>,
+}
+
+/// `POST /v1/vms` answers 409 with the legacy `ErrorResponse` for a duplicate
+/// VM name or with the application image envelope for `image_not_present`.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum CreateVmConflictEnvelope {
+    Legacy(crate::errors::ErrorResponse),
+    Image(Box<ImageErrorEnvelope>),
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct ImageInventoryResponse {
+    pub images: Vec<husker_core::StoredImageRecord>,
+    pub next_cursor: Option<String>,
+    pub total: usize,
+}
+
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ImageListQuery {
+    /// Exclusive digest cursor returned by the previous full page.
+    pub cursor: Option<String>,
+    /// Per-page cap, 1..=1000 (default 1000; larger values clamp to 1000).
+    pub limit: Option<u32>,
+}
+
+fn image_prune_default_dry_run() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ImagePruneRequest {
+    #[serde(default)]
+    pub keep: Vec<String>,
+    #[serde(default)]
+    pub min_age_secs: u64,
+    #[serde(default = "image_prune_default_dry_run")]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct ImagePoliciesResponse {
+    pub policies: Vec<String>,
+}
+
 /// The set of optional operations a daemon supports, derived from its backend
 /// kind and compile-time build features. Clients use this to fail fast with an
 /// actionable message instead of attempting an operation the daemon can't run.
@@ -767,6 +837,10 @@ pub struct DaemonCapabilities {
     /// A daemon without them would ignore those fields on the plain routes, so
     /// clients send them only to the restricted routes.
     pub fork_network: bool,
+    /// Version of the digest-pinned worker image contract: `1` when the
+    /// `/v1/images`, `/v1/images/ensure`, `/v1/images/prune`,
+    /// `/v1/images/{digest}` and `/v1/image-policies` endpoints are present.
+    pub images: u32,
 }
 
 #[cfg(test)]

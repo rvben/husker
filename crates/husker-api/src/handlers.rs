@@ -9,7 +9,7 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket};
 use axum::http::{HeaderName, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use tracing::{debug, info, warn};
 
 use husker_core::{
@@ -259,6 +259,7 @@ pub(crate) async fn health<B: VmmBackend + 'static>(
         port_forward: true,
         bridged_net: cfg!(feature = "linux-net"),
         fork_network: base.fork && cfg!(feature = "linux-net"),
+        images: 1,
     };
     // Overall status reflects the subsystem checks rather than being hard-coded
     // "ok", so an orchestrator polling `.status` sees a degraded subsystem.
@@ -700,10 +701,10 @@ pub(crate) async fn scale_service<B: VmmBackend + 'static>(
 
 #[utoipa::path(
     get,
-    path = "/v1/images",
+    path = "/v1/images/catalog",
     tag = "images",
     responses(
-        (status = 200, description = "List of images", body = Vec<ImageResponse>),
+        (status = 200, description = "List of catalog images", body = Vec<ImageResponse>),
         (status = 500, description = "Internal error", body = ErrorResponse)
     )
 )]
@@ -787,9 +788,9 @@ pub(crate) async fn commit_vm_image<B: VmmBackend + 'static>(
 
 #[utoipa::path(
     get,
-    path = "/v1/images/{name}",
+    path = "/v1/images/catalog/{name}",
     tag = "images",
-    params(("name" = String, Path, description = "Image name")),
+    params(("name" = String, Path, description = "Catalog image name")),
     responses(
         (status = 200, description = "Image details", body = ImageResponse),
         (status = 404, description = "Image not found", body = ErrorResponse)
@@ -805,9 +806,9 @@ pub(crate) async fn get_image<B: VmmBackend + 'static>(
 
 #[utoipa::path(
     delete,
-    path = "/v1/images/{name}",
+    path = "/v1/images/catalog/{name}",
     tag = "images",
-    params(("name" = String, Path, description = "Image name")),
+    params(("name" = String, Path, description = "Catalog image name to delete")),
     responses(
         (status = 204, description = "Image deleted"),
         (status = 404, description = "Image not found", body = ErrorResponse)
@@ -1197,7 +1198,8 @@ pub(crate) async fn list_vms<B: VmmBackend + 'static>(
     request_body = CreateVmApiRequest,
     responses(
         (status = 201, description = "VM created", body = VmResponse),
-        (status = 409, description = "VM already exists", body = ErrorResponse),
+        (status = 409, description = "VM already exists (ErrorResponse) or image_not_present (ImageErrorEnvelope)", body = CreateVmConflictEnvelope),
+        (status = 422, description = "Image trust policy is not verified", body = ImageErrorEnvelope),
         (status = 429, description = "Host memory reserve or request rate exceeded", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse)
     )
@@ -1206,7 +1208,7 @@ pub(crate) async fn create_vm<B: VmmBackend + 'static>(
     State(core): State<SharedCore<B>>,
     State(policy): State<Arc<ApiPolicy>>,
     Json(req): Json<CreateVmApiRequest>,
-) -> Result<(StatusCode, Json<VmResponse>), (StatusCode, Json<ErrorResponse>)> {
+) -> Result<(StatusCode, Json<VmResponse>), crate::image_store::VmCreateError> {
     let CreateVmApiRequest {
         mut vm,
         expires_after_secs,
@@ -1217,50 +1219,67 @@ pub(crate) async fn create_vm<B: VmmBackend + 'static>(
     // Admission control: cap the number of VMs a client can create so a single
     // caller cannot exhaust host CPU/memory by creating VMs without bound.
     if let Some(max) = policy.max_vms {
-        let current = core.vm_counts().map_err(map_error)?.total as usize;
+        let current = core
+            .vm_counts()
+            .map_err(|e| {
+                crate::image_store::VmCreateError::from_response(map_error(e).into_response())
+            })?
+            .total as usize;
         if current >= max {
-            return Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                error_response_with_hint(
-                    "vm_limit_reached",
-                    format!("VM limit reached ({current}/{max})"),
-                    "destroy unused VMs or raise max_vms in the daemon config",
-                ),
+            return Err(crate::image_store::VmCreateError::from_response(
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    error_response_with_hint(
+                        "vm_limit_reached",
+                        format!("VM limit reached ({current}/{max})"),
+                        "destroy unused VMs or raise max_vms in the daemon config",
+                    ),
+                )
+                    .into_response(),
             ));
         }
     }
 
     for (i, spec) in vm.mounts.iter().enumerate() {
         let share = husker_core::parse_mount_spec(spec, i).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                error_response_with_hint(
-                    "invalid_mount_spec",
-                    e,
-                    "use the form host:guest[:ro] with absolute paths",
-                ),
+            crate::image_store::VmCreateError::from_response(
+                (
+                    StatusCode::BAD_REQUEST,
+                    error_response_with_hint(
+                        "invalid_mount_spec",
+                        e,
+                        "use the form host:guest[:ro] with absolute paths",
+                    ),
+                )
+                    .into_response(),
             )
         })?;
         let host_str = share.host.to_string_lossy();
         if !is_allowed_host_path(&host_str, &policy.allowed_mount_host_paths) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                error_response_with_hint(
-                    "policy_mount_path_denied",
-                    format!(
-                        "host path '{}' is not allowed for mount",
-                        share.host.display()
+            return Err(crate::image_store::VmCreateError::from_response(
+                (
+                    StatusCode::FORBIDDEN,
+                    error_response_with_hint(
+                        "policy_mount_path_denied",
+                        format!(
+                            "host path '{}' is not allowed for mount",
+                            share.host.display()
+                        ),
+                        "set allowed_mount_host_paths in daemon config",
                     ),
-                    "set allowed_mount_host_paths in daemon config",
-                ),
+                )
+                    .into_response(),
             ));
         }
     }
 
     if expires_after_secs.is_none() && owner.is_some() {
-        return Err(map_error(husker_core::CoreError::InvalidArgument(
-            "owner requires expires_after_secs".into(),
-        )));
+        return Err(crate::image_store::VmCreateError::from_response(
+            map_error(husker_core::CoreError::InvalidArgument(
+                "owner requires expires_after_secs".into(),
+            ))
+            .into_response(),
+        ));
     }
 
     // Creation and the userdata launch form one unit that finishes even when
@@ -1278,9 +1297,11 @@ pub(crate) async fn create_vm<B: VmmBackend + 'static>(
         Ok(record)
     })
     .await
-    .map_err(map_error)?;
+    .map_err(crate::image_store::map_vm_create_error)?;
 
-    let expiration = core.get_vm_expiration(record.id).map_err(map_error)?;
+    let expiration = core.get_vm_expiration(record.id).map_err(|e| {
+        crate::image_store::VmCreateError::from_response(map_error(e).into_response())
+    })?;
     Ok((
         StatusCode::CREATED,
         Json(record_to_response(record, expiration)),
@@ -2942,7 +2963,7 @@ fn service_to_response<B: VmmBackend + 'static>(
     Ok(service_record_to_response(r, current_instances))
 }
 
-fn image_to_response(r: ImageRecord) -> ImageResponse {
+pub(crate) fn image_to_response(r: ImageRecord) -> ImageResponse {
     ImageResponse {
         id: r.id.to_string(),
         name: r.name,

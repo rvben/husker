@@ -1194,6 +1194,7 @@ dependencies = [
  "async-stream",
  "axum",
  "futures-util",
+ "hex",
  "http-body-util",
  "husker-agent",
  "husker-agent-proto",
@@ -1208,6 +1209,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "subtle",
+ "tar",
  "tempfile",
  "tokio",
  "tokio-tungstenite 0.30.0",
@@ -1232,6 +1234,8 @@ dependencies = [
 name = "husker-core"
 version = "0.5.5"
 dependencies = [
+ "axum",
+ "base64 0.22.1",
  "futures-util",
  "hex",
  "husker-agent",
@@ -1247,11 +1251,13 @@ dependencies = [
  "jiff",
  "libc",
  "parking_lot",
+ "reqwest",
  "ring",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "tempfile",
  "thiserror",
  "tokio",

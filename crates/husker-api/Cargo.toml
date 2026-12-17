@@ -28,6 +28,9 @@ async-stream = "0.3"
 subtle = "2"
 
 [dev-dependencies]
+hex = { workspace = true }
+tar = { workspace = true }
+sha2 = { workspace = true }
 husker-agent = { path = "../husker-agent" }
 tokio-tungstenite = { workspace = true }
 husker-vmm = { workspace = true }

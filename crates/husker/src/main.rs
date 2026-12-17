@@ -3374,14 +3374,35 @@ async fn image_command(
             }
         }
         ImageAction::List => {
-            let resp = client.send(client.get("/v1/images")).await?;
-
-            if !resp.status().is_success() {
+            let resp = client.send(client.get("/v1/images/catalog")).await?;
+            let images: Vec<husker_api::ImageResponse> = if resp.status().is_success() {
+                let value: serde_json::Value = resp.json().await?;
+                match serde_json::from_value::<Vec<husker_api::ImageResponse>>(value) {
+                    Ok(images) => images,
+                    Err(_) => {
+                        // An older daemon may answer /v1/images/<name> for a
+                        // catalog image literally named "catalog"; use its
+                        // legacy catalog listing route in that case.
+                        let resp = client.send(client.get("/v1/images")).await?;
+                        if !resp.status().is_success() {
+                            let msg = client.error(resp, "listing images").await;
+                            exit_with_error(output, msg);
+                        }
+                        resp.json().await?
+                    }
+                }
+            } else if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                // New CLI against an older daemon that predates /catalog.
+                let resp = client.send(client.get("/v1/images")).await?;
+                if !resp.status().is_success() {
+                    let msg = client.error(resp, "listing images").await;
+                    exit_with_error(output, msg);
+                }
+                resp.json().await?
+            } else {
                 let msg = client.error(resp, "listing images").await;
                 exit_with_error(output, msg);
-            }
-
-            let images: Vec<husker_api::ImageResponse> = resp.json().await?;
+            };
             if output == OutputFormat::Json {
                 print_output(
                     output,
