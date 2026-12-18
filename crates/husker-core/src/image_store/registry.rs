@@ -367,6 +367,38 @@ fn public_mode(config: &ImageStoreConfig) -> bool {
         && config.allowed_redirect_hosts.is_empty()
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_ROOT_CERTIFICATE: std::cell::RefCell<Option<reqwest::Certificate>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Adds a test-only trusted CA for live HTTPS origin tests without changing
+/// production certificate verification. Tests run on their own current-thread
+/// runtime, so the thread-local scope covers the spawned pull task too.
+#[cfg(test)]
+pub(crate) struct TestRootCertificate(Option<Option<reqwest::Certificate>>);
+
+#[cfg(test)]
+impl TestRootCertificate {
+    pub(crate) fn install(der: &[u8]) -> Self {
+        let certificate = reqwest::Certificate::from_der(der).expect("valid test root certificate");
+        let previous = TEST_ROOT_CERTIFICATE.with(|slot| slot.replace(Some(certificate)));
+        Self(Some(previous))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestRootCertificate {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0.take() {
+            TEST_ROOT_CERTIFICATE.with(|slot| {
+                *slot.borrow_mut() = previous;
+            });
+        }
+    }
+}
+
 fn build_client(config: &ImageStoreConfig) -> Result<reqwest::Client, ImageFailure> {
     let mut builder = reqwest::Client::builder()
         .user_agent("husker-image-store")
@@ -375,6 +407,10 @@ fn build_client(config: &ImageStoreConfig) -> Result<reqwest::Client, ImageFailu
         // may legitimately take longer than the timeout to stream, while a
         // stalled connection still fails promptly.
         .read_timeout(Duration::from_secs(config.request_timeout_secs));
+    #[cfg(test)]
+    if let Some(certificate) = TEST_ROOT_CERTIFICATE.with(|slot| slot.borrow().as_ref().cloned()) {
+        builder = builder.tls_certs_merge([certificate]);
+    }
     if public_mode(config) {
         let resolver: std::sync::Arc<dyn reqwest::dns::Resolve> =
             std::sync::Arc::new(PublicOnlyResolver);

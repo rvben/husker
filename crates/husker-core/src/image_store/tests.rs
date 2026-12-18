@@ -1854,3 +1854,126 @@ async fn restart_keeps_in_use_present_directory_missing_ready() {
     assert_eq!(record.error.as_ref().unwrap().code, "pull_failed");
     server.abort();
 }
+
+async fn spawn_https_origin(
+    body: Vec<u8>,
+    certificate_der: &'static [u8],
+    key_der: &'static [u8],
+) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    let certificate = CertificateDer::from(certificate_der);
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&requests);
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let body = body.clone();
+            let recorded = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match tls.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => request.extend_from_slice(&buffer[..read]),
+                    }
+                }
+                if let Some(line) = request
+                    .split(|byte| *byte == b'\r' || *byte == b'\n')
+                    .next()
+                {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(line).into_owned());
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = tls.write_all(header.as_bytes()).await;
+                let _ = tls.write_all(&body).await;
+                let _ = tls.flush().await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    (format!("127.0.0.1:{}", addr.port()), requests, handle)
+}
+
+#[tokio::test]
+async fn live_https_bundle_pull_verifies_tls_and_digest() {
+    use super::registry::TestRootCertificate;
+
+    const CERTIFICATE_DER: &[u8] = include_bytes!("../../tests/fixtures/test-tls-cert.der");
+    const KEY_DER: &[u8] = include_bytes!("../../tests/fixtures/test-tls-key.der");
+    const ROOT_DER: &[u8] = include_bytes!("../../tests/fixtures/test-tls-root.der");
+    let fixture = make_bundle(b"rootfs-over-tls", b"kernel-over-tls");
+    let archive = fixture.layer.clone();
+    let archive_digest = sha256_digest(&archive);
+    let (origin, requests, server) = spawn_https_origin(archive, CERTIFICATE_DER, KEY_DER).await;
+    let mut config = base_config();
+    config.allow_public_pulls = false;
+    config.allow_loopback_pulls = false;
+    config.allowed_https_origins = vec![format!("https://{origin}")];
+    let dir = TempDir::new().unwrap();
+
+    {
+        let _root = TestRootCertificate::install(ROOT_DER);
+        let core = test_core(dir.path(), config.clone());
+        let reference = format!("https://{origin}/bundles/agent.tar@{archive_digest}");
+        let outcome = core.ensure_image(&reference, None, false).await;
+        assert!(
+            matches!(outcome, ImageEnsureOutcome::Pending { ref state, .. } if state == "pulling"),
+            "{outcome:?}"
+        );
+        let record = wait_record(&core, &archive_digest, |r| r.state == "present").await;
+        assert_eq!(
+            std::fs::read(record.rootfs_path.as_ref().unwrap()).unwrap(),
+            fixture.rootfs
+        );
+        assert_eq!(
+            std::fs::read(record.kernel_path.as_ref().unwrap()).unwrap(),
+            fixture.kernel
+        );
+        assert_eq!(
+            requests.lock().unwrap().as_slice(),
+            ["GET /bundles/agent.tar HTTP/1.1"]
+        );
+
+        let mismatch_digest = sha256_digest(b"not-the-archive");
+        let mismatch_reference = format!("https://{origin}/bundles/agent.tar@{mismatch_digest}");
+        let _ = core.ensure_image(&mismatch_reference, None, false).await;
+        let record = wait_record(&core, &mismatch_digest, |r| r.state == "failed").await;
+        assert_eq!(record.error.as_ref().unwrap().code, "digest_mismatch");
+        assert!(!record.error.as_ref().unwrap().retryable);
+        assert!(record.rootfs_path.is_none());
+    }
+
+    // Without the test trust root, the same self-signed origin is rejected by
+    // TLS verification as a retryable pull failure (not a digest success).
+    let core = test_core(dir.path(), config);
+    let untrusted_digest = sha256_digest(b"untrusted-origin");
+    let untrusted_reference = format!("https://{origin}/bundles/agent.tar@{untrusted_digest}");
+    let _ = core.ensure_image(&untrusted_reference, None, false).await;
+    let record = wait_record(&core, &untrusted_digest, |r| r.state == "failed").await;
+    assert_eq!(record.error.as_ref().unwrap().code, "pull_failed");
+    assert!(record.error.as_ref().unwrap().retryable);
+    assert!(record.rootfs_path.is_none());
+    server.abort();
+}
