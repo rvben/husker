@@ -409,7 +409,7 @@ fn build_client(config: &ImageStoreConfig) -> Result<reqwest::Client, ImageFailu
         .read_timeout(Duration::from_secs(config.request_timeout_secs));
     #[cfg(test)]
     if let Some(certificate) = TEST_ROOT_CERTIFICATE.with(|slot| slot.borrow().as_ref().cloned()) {
-        builder = builder.tls_certs_merge([certificate]);
+        builder = builder.tls_certs_only([certificate]);
     }
     if public_mode(config) {
         let resolver: std::sync::Arc<dyn reqwest::dns::Resolve> =
