@@ -19,6 +19,10 @@ use anyhow::Result;
 
 use crate::daemon_client::{ApiFailure, DaemonClient, FileReadOutcome};
 
+/// How much is read of a file that does not report its size. Devices such as
+/// `/dev/zero` never end, and nothing distinguishes them from a file in `/proc`.
+const UNSIZED_FILE_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Bytes requested per `files/read` request. The daemon rejects a response
 /// larger than `ApiPolicy::max_file_read_bytes` (1 MiB by default) and does not
 /// expose that limit to clients through any endpoint, so this is a fixed size
@@ -186,7 +190,7 @@ async fn read_guest_file_inner(
                     Some(format!(
                         "it was {first_total} bytes when the transfer started and is {total} now"
                     ))
-                } else if first_modified != modified {
+                } else if total != 0 && first_modified != modified {
                     Some(
                         "its contents were replaced by the same number of bytes, which its \
                          modification time records even though its size did not change"
@@ -208,6 +212,26 @@ async fn read_guest_file_inner(
             }
         }
 
+        // Files such as those in /proc report a size of zero whatever they
+        // hold. The guest fills every answer it can, so a short one marks the
+        // end. Asking again would reopen a file whose contents may be generated
+        // anew each time, and could append part of the newer version.
+        if total == 0 {
+            if (chunk.len() as u64) < request_bytes {
+                return Ok(GuestFile::Read(buf));
+            }
+            if buf.len() >= UNSIZED_FILE_LIMIT_BYTES {
+                return Ok(GuestFile::Failed(
+                    format!(
+                        "reading {path} from VM '{vm}': the file does not report its size and \
+                         has not ended after {UNSIZED_FILE_LIMIT_BYTES} bytes, so it may have no \
+                         end. None of it was kept."
+                    )
+                    .into(),
+                ));
+            }
+            continue;
+        }
         if buf.len() as u64 >= total {
             buf.truncate(total as usize);
             return Ok(GuestFile::Read(buf));
@@ -665,5 +689,106 @@ mod tests {
             assert!(failure.message.contains("transfer limit of 4 bytes"));
             server.abort();
         }
+    }
+
+    fn patterned(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 241) as u8).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_that_reports_no_size_is_read_to_its_end() {
+        // What the agent answers for /proc and /sys: a size of zero with data.
+        let content = patterned(GUEST_READ_CHUNK_BYTES as usize + 500);
+        let served = content.clone();
+        let route = Router::new().route(
+            "/v1/vms/{name}/files/read",
+            post(move |ExtractJson(req): ExtractJson<serde_json::Value>| {
+                let start = (req["offset"].as_u64().unwrap() as usize).min(served.len());
+                let end = (start + req["len"].as_u64().unwrap() as usize).min(served.len());
+                let answer = serde_json::json!({
+                    "data": husker_agent_proto::base64_encode(&served[start..end]),
+                    "size": end - start,
+                    "total_size": 0,
+                    "modified_nanos": req["offset"],
+                });
+                async move { Json(answer) }
+            }),
+        );
+        let (url, server) = serve_stub(route).await;
+        let client = DaemonClient::new(&url, None);
+
+        match read_guest_file(&client, "vm", "/proc/cpuinfo", None)
+            .await
+            .unwrap()
+        {
+            GuestFile::Read(bytes) => assert!(bytes == content, "got {} bytes", bytes.len()),
+            GuestFile::Failed(f) => panic!("expected the file, got failure: {}", f.message),
+        }
+        match read_guest_file_limited(&client, "vm", "/proc/cpuinfo", None, 100)
+            .await
+            .unwrap()
+        {
+            GuestFile::Failed(f) => assert!(f.message.contains("transfer limit of 100 bytes")),
+            GuestFile::Read(_) => panic!("expected limit refusal"),
+        }
+        server.abort();
+    }
+
+    /// A file that reports no size and whose contents grow by a byte every time
+    /// it is opened, as `/proc/uptime` does when a number gains a digit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_generated_file_is_not_assembled_from_two_versions() {
+        let opened = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&opened);
+        let route = Router::new().route(
+            "/v1/vms/{name}/files/read",
+            post(move |ExtractJson(req): ExtractJson<serde_json::Value>| {
+                let content = patterned(20 + count.fetch_add(1, Ordering::SeqCst));
+                let start = (req["offset"].as_u64().unwrap() as usize).min(content.len());
+                let answer = serde_json::json!({
+                    "data": husker_agent_proto::base64_encode(&content[start..]),
+                    "size": content.len() - start,
+                    "total_size": 0,
+                });
+                async move { Json(answer) }
+            }),
+        );
+        let (url, server) = serve_stub(route).await;
+        let client = DaemonClient::new(&url, None);
+        match read_guest_file(&client, "vm", "/proc/uptime", None)
+            .await
+            .unwrap()
+        {
+            GuestFile::Read(bytes) => assert_eq!(bytes, patterned(20)),
+            GuestFile::Failed(f) => panic!("expected the file, got failure: {}", f.message),
+        }
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_without_an_end_is_refused() {
+        let route = Router::new().route(
+            "/v1/vms/{name}/files/read",
+            post(|ExtractJson(req): ExtractJson<serde_json::Value>| {
+                let len = req["len"].as_u64().unwrap() as usize;
+                let answer = serde_json::json!({
+                    "data": husker_agent_proto::base64_encode(&vec![0; len]),
+                    "size": len,
+                    "total_size": 0,
+                });
+                async move { Json(answer) }
+            }),
+        );
+        let (url, server) = serve_stub(route).await;
+        let client = DaemonClient::new(&url, None);
+        match read_guest_file(&client, "vm", "/dev/zero", None)
+            .await
+            .unwrap()
+        {
+            GuestFile::Failed(f) => assert!(f.message.contains("no end"), "{}", f.message),
+            GuestFile::Read(bytes) => panic!("read {} bytes of /dev/zero", bytes.len()),
+        }
+        server.abort();
     }
 }

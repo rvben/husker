@@ -1107,6 +1107,14 @@ async fn handle_request_with_sessions(
                             "read failed: file exceeds max read size of {max} bytes"
                         ));
                     }
+                    // The host takes a short answer for the end of a file that
+                    // reports no size, so it must not get one here.
+                    if total_size == 0 && req.len.is_some_and(|len| len > want) {
+                        return Err(format!(
+                            "read failed: the file does not report its size and exceeds max \
+                             read size of {max} bytes"
+                        ));
+                    }
                     data.truncate(want as usize);
                 }
                 let size = data.len() as u64;
