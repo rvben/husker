@@ -4367,10 +4367,31 @@ fn program_check(configured: &Path) -> (CheckStatus, String) {
             CheckStatus::Ok,
             format!("{} -> {}", configured.display(), resolved.display()),
         ),
+        None if configured.is_file() => (
+            CheckStatus::Fail,
+            format!("{}: not executable", configured.display()),
+        ),
         None => (
             CheckStatus::Fail,
             format!("{}: not found", configured.display()),
         ),
+    }
+}
+
+/// The Firecracker the daemon would run. Its version is not read: that takes
+/// running it, and this command only reads. The daemon reports it at startup.
+#[cfg(all(feature = "linux-net", target_os = "linux"))]
+fn firecracker_check(config: &Config) -> (CheckStatus, String) {
+    let configured = &config.firecracker_bin;
+    match daemon::resolve_firecracker(config) {
+        Some(resolved) if resolved == *configured => {
+            (CheckStatus::Ok, resolved.display().to_string())
+        }
+        Some(resolved) => (
+            CheckStatus::Ok,
+            format!("{} -> {}", configured.display(), resolved.display()),
+        ),
+        None => program_check(configured),
     }
 }
 
@@ -4643,7 +4664,7 @@ fn check_host_backend(config: &Config, report: &mut ConfigCheckReport) {
         ),
     }
 
-    let (status, message) = program_check(&config.firecracker_bin);
+    let (status, message) = firecracker_check(config);
     report.push(
         "firecracker_bin",
         status,

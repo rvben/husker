@@ -167,6 +167,8 @@ type CachedFcVersion = ((u64, u64, u64, std::time::SystemTime), (u32, u32, u32))
 /// Communicates with each Firecracker process via its HTTP-over-Unix-socket API.
 pub struct FirecrackerBackend {
     firecracker_bin: PathBuf,
+    /// Where a Firecracker may still be installed while this backend runs.
+    fallback_bin: Option<PathBuf>,
     runtime_dir: PathBuf,
     creation_locks: crate::creation::CreationLocks,
     instances: Arc<Mutex<HashMap<Uuid, FcInstance>>>,
@@ -486,6 +488,7 @@ impl FirecrackerBackend {
     ) -> Self {
         Self {
             firecracker_bin: firecracker_bin.into(),
+            fallback_bin: None,
             runtime_dir: runtime_dir.into(),
             instances: Arc::new(Mutex::new(HashMap::new())),
             version_probes: Mutex::new(HashMap::new()),
@@ -495,9 +498,25 @@ impl FirecrackerBackend {
         }
     }
 
+    /// Run the binary at `path` instead of the configured one from the moment it
+    /// exists. For a host that has no Firecracker yet: a client can install one
+    /// while the daemon runs.
+    pub fn with_fallback_binary(mut self, path: PathBuf) -> Self {
+        self.fallback_bin = Some(path);
+        self
+    }
+
+    /// The Firecracker binary to start now.
+    fn binary(&self) -> &Path {
+        self.fallback_bin
+            .as_deref()
+            .filter(|path| path.is_file())
+            .unwrap_or(&self.firecracker_bin)
+    }
+
     fn binary_identity(&self) -> Option<(u64, u64, u64, std::time::SystemTime)> {
         use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(&self.firecracker_bin).ok()?;
+        let meta = std::fs::metadata(self.binary()).ok()?;
         let mtime = meta.modified().ok()?;
         Some((meta.dev(), meta.ino(), meta.len(), mtime))
     }
@@ -524,7 +543,7 @@ impl FirecrackerBackend {
                 "version probe UUID is already allocated".into(),
             ));
         }
-        let process = spawn_version_probe(&self.firecracker_bin)?;
+        let process = spawn_version_probe(self.binary())?;
         probes.insert(id, process);
         let process = probes.get_mut(&id).unwrap();
         let result = read_version_probe(process).await;
@@ -808,7 +827,7 @@ impl FirecrackerBackend {
         // may strand a live child before a retryable owner is published.
         let mut instances = self.instances.lock().await;
         // Spawn the Firecracker process
-        let process = match tokio::process::Command::new(&self.firecracker_bin)
+        let process = match tokio::process::Command::new(self.binary())
             .arg("--api-sock")
             .arg(socket_path)
             .arg("--log-path")
@@ -1527,7 +1546,7 @@ impl VmmBackend for FirecrackerBackend {
         // Publish the child before any readiness or API await. Destruction
         // serializes with this restore and confirms exit before deleting files.
         let mut instances = self.instances.lock().await;
-        let process = match tokio::process::Command::new(&self.firecracker_bin)
+        let process = match tokio::process::Command::new(self.binary())
             .arg("--api-sock")
             .arg(&socket_path)
             .arg("--log-path")
@@ -2066,6 +2085,33 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A client can install Firecracker after the daemon started without one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_binary_installed_while_the_backend_runs_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("firecracker");
+        let backend = FirecrackerBackend::new(
+            "firecracker-husker-test-absent",
+            dir.path(),
+            std::sync::Arc::new(crate::cgroup::CgroupSupervisor::disabled()),
+        )
+        .with_fallback_binary(installed.clone());
+        backend
+            .assert_firecracker_supports_fork(Uuid::new_v4())
+            .await
+            .expect_err("no Firecracker is installed yet");
+
+        let script = version_fixture(dir.path(), "echo 'Firecracker v1.16.2'");
+        std::fs::rename(script, &installed).unwrap();
+
+        backend
+            .assert_firecracker_supports_fork(Uuid::new_v4())
+            .await
+            .unwrap();
+        assert_eq!(backend.binary(), installed);
     }
 
     #[test]

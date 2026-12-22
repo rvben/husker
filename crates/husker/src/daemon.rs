@@ -130,18 +130,58 @@ pub(crate) fn parse_cidr(cidr: &str) -> Result<(std::net::Ipv4Addr, u8)> {
     Ok((base, prefix_len))
 }
 
-/// Ensure Firecracker is available. If the binary can't be found, auto-install
-/// when `HUSKER_AUTO_INSTALL_FIRECRACKER=1` is set, prompt interactively on a
-/// TTY, or bail with a hint otherwise.
+/// Where husker installs the Firecracker it downloads.
 #[cfg(all(target_os = "linux", feature = "linux-net"))]
-pub(crate) async fn ensure_firecracker(config: &Config) -> anyhow::Result<std::path::PathBuf> {
-    if let Some(p) = find_in_path(&config.firecracker_bin) {
-        return Ok(p);
+fn installed_firecracker(config: &Config) -> std::path::PathBuf {
+    config.data_dir.join("bin/firecracker")
+}
+
+/// The Firecracker binary the daemon runs: the configured path, a name found on
+/// PATH, or else the copy husker installed in its data directory, which is not
+/// on PATH in most setups.
+#[cfg(all(target_os = "linux", feature = "linux-net"))]
+pub(crate) fn resolve_firecracker(config: &Config) -> Option<std::path::PathBuf> {
+    find_in_path(&config.firecracker_bin).or_else(|| {
+        let installed = installed_firecracker(config);
+        (is_bare_name(&config.firecracker_bin) && is_executable_file(&installed))
+            .then_some(installed)
+    })
+}
+
+/// Whether a Firecracker binary is there that only another user may run or
+/// see. The daemon often runs as root, so this process cannot tell whether such
+/// a binary works for it.
+#[cfg(all(target_os = "linux", feature = "linux-net"))]
+fn another_user_may_run_firecracker(config: &Config) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let may_run = |path: &Path| match std::fs::metadata(path) {
+        Ok(found) => found.is_file() && found.permissions().mode() & 0o111 != 0,
+        Err(error) => error.kind() == std::io::ErrorKind::PermissionDenied,
+    };
+    if !is_bare_name(&config.firecracker_bin) {
+        return may_run(&config.firecracker_bin);
     }
-    let data = &config.data_dir;
-    let bin = data.join("bin/firecracker");
-    if bin.exists() {
-        return Ok(bin);
+    let on_path = std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| may_run(&dir.join(&config.firecracker_bin)))
+    });
+    on_path || may_run(&installed_firecracker(config))
+}
+
+/// Ensure Firecracker is available before a request is sent to a local daemon.
+/// If the binary can't be found, auto-install when
+/// `HUSKER_AUTO_INSTALL_FIRECRACKER=1` is set, prompt interactively on a TTY, or
+/// bail with a hint otherwise.
+#[cfg(all(target_os = "linux", feature = "linux-net"))]
+pub(crate) async fn ensure_firecracker(config: &Config) -> anyhow::Result<()> {
+    if resolve_firecracker(config).is_some() || another_user_may_run_firecracker(config) {
+        return Ok(());
+    }
+    // The daemon runs a configured path as it is, so a download would not help.
+    if !is_bare_name(&config.firecracker_bin) {
+        anyhow::bail!(
+            "firecracker_bin is set to {}, which is not an executable file",
+            config.firecracker_bin.display()
+        );
     }
 
     let env = std::env::var("HUSKER_AUTO_INSTALL_FIRECRACKER").ok();
@@ -160,9 +200,9 @@ pub(crate) async fn ensure_firecracker(config: &Config) -> anyhow::Result<std::p
             "firecracker not found on PATH. Install it, or re-run with HUSKER_AUTO_INSTALL_FIRECRACKER=1 to download {url}"
         );
     }
-    let installed = husker::firecracker::install(data).await?;
+    let installed = husker::firecracker::install(&config.data_dir).await?;
     eprintln!("Installed firecracker to {}", installed.display());
-    Ok(installed)
+    Ok(())
 }
 
 #[cfg(all(target_os = "linux", feature = "linux-net"))]
@@ -198,7 +238,64 @@ pub(crate) fn prompt_firecracker_install(url: &str) -> anyhow::Result<bool> {
 
 #[cfg(all(test, target_os = "linux", feature = "linux-net"))]
 mod auto_install_tests {
-    use super::{AutoInstallDecision, decide_auto_install};
+    use super::program_lookup_tests::write_script;
+    use super::{
+        AutoInstallDecision, decide_auto_install, ensure_firecracker, resolve_firecracker,
+    };
+
+    #[tokio::test]
+    async fn a_data_directory_copy_counts_only_when_it_can_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("bin/firecracker");
+        std::fs::create_dir(dir.path().join("bin")).unwrap();
+        let config = crate::config::Config {
+            data_dir: dir.path().to_path_buf(),
+            // A name no PATH holds, so only the data directory can answer.
+            firecracker_bin: "firecracker-husker-test-absent".into(),
+            ..Default::default()
+        };
+
+        write_script(&installed, "644");
+        assert_eq!(resolve_firecracker(&config), None);
+        write_script(&installed, "755");
+        assert_eq!(resolve_firecracker(&config), Some(installed));
+        ensure_firecracker(&config).await.unwrap();
+    }
+
+    /// The daemon may run as a user who can start what this process cannot, so
+    /// only a file nobody may run is reported before the request is sent.
+    #[tokio::test]
+    async fn a_binary_that_another_user_may_run_is_left_to_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let configured = dir.path().join("firecracker");
+        let config = crate::config::Config {
+            data_dir: dir.path().to_path_buf(),
+            firecracker_bin: configured.clone(),
+            ..Default::default()
+        };
+
+        // Execute permission for others only: its owner may not run it.
+        write_script(&configured, "601");
+        ensure_firecracker(&config).await.unwrap();
+        write_script(&configured, "600");
+        ensure_firecracker(&config).await.unwrap_err();
+    }
+
+    /// The daemon runs a configured path as it is, so neither the copy in the
+    /// data directory nor a download makes up for one that cannot run.
+    #[tokio::test]
+    async fn a_configured_path_that_cannot_run_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("bin")).unwrap();
+        write_script(&dir.path().join("bin/firecracker"), "755");
+        let config = crate::config::Config {
+            data_dir: dir.path().to_path_buf(),
+            firecracker_bin: dir.path().join("absent"),
+            ..Default::default()
+        };
+        let error = ensure_firecracker(&config).await.unwrap_err().to_string();
+        assert!(error.contains("firecracker_bin is set to"), "{error}");
+    }
 
     #[test]
     fn env_one_always_installs() {
@@ -244,17 +341,102 @@ mod auto_install_tests {
 /// config check resolves one: Linux with the networking stack, and macOS.
 #[cfg(any(all(feature = "linux-net", target_os = "linux"), target_os = "macos"))]
 pub(crate) fn find_in_path(name: &Path) -> Option<std::path::PathBuf> {
-    if name.is_absolute() {
-        return name.is_file().then(|| name.to_path_buf());
+    if !is_bare_name(name) {
+        return is_executable_file(name).then(|| name.to_path_buf());
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(name);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
     None
+}
+
+/// Whether `name` is looked up on PATH. A name with a directory in it, such as
+/// `./firecracker`, names one file.
+#[cfg(any(all(feature = "linux-net", target_os = "linux"), target_os = "macos"))]
+fn is_bare_name(name: &Path) -> bool {
+    name.components().count() == 1 && !name.is_absolute()
+}
+
+/// Whether `path` is a file this process may run. Running a bare name skips
+/// PATH entries it has no execute permission for, so a lookup must too.
+#[cfg(any(all(feature = "linux-net", target_os = "linux"), target_os = "macos"))]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
+    let allowed = unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            libc::X_OK,
+            libc::AT_EACCESS,
+        )
+    } == 0;
+    allowed && path.is_file()
+}
+
+#[cfg(all(
+    test,
+    any(all(feature = "linux-net", target_os = "linux"), target_os = "macos")
+))]
+mod program_lookup_tests {
+    use super::{find_in_path, is_bare_name, is_executable_file};
+    use std::path::Path;
+
+    /// A child shell writes the script: a file this process held open for
+    /// writing could be inherited by another test's child and then fail to
+    /// start as "text file busy".
+    pub(super) fn write_script(path: &Path, mode: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\nexit 0\n' > \"$1\" && chmod \"$2\" \"$1\"",
+                "sh",
+            ])
+            .arg(path)
+            .arg(mode)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    /// The system decides per user, so the expected answer is whether this
+    /// user can start the file (root may run what an ordinary owner may not).
+    #[test]
+    fn a_file_counts_as_executable_when_this_user_can_start_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for mode in ["755", "700", "645", "654", "644", "600"] {
+            let path = dir.path().join(mode);
+            write_script(&path, mode);
+            let starts = std::process::Command::new(&path)
+                .status()
+                .is_ok_and(|status| status.success());
+            assert_eq!(is_executable_file(&path), starts, "mode {mode}");
+            if mode == "755" {
+                assert!(starts, "the control script does not start");
+            }
+            if mode == "600" {
+                assert!(!starts, "the control file starts");
+            }
+        }
+        assert!(!is_executable_file(dir.path()), "a directory is no program");
+    }
+
+    #[test]
+    fn only_a_name_without_a_directory_is_looked_up_on_the_path() {
+        assert!(is_bare_name(Path::new("sh")));
+        assert!(find_in_path(Path::new("sh")).is_some());
+        for name in ["./sh", "bin/sh", "/bin/sh"] {
+            assert!(!is_bare_name(Path::new(name)), "{name}");
+        }
+        assert_eq!(find_in_path(Path::new("./sh")), None);
+    }
 }
 
 /// Acquire an exclusive, non-blocking advisory lock on `path` (the daemon lock
@@ -537,19 +719,23 @@ pub(crate) async fn start_daemon(
         .validate()
         .map_err(|error| anyhow::anyhow!("invalid [image_store] configuration: {error}"))?;
 
-    // Resolve firecracker_bin to an absolute path before handing it to the
-    // VMM backend. Auto-installed Firecracker lands at `{data_dir}/bin/firecracker`
-    // which is not on PATH for most setups; look there when PATH lookup fails.
+    // Resolve firecracker_bin before handing it to the VMM backend, and say so
+    // when that release is known to break restored guests.
     #[cfg(all(target_os = "linux", feature = "linux-net"))]
     let config = {
         let mut config = config;
-        if !config.firecracker_bin.is_absolute() && find_in_path(&config.firecracker_bin).is_none()
-        {
-            let candidate = config.data_dir.join("bin/firecracker");
-            if candidate.is_file() {
-                tracing::info!(path = %candidate.display(), "resolved firecracker_bin from data dir");
-                config.firecracker_bin = candidate;
+        if let Some(path) = resolve_firecracker(&config) {
+            match husker_vmm::firecracker::installed_version(&path).await {
+                Ok(version) => {
+                    if let Some(warning) = husker_vmm::firecracker::restore_warning(version) {
+                        tracing::warn!(path = %path.display(), "{warning}");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "could not read the Firecracker version");
+                }
             }
+            config.firecracker_bin = path;
         }
         config
     };
@@ -774,6 +960,13 @@ pub(crate) async fn start_daemon(
                     &runtime_dir,
                     Arc::clone(&cgroup),
                 );
+                // A bare name is left when startup found no Firecracker. A
+                // client on this host then offers to install one.
+                let firecracker = if is_bare_name(&config.firecracker_bin) {
+                    firecracker.with_fallback_binary(installed_firecracker(&config))
+                } else {
+                    firecracker
+                };
                 let qemu =
                     husker_vmm::qemu::QemuKvmBackend::new(&config.qemu_bin, &runtime_dir, cgroup);
                 let vmm = husker_vmm::LinuxDispatchBackend::new(firecracker, qemu, config.vmm);
