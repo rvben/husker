@@ -512,7 +512,7 @@ mod tests {
         assert!(rendered.contains("redacted"), "{rendered}");
     }
 
-    fn test_core() -> Arc<HuskerCore<husker_vmm::firecracker::FirecrackerBackend>> {
+    pub(crate) fn test_core() -> Arc<HuskerCore<husker_vmm::firecracker::FirecrackerBackend>> {
         let state = husker_state::StateStore::open_memory().unwrap();
         let storage = husker_storage::StorageConfig {
             data_dir: PathBuf::from("/tmp/husker-test"),

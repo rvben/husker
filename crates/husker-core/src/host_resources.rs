@@ -1,5 +1,16 @@
 use super::*;
 
+/// The guest address a VM record names. An unreadable one is reported and
+/// treated as absent: it cannot have come from the allocator.
+#[cfg(feature = "linux-net")]
+pub(crate) fn guest_address(record: &VmRecord) -> Option<Ipv4Addr> {
+    let guest_ip = record.guest_ip.as_deref()?;
+    guest_ip
+        .parse()
+        .inspect_err(|error| warn!(vm = %record.name, %guest_ip, %error, "invalid guest address"))
+        .ok()
+}
+
 impl<B: VmmBackend> HuskerCore<B> {
     #[cfg(feature = "linux-net")]
     pub(crate) async fn remove_tap_host_resources(&self, tap: &str) -> Result<(), CoreError> {
@@ -25,25 +36,79 @@ impl<B: VmmBackend> HuskerCore<B> {
         Ok(())
     }
 
-    /// Remove the host resources owned by a persisted VM record. Both nftables
-    /// and TAP cleanup are attempted; IP ownership is released only when the
-    /// kernel resources are gone.
+    /// Remove the kernel resources owned by a persisted VM record: its nftables
+    /// rules and its TAP. The guest address stays allocated until
+    /// [`Self::retire_address_owner`] removes the record that names it.
     #[cfg(feature = "linux-net")]
     pub(crate) async fn release_vm_host_network(&self, record: &VmRecord) -> Result<(), CoreError> {
         if let Some(tap) = record.tap_device.as_deref() {
             self.remove_tap_host_resources(tap).await?;
         }
+        Ok(())
+    }
 
-        if let Some(guest_ip) = record.guest_ip.as_deref() {
-            let guest_ip = guest_ip.parse::<Ipv4Addr>().map_err(|error| {
-                CoreError::State(husker_state::StateError::CorruptData {
-                    column: "vms.guest_ip",
-                    message: error.to_string(),
-                })
-            })?;
-            self.ip_allocator.release(guest_ip)?;
+    /// Run `retire`, which removes the durable record naming `address`, then
+    /// return the address to the allocator.
+    ///
+    /// The durable owner goes first: a free address can be handed to another
+    /// creation at once, and a record still naming it would give it two
+    /// owners. Both steps happen under one lock and without an await. Of two
+    /// owners of one address, only the last to go frees it, so it is never
+    /// freed again after a new creation has taken it, and a dropped caller
+    /// cannot leave it allocated without an owner.
+    ///
+    /// Only `retire` can fail. Once the owner is gone there is nothing left to
+    /// retry, and an address kept back is only unavailable until the daemon
+    /// restarts.
+    #[cfg(feature = "linux-net")]
+    pub(crate) fn retire_address_owner(
+        &self,
+        address: Option<Ipv4Addr>,
+        retire: impl FnOnce() -> Result<(), husker_state::StateError>,
+    ) -> Result<(), CoreError> {
+        let _retirement = self.address_retirement.lock();
+        retire()?;
+        let Some(address) = address else {
+            return Ok(());
+        };
+        match self.address_has_durable_owner(address, None) {
+            Ok(false) => {}
+            Ok(true) => {
+                warn!(%address, "keeping guest address allocated: another durable record owns it");
+                return Ok(());
+            }
+            Err(error) => {
+                warn!(%address, %error, "keeping guest address allocated: its owners could not be read");
+                return Ok(());
+            }
+        }
+        // Addresses outside the managed subnet (bridged guests) were never
+        // allocated here.
+        if let Err(error) = self.ip_allocator.release(address) {
+            debug!(%address, %error, "guest address was not allocated");
         }
         Ok(())
+    }
+
+    /// Whether a VM record, or a creation lease other than `except`, names
+    /// `address`.
+    #[cfg(feature = "linux-net")]
+    fn address_has_durable_owner(
+        &self,
+        address: Ipv4Addr,
+        except: Option<uuid::Uuid>,
+    ) -> Result<bool, CoreError> {
+        let names = |ip: Option<&str>| ip.and_then(|ip| ip.parse().ok()) == Some(address);
+        Ok(self
+            .state
+            .list_vms()?
+            .iter()
+            .any(|vm| names(vm.guest_ip.as_deref()))
+            || self
+                .state
+                .list_host_resource_leases()?
+                .iter()
+                .any(|lease| Some(lease.id) != except && names(lease.guest_ip.as_deref())))
     }
 
     /// Recover only leases with confirmed ownership and backend destruction.
@@ -132,19 +197,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             .map_err(|error| CoreError::Io(format!("invalid creation lease IP: {error}")))?;
         #[cfg(feature = "linux-net")]
         if let Some(address) = guest_ip
-            && (self.state.list_vms()?.iter().any(|vm| {
-                vm.guest_ip
-                    .as_deref()
-                    .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
-                    == Some(address)
-            }) || self.state.list_host_resource_leases()?.iter().any(|other| {
-                other.id != lease.id
-                    && other
-                        .guest_ip
-                        .as_deref()
-                        .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
-                        == Some(address)
-            }))
+            && self.address_has_durable_owner(address, Some(lease.id))?
         {
             warn!(vm = %lease.vm_name, lease = %lease.id,
                     "preserving creation lease whose address has another durable owner");
@@ -185,16 +238,11 @@ impl<B: VmmBackend> HuskerCore<B> {
             )));
         }
 
-        self.state.release_host_resource_lease(lease.id)?;
-        // Return the in-memory address only after the durable owner has
-        // been released. A database failure must keep both reservations.
+        let release_lease = || self.state.release_host_resource_lease(lease.id);
         #[cfg(feature = "linux-net")]
-        if let Some(address) = guest_ip {
-            match self.ip_allocator.release(address) {
-                Ok(()) | Err(husker_net::NetError::NotAllocated(_)) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        self.retire_address_owner(guest_ip, release_lease)?;
+        #[cfg(not(feature = "linux-net"))]
+        release_lease()?;
         info!(vm = %lease.vm_name, cid = lease.vsock_cid, "recovered interrupted VM host resources");
         Ok(true)
     }

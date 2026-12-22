@@ -53,7 +53,7 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// must reconnect after restore; guest processes and disk state survive.
     ///
     /// The fork finishes (or rolls back) even when the caller stops waiting
-    /// for it (see [`crate::run_to_completion`]).
+    /// for it (see [`Self::run_to_completion`]).
     #[cfg(feature = "linux-net")]
     pub async fn fork_vm(
         self: &Arc<Self>,
@@ -81,10 +81,38 @@ impl<B: VmmBackend> HuskerCore<B> {
         let core = Arc::clone(self);
         let source = source_name.to_string();
         let fork = fork_name.to_string();
-        crate::run_to_completion("fork", fork_name, async move {
+        self.run_to_completion("fork", fork_name, async move {
             core.fork_vm_inner(&source, &fork, None, &options).await
         })
         .await
+    }
+
+    /// Lock two VM names without holding either one while waiting for the other.
+    ///
+    /// Forks of `a` into `b` and of `b` into `a` would each hold what the other
+    /// waits for. Lock order alone does not prevent that: the backend keeps a
+    /// source's lock after a fork it could not clean up, until an operation
+    /// that needs the fork's lock retries the cleanup.
+    #[cfg(feature = "linux-net")]
+    async fn lock_vm_name_pair(
+        &self,
+        first: &str,
+        second: &str,
+    ) -> (
+        tokio::sync::OwnedMutexGuard<()>,
+        tokio::sync::OwnedMutexGuard<()>,
+    ) {
+        loop {
+            let held = self.vm_name_lock(first).lock_owned().await;
+            if let Ok(other) = self.vm_name_lock(second).try_lock_owned() {
+                return (held, other);
+            }
+            drop(held);
+            let held = self.vm_name_lock(second).lock_owned().await;
+            if let Ok(other) = self.vm_name_lock(first).try_lock_owned() {
+                return (other, held);
+            }
+        }
     }
 
     #[cfg(feature = "linux-net")]
@@ -102,6 +130,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         // the data dir. Every other resource-creation path validates its name; fork
         // must too.
         validate_resource_name("vm", fork_name)?;
+        self.ensure_accepting_guests(fork_name)?;
         let expiration = options.pending_expiration()?;
         crate::validate_egress_network_contract(
             options.network.as_deref(),
@@ -116,8 +145,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         // disk aside during load) and guard the new name against a racing create.
         // `src_guard` transfers to the backend before load; it survives a cancelled
         // observer until alias restoration. `_fork_guard` covers this operation.
-        let src_guard = self.vm_name_lock(source_name).lock_owned().await;
-        let _fork_guard = self.vm_name_lock(fork_name).lock_owned().await;
+        let (src_guard, _fork_guard) = self.lock_vm_name_pair(source_name, fork_name).await;
 
         let source = self.lookup_vm(source_name)?;
         if let Some(pool) = pool
@@ -355,6 +383,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         // its own vsock UDS path (via FC `vsock_override`), so the source can be
         // forked many times concurrently without a host-socket collision.
         let src_snapshot = SnapshotPaths::in_dir(self.suspend_slot_dir(source.id));
+        self.ensure_accepting_guests(fork_name)?;
         self.state
             .enter_host_resource_lease_backend(lease.id, fork_id)?;
         resources.vm_id = Some(fork_id);

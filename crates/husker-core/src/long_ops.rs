@@ -8,8 +8,8 @@
 //! over once it has run past a threshold: the waiting future is dropped, the
 //! name lock is released and the caller tears the VM down itself.
 //!
-//! [`SuspendGate`] is the other half of the shutdown story: it stops new saves
-//! from starting and lets the daemon wait for the ones in flight.
+//! [`WorkGate`] is the other half of the shutdown story: it stops new work
+//! from starting and lets the daemon wait for what is in flight.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -126,14 +126,14 @@ impl Drop for Entry<'_> {
     }
 }
 
-/// Admission and completion tracking for saves.
-pub(crate) struct SuspendGate {
+/// Tracks work the daemon waits for at shutdown, and stops admitting it.
+pub(crate) struct WorkGate {
     closed: AtomicBool,
     active: AtomicUsize,
     drained: tokio::sync::Notify,
 }
 
-impl SuspendGate {
+impl WorkGate {
     pub(crate) fn new() -> Self {
         Self {
             closed: AtomicBool::new(false),
@@ -146,23 +146,28 @@ impl SuspendGate {
         self.closed.load(Ordering::SeqCst)
     }
 
-    /// Start a save, or `None` once the gate is closed. The count is raised
-    /// before the flag is read, so a save either is seen by
+    /// Start work, or `None` once the gate is closed. The count is raised
+    /// before the flag is read, so work either is seen by
     /// [`Self::wait_idle`] or sees the closed flag.
-    pub(crate) fn enter(self: &Arc<Self>) -> Option<SuspendPass> {
-        self.active.fetch_add(1, Ordering::SeqCst);
-        let pass = SuspendPass {
-            gate: Arc::clone(self),
-        };
+    pub(crate) fn enter(self: &Arc<Self>) -> Option<WorkPass> {
+        let pass = self.track();
         (!self.is_closed()).then_some(pass)
+    }
+
+    /// Count work that has to run even once the gate is closed.
+    pub(crate) fn track(self: &Arc<Self>) -> WorkPass {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        WorkPass {
+            gate: Arc::clone(self),
+        }
     }
 
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
     }
 
-    /// Wait until no save is in flight, at most `grace`. Returns how many
-    /// saves are still running.
+    /// Wait until nothing is in flight, at most `grace`. Returns how much is
+    /// still running.
     pub(crate) async fn wait_idle(&self, grace: Duration) -> usize {
         let deadline = tokio::time::Instant::now() + grace;
         loop {
@@ -180,12 +185,12 @@ impl SuspendGate {
     }
 }
 
-/// Proof that a save is registered with the gate; dropping it ends the save.
-pub(crate) struct SuspendPass {
-    gate: Arc<SuspendGate>,
+/// Proof that work is registered with the gate; dropping it ends the work.
+pub(crate) struct WorkPass {
+    gate: Arc<WorkGate>,
 }
 
-impl Drop for SuspendPass {
+impl Drop for WorkPass {
     fn drop(&mut self) {
         self.gate.active.fetch_sub(1, Ordering::SeqCst);
         self.gate.drained.notify_waiters();
@@ -236,7 +241,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_closed_gate_admits_no_save_and_waits_for_the_running_one() {
-        let gate = Arc::new(SuspendGate::new());
+        let gate = Arc::new(WorkGate::new());
         let pass = gate.enter().expect("open gate admits");
         gate.close();
         assert!(gate.enter().is_none(), "closed gate admitted a save");

@@ -205,8 +205,30 @@ impl<B: VmmBackend> HuskerCore<B> {
     }
 
     /// Add a port forward from a host port to a guest port on a VM.
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]).
     #[cfg(feature = "linux-net")]
     pub async fn add_port_forward(
+        self: &Arc<Self>,
+        name: &str,
+        host_port: u16,
+        guest_port: u16,
+        bind_addr: Option<std::net::IpAddr>,
+    ) -> Result<husker_state::PortForwardRecord, CoreError>
+    where
+        B: 'static,
+    {
+        let core = Arc::clone(self);
+        let owned_name = name.to_owned();
+        self.run_to_completion("add port forward", name, async move {
+            core.add_port_forward_inner(&owned_name, host_port, guest_port, bind_addr)
+                .await
+        })
+        .await
+    }
+
+    #[cfg(feature = "linux-net")]
+    async fn add_port_forward_inner(
         &self,
         name: &str,
         host_port: u16,
@@ -300,8 +322,27 @@ impl<B: VmmBackend> HuskerCore<B> {
     }
 
     /// Remove a port forward.
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]).
     #[cfg(feature = "linux-net")]
-    pub async fn remove_port_forward(&self, name: &str, host_port: u16) -> Result<(), CoreError> {
+    pub async fn remove_port_forward(
+        self: &Arc<Self>,
+        name: &str,
+        host_port: u16,
+    ) -> Result<(), CoreError>
+    where
+        B: 'static,
+    {
+        let core = Arc::clone(self);
+        let owned_name = name.to_owned();
+        self.run_to_completion("remove port forward", name, async move {
+            core.remove_port_forward_inner(&owned_name, host_port).await
+        })
+        .await
+    }
+
+    #[cfg(feature = "linux-net")]
+    async fn remove_port_forward_inner(&self, name: &str, host_port: u16) -> Result<(), CoreError> {
         let _guard = self.vm_name_lock(name).lock_owned().await;
         let record = self.lookup_vm(name)?;
         let tap_name = record
@@ -672,6 +713,11 @@ impl<B: VmmBackend> HuskerCore<B> {
                 // dead IP and bypass the resume listener. Skip; listeners are
                 // re-installed separately by `reinstall_resume_listeners`.
                 skipped_suspended += 1;
+                continue;
+            }
+            if !vm.state.is_live() {
+                // A stopped VM keeps its forwards until its host resources are
+                // reclaimed, but no guest answers at its address.
                 continue;
             }
             let Some(guest_ip_str) = vm.guest_ip.as_deref() else {

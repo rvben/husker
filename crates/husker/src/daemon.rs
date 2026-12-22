@@ -363,6 +363,11 @@ pub(crate) fn remove_orphan_runtime_files(
 /// Keep interrupted creation addresses reserved before new work can allocate.
 /// A lease address outside the selected subnet must be reconciled explicitly;
 /// silently skipping it would discard durable ownership.
+///
+/// A VM record naming the same address does not prevent startup: the address
+/// stays reserved either way, and lease recovery preserves the lease until that
+/// VM is gone. Refusing to start would leave no daemon to destroy it with.
+/// Two leases naming one address have no such resolution and are refused.
 #[cfg(feature = "linux-net")]
 fn reserve_creation_lease_addresses(
     state: &husker_state::StateStore,
@@ -371,22 +376,27 @@ fn reserve_creation_lease_addresses(
     let leases = state
         .list_host_resource_leases()
         .context("reading creation lease IP ownership")?;
-    let mut owned_addresses: std::collections::HashSet<std::net::Ipv4Addr> = state
+    let vm_addresses: std::collections::HashSet<std::net::Ipv4Addr> = state
         .list_vms()
         .context("reading VM IP ownership before lease reservation")?
         .into_iter()
         .filter_map(|vm| vm.guest_ip.and_then(|address| address.parse().ok()))
         .collect();
+    let mut leased_addresses = std::collections::HashSet::new();
     let mut reserved = 0;
     for lease in leases {
         if let Some(address) = lease.guest_ip {
             let address = address
                 .parse::<std::net::Ipv4Addr>()
                 .context("creation lease has an invalid guest IP")?;
-            if !owned_addresses.insert(address) {
+            if !leased_addresses.insert(address) {
                 anyhow::bail!(
                     "creation lease address has another durable owner; reconciliation required"
                 );
+            }
+            if vm_addresses.contains(&address) {
+                tracing::warn!(vm = %lease.vm_name, lease = %lease.id, %address,
+                    "interrupted creation shares its address with a VM record; destroy that VM to recover the lease");
             }
             allocator
                 .reserve(address)
@@ -973,18 +983,10 @@ async fn run_initial_service_reconcile<B: husker_vmm::VmmBackend + 'static>(
             "fork source reconciliation pending; resume and source deletion remain blocked"
         );
     }
-    // Recover any VM interrupted mid-suspend on the previous run, so a VM whose
-    // memory was freed before its state write is finished to "suspended"
-    // (resumable) instead of being lost. Runs on every platform branch.
-    match core.reconcile_suspended_vms().await {
-        Ok(n) if n > 0 => tracing::info!(reconciled = n, "recovered interrupted suspends"),
-        Ok(_) => {}
-        Err(e) => tracing::warn!(error = %e, "failed to reconcile interrupted suspends"),
-    }
     match core.list_services() {
         Ok(services) => {
             for svc in &services {
-                let outcome = core.reconcile_service(svc).await;
+                let outcome = core.reconcile_service(svc.id).await;
                 log_reconcile_outcome("startup service reconcile", &svc.name, &outcome);
             }
         }
@@ -1260,8 +1262,8 @@ where
     N: std::future::Future<Output = Result<()>>,
     B: std::future::Future<Output = Result<()>>,
 {
-    let nat_result = cleanup_nat.await;
-    let bridge_result = delete_bridge.await;
+    let nat_result = within_teardown_grace("cleaning up daemon NAT rules", cleanup_nat).await;
+    let bridge_result = within_teardown_grace("deleting daemon bridge", delete_bridge).await;
 
     match runtime_result {
         Err(runtime_error) => {
@@ -1284,24 +1286,33 @@ where
     }
 }
 
-/// Run the shared post-core daemon lifecycle. Platform adapters retain backend
-/// construction and host-network setup/teardown; this interface owns startup
-/// reconciliation, workers, serving, cancellation, draining, and outcome order.
-async fn run_daemon_runtime<B: husker_vmm::VmmBackend + 'static>(
-    core: Arc<husker_core::HuskerCore<B>>,
-    config: DaemonRuntimeConfig,
+/// Bound one step of the host-network teardown, so that a stuck `nft` or `ip`
+/// cannot hold the daemon's exit.
+#[cfg(feature = "linux-net")]
+async fn within_teardown_grace(
+    step: &str,
+    teardown: impl std::future::Future<Output = Result<()>>,
 ) -> Result<()> {
-    let interrupted = core
-        .recover_factory_jobs_after_restart()
-        .context("recovering factory job outcomes before ingress")?;
-    if interrupted > 0 {
-        tracing::warn!(
-            interrupted,
-            "factory jobs interrupted by restart; no execution resumed"
-        );
+    match tokio::time::timeout(NETWORK_TEARDOWN_GRACE, teardown).await {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!(
+            "{step} did not finish within {}s",
+            NETWORK_TEARDOWN_GRACE.as_secs()
+        ),
     }
-    // Leases are reclaimed before service reconciliation so a replacement
-    // instance never meets the directory or TAP of an interrupted creation.
+}
+
+/// Take back the host resources that an earlier daemon left with VMs it no
+/// longer runs: those of interrupted creations, then those of stopped VMs that
+/// its shutdown skipped or never reached. Interrupted suspends are settled in
+/// between, because one without a usable checkpoint becomes a stopped VM.
+///
+/// Runs before service reconciliation, so a replacement instance never meets
+/// the directory or TAP of an interrupted creation, and before port forwards
+/// are restored, so none is restored for a stopped VM.
+async fn recover_host_ownership<B: husker_vmm::VmmBackend>(
+    core: &husker_core::HuskerCore<B>,
+) -> Result<()> {
     let recovery = core
         .recover_host_resource_leases()
         .await
@@ -1318,6 +1329,36 @@ async fn run_daemon_runtime<B: husker_vmm::VmmBackend + 'static>(
             "interrupted VM creations still hold host resources; their leases are retried at the next start"
         );
     }
+    // Recover any VM interrupted mid-suspend on the previous run, so a VM whose
+    // memory was freed before its state write is finished to "suspended"
+    // (resumable) instead of being lost. Runs on every platform branch.
+    match core.reconcile_suspended_vms().await {
+        Ok(n) if n > 0 => tracing::info!(reconciled = n, "recovered interrupted suspends"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "failed to reconcile interrupted suspends"),
+    }
+    #[cfg(feature = "linux-net")]
+    reclaim_within_grace(core.reclaim_stopped_vms()).await;
+    Ok(())
+}
+
+/// Run the shared post-core daemon lifecycle. Platform adapters retain backend
+/// construction and host-network setup/teardown; this interface owns startup
+/// reconciliation, workers, serving, cancellation, draining, and outcome order.
+async fn run_daemon_runtime<B: husker_vmm::VmmBackend + 'static>(
+    core: Arc<husker_core::HuskerCore<B>>,
+    config: DaemonRuntimeConfig,
+) -> Result<()> {
+    let interrupted = core
+        .recover_factory_jobs_after_restart()
+        .context("recovering factory job outcomes before ingress")?;
+    if interrupted > 0 {
+        tracing::warn!(
+            interrupted,
+            "factory jobs interrupted by restart; no execution resumed"
+        );
+    }
+    recover_host_ownership(&core).await?;
     run_initial_service_reconcile(&core).await;
 
     // Only a daemon that owns host networking has suspended VM networks and
@@ -1405,11 +1446,8 @@ async fn run_daemon_runtime<B: husker_vmm::VmmBackend + 'static>(
     };
     let drain = async {
         core.quiesce_shutdown_ingress();
-        wait_for_suspends_on_shutdown(&core).await;
-        match core
-            .shutdown_factory_jobs(std::time::Duration::from_secs(15))
-            .await
-        {
+        wait_for_operations_on_shutdown(&core).await;
+        match core.shutdown_factory_jobs(FACTORY_SHUTDOWN_GRACE).await {
             Ok(report) => {
                 tracing::info!(
                     joined = report.workers_joined,
@@ -1429,12 +1467,7 @@ async fn run_daemon_runtime<B: husker_vmm::VmmBackend + 'static>(
         }
         drain_vms_on_shutdown(&core).await;
         #[cfg(feature = "linux-net")]
-        {
-            let reclaimed = core.reclaim_shutdown_vms().await;
-            if reclaimed > 0 {
-                tracing::info!(reclaimed, "released drained VM host resources");
-            }
-        }
+        reclaim_within_grace(core.reclaim_stopped_vms()).await;
     };
     finish_daemon_runtime(workers, serve, drain).await
 }
@@ -1519,7 +1552,7 @@ fn spawn_service_reconcile_loop<B: husker_vmm::VmmBackend + 'static>(
                         }
                     };
                     for svc in &services {
-                        let outcome = core.reconcile_service(svc).await;
+                        let outcome = core.reconcile_service(svc.id).await;
                         log_reconcile_outcome("reconcile loop", &svc.name, &outcome);
                     }
                     // Attempt to create the unique ordinal index after reconciling all
@@ -1619,29 +1652,71 @@ fn spawn_expiration_loop<B: husker_vmm::VmmBackend + 'static>(
     })
 }
 
-/// Outer bound on the whole shutdown drain. The core stops every live VM
-/// concurrently under its own per-VM timeout, so this only has to cover that
-/// timeout plus the state bookkeeping around it.
-const DRAIN_DEADLINE: std::time::Duration =
-    husker_core::DRAIN_STOP_TIMEOUT.saturating_add(std::time::Duration::from_secs(15));
+/// Outer bound on the whole shutdown drain. The core stops the live VMs
+/// concurrently under a per-VM timeout, a VM that comes up late starts its own
+/// within the grace for late starts, and the rest is state bookkeeping.
+const DRAIN_DEADLINE: std::time::Duration = husker_core::DRAIN_STOP_TIMEOUT
+    .saturating_add(husker_core::LATE_START_GRACE)
+    .saturating_add(std::time::Duration::from_secs(5));
 
-/// How long shutdown waits for a save already in flight. Saves wait on the
-/// platform without a deadline, so this only bounds the daemon's exit.
-const SUSPEND_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long shutdown waits for saves and other operations already in flight.
+/// Saves wait on the platform without a deadline, so this only bounds the
+/// daemon's exit.
+const OPERATION_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Let saves in flight finish before the VMs are drained. New saves are
-/// already refused. A save still running afterwards leaves its VM
-/// `suspending`, never deleted: startup publishes it as suspended if its
-/// checkpoint was completed and as stopped otherwise.
-async fn wait_for_suspends_on_shutdown<B: husker_vmm::VmmBackend>(
+/// How long shutdown waits for factory workers to hand over their jobs.
+const FACTORY_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long shutdown gives each step of the host-network teardown: removing the
+/// NAT rules, then the bridge.
+#[cfg(any(test, feature = "linux-net"))]
+const NETWORK_TEARDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long startup and shutdown each spend on the host networking of stopped
+/// VMs.
+#[cfg(any(test, feature = "linux-net"))]
+const RECLAIM_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Report what `reclaim` released, giving up on it after [`RECLAIM_GRACE`]: a
+/// host command that hangs must hold neither the start nor the exit.
+#[cfg(feature = "linux-net")]
+async fn reclaim_within_grace(reclaim: impl std::future::Future<Output = usize>) {
+    match tokio::time::timeout(RECLAIM_GRACE, reclaim).await {
+        Ok(0) => {}
+        Ok(reclaimed) => {
+            tracing::info!(reclaimed, "released the host resources of stopped VMs");
+        }
+        Err(_) => tracing::warn!(
+            grace_secs = RECLAIM_GRACE.as_secs(),
+            "releasing the host resources of stopped VMs did not finish; the next start reclaims the rest"
+        ),
+    }
+}
+
+/// Let operations in flight finish before the VMs are drained, so that no
+/// guest appears behind the drain's back. New saves and new guests are already
+/// refused. A save still running afterwards leaves its VM `suspending`, never
+/// deleted: startup publishes it as suspended if its checkpoint was completed
+/// and as stopped otherwise.
+async fn wait_for_operations_on_shutdown<B: husker_vmm::VmmBackend>(
     core: &husker_core::HuskerCore<B>,
 ) {
-    let remaining = core.wait_for_suspends(SUSPEND_SHUTDOWN_GRACE).await;
-    if remaining > 0 {
+    let (saves, operations) = tokio::join!(
+        core.wait_for_suspends(OPERATION_SHUTDOWN_GRACE),
+        core.wait_for_operations(OPERATION_SHUTDOWN_GRACE),
+    );
+    if saves > 0 {
         tracing::warn!(
-            remaining,
-            grace_secs = SUSPEND_SHUTDOWN_GRACE.as_secs(),
+            remaining = saves,
+            grace_secs = OPERATION_SHUTDOWN_GRACE.as_secs(),
             "saves still running at shutdown; their VMs stay suspending until the next start"
+        );
+    }
+    if operations > 0 {
+        tracing::warn!(
+            remaining = operations,
+            grace_secs = OPERATION_SHUTDOWN_GRACE.as_secs(),
+            "operations still running at shutdown; the next start reconciles what they leave"
         );
     }
 }
@@ -1897,6 +1972,98 @@ mod runtime_tests {
         assert_eq!(state.allocate_cid().unwrap(), 5);
     }
 
+    /// A crash can leave a lease whose address a VM record also names. The
+    /// daemon starts, and the address is not handed out a third time.
+    #[cfg(feature = "linux-net")]
+    #[test]
+    fn startup_accepts_a_creation_address_a_vm_record_also_names() {
+        let state = husker_state::StateStore::open_memory().unwrap();
+        let now = jiff::Timestamp::now();
+        let vm = husker_state::VmRecord {
+            id: uuid::Uuid::new_v4(),
+            name: "address-owner".into(),
+            state: husker_state::VmLifecycleState::Stopped,
+            pid: None,
+            vcpu_count: 1,
+            mem_size_mib: 128,
+            vsock_cid: 3,
+            tap_device: None,
+            host_ip: Some("172.20.0.1".into()),
+            guest_ip: Some("172.20.0.2".into()),
+            kernel_path: "/tmp/kernel".into(),
+            rootfs_path: "/tmp/rootfs".into(),
+            created_at: now,
+            updated_at: now,
+            userdata: None,
+            userdata_status: None,
+            userdata_env: None,
+            service_id: None,
+            service_ordinal: None,
+            vmm: husker_state::BackendKind::Firecracker,
+            boot_mode: husker_state::BootKind::DirectKernel,
+            balloon: false,
+            volume: None,
+            network: husker_state::NetworkMode::Nat,
+            last_activity_at: now,
+            suspended_at: None,
+            idle_timeout_secs: None,
+            suspend_ttl_secs: None,
+            auto_resume: true,
+            forked_from: None,
+            egress_policy: None,
+        };
+        state.insert_vm(&vm).unwrap();
+        let lease = state.begin_host_resource_lease("interrupted").unwrap();
+        state
+            .set_host_resource_lease_network(lease.id, None, Some("172.20.0.2"))
+            .unwrap();
+
+        let allocator = husker_net::IpAllocator::new("172.20.0.0".parse().unwrap(), 24);
+        assert_eq!(
+            reserve_creation_lease_addresses(&state, &allocator).unwrap(),
+            1
+        );
+        let next: std::net::Ipv4Addr = "172.20.0.3".parse().unwrap();
+        assert_eq!(allocator.allocate().unwrap(), next);
+    }
+
+    fn stopped_vm(id: uuid::Uuid, name: &str) -> husker_state::VmRecord {
+        let now = jiff::Timestamp::now();
+        husker_state::VmRecord {
+            id,
+            name: name.into(),
+            state: husker_state::VmLifecycleState::Stopped,
+            pid: None,
+            vcpu_count: 1,
+            mem_size_mib: 512,
+            vsock_cid: 999,
+            tap_device: None,
+            host_ip: None,
+            guest_ip: None,
+            kernel_path: "kernel".into(),
+            rootfs_path: "rootfs".into(),
+            created_at: now,
+            updated_at: now,
+            userdata: None,
+            userdata_status: None,
+            userdata_env: None,
+            service_id: None,
+            service_ordinal: None,
+            vmm: husker_core::BackendKind::AppleVz,
+            boot_mode: husker_core::BootKind::DirectKernel,
+            balloon: false,
+            volume: None,
+            network: husker_core::NetworkMode::Isolated,
+            egress_policy: None,
+            last_activity_at: now,
+            suspended_at: None,
+            idle_timeout_secs: None,
+            suspend_ttl_secs: None,
+            auto_resume: false,
+            forked_from: None,
+        }
+    }
+
     #[tokio::test]
     async fn generic_startup_reconcile_preserves_leases_and_pending_factory_resources() {
         let temp = tempfile::tempdir().unwrap();
@@ -1932,42 +2099,7 @@ mod runtime_tests {
             jobs.push((job.id, name, vm_id));
         }
         let (_, name, vm_id) = &jobs[1];
-        let now = jiff::Timestamp::now();
-        state
-            .insert_vm(&husker_state::VmRecord {
-                id: *vm_id,
-                name: name.clone(),
-                state: husker_state::VmLifecycleState::Stopped,
-                pid: None,
-                vcpu_count: 1,
-                mem_size_mib: 512,
-                vsock_cid: 999,
-                tap_device: None,
-                host_ip: None,
-                guest_ip: None,
-                kernel_path: "kernel".into(),
-                rootfs_path: "rootfs".into(),
-                created_at: now,
-                updated_at: now,
-                userdata: None,
-                userdata_status: None,
-                userdata_env: None,
-                service_id: None,
-                service_ordinal: None,
-                vmm: husker_core::BackendKind::AppleVz,
-                boot_mode: husker_core::BootKind::DirectKernel,
-                balloon: false,
-                volume: None,
-                network: husker_core::NetworkMode::Isolated,
-                egress_policy: None,
-                last_activity_at: now,
-                suspended_at: None,
-                idle_timeout_secs: None,
-                suspend_ttl_secs: None,
-                auto_resume: false,
-                forked_from: None,
-            })
-            .unwrap();
+        state.insert_vm(&stopped_vm(*vm_id, name)).unwrap();
         for name in [
             lease.vm_name.as_str(),
             jobs[0].1.as_str(),
@@ -2261,10 +2393,13 @@ mod runtime_tests {
         assert_eq!(*events.lock().unwrap(), ["worker aborted", "VMs drained"]);
     }
 
-    /// The daemon stops in three sequential phases: the API server's connection
-    /// grace, the worker grace, then the VM drain. systemd must not SIGKILL the
-    /// daemon before the last phase can finish, or the guests still draining are
-    /// swept with it; the shipped unit's `TimeoutStopSec` has to cover the sum.
+    /// The daemon stops in sequential phases: the API server's connection
+    /// grace, the worker grace, the operations in flight, the factory jobs, the
+    /// VM drain, the release of the guests' host networking, then the removal of
+    /// the NAT rules and of the bridge. systemd must
+    /// not SIGKILL the daemon before the last phase can finish, or the guests
+    /// still draining are swept with it; the shipped unit's `TimeoutStopSec` has
+    /// to cover the sum.
     #[test]
     fn shipped_unit_outlasts_the_sequential_stop_phases() {
         let unit_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../contrib/husker.service");
@@ -2279,8 +2414,13 @@ mod runtime_tests {
             .expect("TimeoutStopSec is a plain number of seconds");
         let timeout_stop = std::time::Duration::from_secs(timeout_stop);
 
-        let phases =
-            husker_api::GRACEFUL_SHUTDOWN_GRACE + RuntimeWorkers::SHUTDOWN_GRACE + DRAIN_DEADLINE;
+        let phases = husker_api::GRACEFUL_SHUTDOWN_GRACE
+            + RuntimeWorkers::SHUTDOWN_GRACE
+            + OPERATION_SHUTDOWN_GRACE
+            + FACTORY_SHUTDOWN_GRACE
+            + DRAIN_DEADLINE
+            + RECLAIM_GRACE
+            + NETWORK_TEARDOWN_GRACE * 2;
 
         assert!(
             timeout_stop > phases,
@@ -2327,6 +2467,92 @@ mod runtime_tests {
         .unwrap_err();
 
         assert_eq!(error.to_string(), "NAT cleanup failed");
+    }
+
+    #[cfg(feature = "linux-net")]
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_nat_cleanup_does_not_hold_the_bridge_or_the_exit() {
+        let events = Events::default();
+        let bridge_events = Arc::clone(&events);
+        let teardown = finish_linux_network(Ok(()), std::future::pending(), async move {
+            record(&bridge_events, "bridge deleted");
+            Ok(())
+        });
+        let error = tokio::time::timeout(NETWORK_TEARDOWN_GRACE * 3, teardown)
+            .await
+            .expect("the teardown waited for a stuck command")
+            .unwrap_err();
+
+        assert!(error.to_string().contains("did not finish"), "{error}");
+        assert_eq!(*events.lock().unwrap(), ["bridge deleted"]);
+    }
+
+    #[cfg(feature = "linux-net")]
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_reclaim_is_given_up() {
+        tokio::time::timeout(
+            RECLAIM_GRACE * 2,
+            reclaim_within_grace(std::future::pending()),
+        )
+        .await
+        .expect("the daemon waited for a stuck reclaim");
+    }
+
+    /// The shutdown skips a VM that is still busy; the next start takes back
+    /// what it kept, whatever the periodic reclaim is configured to do.
+    ///
+    /// A suspend that was interrupted before its checkpoint was complete leaves
+    /// a stopped VM too.
+    ///
+    /// This covers the records and the order of the steps; the core tests of
+    /// `reclaim_stopped_vms` cover the release in the allocator.
+    #[cfg(feature = "linux-net")]
+    #[tokio::test]
+    async fn startup_takes_back_the_addresses_of_vms_that_no_longer_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = husker_state::StateStore::open_memory().unwrap();
+        for (name, vm_state, address) in [
+            (
+                "left-behind",
+                husker_state::VmLifecycleState::Stopped,
+                "172.20.0.2",
+            ),
+            (
+                "half-suspended",
+                husker_state::VmLifecycleState::Suspending,
+                "172.20.0.3",
+            ),
+        ] {
+            let mut vm = stopped_vm(uuid::Uuid::new_v4(), name);
+            vm.state = vm_state;
+            state.insert_vm(&vm).unwrap();
+            state.update_vm_guest_ip(vm.id, address).unwrap();
+        }
+        let runtime = temp.path().join("run");
+        let core = husker_core::HuskerCore::new(
+            husker_vmm::firecracker::FirecrackerBackend::new(
+                std::path::PathBuf::from("firecracker"),
+                &runtime,
+                Arc::new(husker_vmm::cgroup::CgroupSupervisor::disabled()),
+            ),
+            state,
+            husker_net::IpAllocator::new(std::net::Ipv4Addr::new(172, 20, 0, 0), 24),
+            husker_storage::StorageConfig {
+                data_dir: temp.path().join("data"),
+                state_dir: temp.path().join("state"),
+            },
+            "husker-test".into(),
+            vec![],
+            runtime,
+        );
+
+        recover_host_ownership(&core).await.unwrap();
+
+        for name in ["left-behind", "half-suspended"] {
+            let vm = core.get_vm(name).unwrap();
+            assert_eq!(vm.state, "stopped", "{name}");
+            assert!(vm.guest_ip.is_none(), "{name}");
+        }
     }
 
     #[cfg(feature = "linux-net")]

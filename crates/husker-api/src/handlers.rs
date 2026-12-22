@@ -1288,16 +1288,17 @@ pub(crate) async fn create_vm<B: VmmBackend + 'static>(
     // pending forever because the request vanished between the two steps.
     let name = vm.name.clone();
     let worker = Arc::clone(&core);
-    let record = husker_core::run_to_completion("creation", &name, async move {
-        let record = match expires_after_secs {
-            Some(seconds) => worker.create_ephemeral_vm(vm, seconds, owner).await?,
-            None => worker.create_vm(vm).await?,
-        };
-        worker.spawn_userdata(&record).await;
-        Ok(record)
-    })
-    .await
-    .map_err(crate::image_store::map_vm_create_error)?;
+    let record = core
+        .run_to_completion("creation", &name, async move {
+            let record = match expires_after_secs {
+                Some(seconds) => worker.create_ephemeral_vm(vm, seconds, owner).await?,
+                None => worker.create_vm(vm).await?,
+            };
+            worker.spawn_userdata(&record).await;
+            Ok(record)
+        })
+        .await
+        .map_err(crate::image_store::map_vm_create_error)?;
 
     let expiration = core.get_vm_expiration(record.id).map_err(|e| {
         crate::image_store::VmCreateError::from_response(map_error(e).into_response())

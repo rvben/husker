@@ -33,6 +33,8 @@ struct RecordingVmm {
     vms: Mutex<HashMap<Uuid, VmInfo>>,
     calls: Mutex<Calls>,
     snapshot_gate: Mutex<Option<Arc<SnapshotGate>>>,
+    /// Holds the next `destroy_vm` between taking effect and answering.
+    destroy_gate: Mutex<Option<Arc<SnapshotGate>>>,
     /// VMs whose save never completes, as when a completion handler is lost.
     hung_snapshots: Mutex<std::collections::HashSet<Uuid>>,
     /// VMs the hypervisor still holds inside an operation: teardown refuses
@@ -81,6 +83,7 @@ impl RecordingVmm {
             vms: Mutex::new(HashMap::new()),
             calls: Mutex::new(Calls::default()),
             snapshot_gate: Mutex::new(None),
+            destroy_gate: Mutex::new(None),
             hung_snapshots: Mutex::new(std::collections::HashSet::new()),
             wedged_vms: Mutex::new(std::collections::HashSet::new()),
             vsock_observer: Mutex::new(None),
@@ -214,6 +217,11 @@ impl VmmBackend for SharedRecordingVmm {
             return Err(VmmError::ProcessError("injected teardown failure".into()));
         }
         self.0.vms.lock().unwrap().remove(&id);
+        let gate = { self.0.destroy_gate.lock().unwrap().take() };
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
         Ok(())
     }
 
@@ -1401,6 +1409,29 @@ async fn delete_pool_destroys_template_and_removes_record() {
 }
 
 #[tokio::test]
+async fn a_pool_deletion_whose_caller_disconnects_still_finishes() {
+    let (core, vmm, _tmp) = core_with_pool("web");
+    let gate = Arc::new(SnapshotGate::default());
+    *vmm.destroy_gate.lock().unwrap() = Some(Arc::clone(&gate));
+
+    tokio::select! {
+        result = core.delete_pool("web") => panic!("finished while held: {result:?}"),
+        () = gate.entered.notified() => {}
+    }
+    assert!(core.get_pool("web").is_ok(), "abandoned mid-deletion");
+    gate.release.notify_one();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while core.get_pool("web").is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the pool must be deleted without its caller");
+    assert!(matches!(core.get_vm("web"), Err(CoreError::VmNotFound(_))));
+}
+
+#[tokio::test]
 async fn direct_destroy_cannot_orphan_a_pool_template() {
     let (core, vmm, _tmp) = core_with_pool("web");
 
@@ -1562,6 +1593,32 @@ async fn failed_restore_cold_boots_and_reports_why() {
         !slot.exists(),
         "the stale slot must go once the VM runs again"
     );
+}
+
+/// A restore can fail long after it started, when the daemon no longer waits
+/// for it.
+#[tokio::test]
+async fn a_restore_that_fails_during_shutdown_is_not_cold_booted() {
+    let (core, vmm, id, tmp) = core_with_running_vm_backend("vzlate", "apple_vz");
+    arm(&vmm.single_file_slot);
+    core.suspend_vm("vzlate").await.unwrap();
+    arm(&vmm.fail_restore);
+    arm(&vmm.cold_boot_supported);
+    let gate = Arc::new(SnapshotGate::default());
+    *vmm.restore_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let resume = tokio::spawn({
+        let core = Arc::clone(&core);
+        async move { core.resume_vm_reported("vzlate").await }
+    });
+    gate.entered.notified().await;
+    core.quiesce_shutdown_ingress();
+    gate.release.notify_one();
+
+    let error = resume.await.unwrap().unwrap_err().to_string();
+    assert!(error.contains("shutting down"), "{error}");
+    assert_eq!(vm_state(&core, id), "suspended");
+    assert!(vmm.calls.lock().unwrap().cold_boot.is_empty());
+    assert!(tmp.path().join("suspend").join(id.to_string()).exists());
 }
 
 #[tokio::test]
@@ -2093,6 +2150,71 @@ async fn shutdown_refuses_new_saves_and_idle_actions() {
     let err = core.suspend_vm("shutdown-gate").await.unwrap_err();
     assert!(err.to_string().contains("shutting down"), "{err}");
     assert_eq!(vm_state(&core, id), "running");
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_a_reap_in_flight() {
+    let (core, vmm, id, tmp) = core_with_running_vm("shutdown-reap");
+    let store = husker_state::StateStore::open(&tmp.path().join("test.db")).unwrap();
+    core.suspend_vm("shutdown-reap").await.unwrap();
+    store.set_idle_policy(id, Some(1), Some(1), true).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let gate = Arc::new(SnapshotGate::default());
+    *vmm.destroy_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let reaps = core.idle_policy_sweep().await;
+    assert_eq!(reaps.len(), 1);
+    gate.entered.notified().await;
+
+    core.quiesce_shutdown_ingress();
+    let soon = std::time::Duration::from_millis(50);
+    assert_eq!(core.wait_for_operations(soon).await, 1);
+    gate.release.notify_one();
+    let grace = std::time::Duration::from_secs(5);
+    assert_eq!(core.wait_for_operations(grace).await, 0);
+    assert!(core.get_vm("shutdown-reap").is_err());
+}
+
+#[tokio::test]
+async fn a_reap_that_has_not_started_at_shutdown_leaves_its_vm() {
+    let (core, _vmm, id, tmp) = core_with_running_vm("late-reap");
+    let store = husker_state::StateStore::open(&tmp.path().join("test.db")).unwrap();
+    core.suspend_vm("late-reap").await.unwrap();
+    store.set_idle_policy(id, Some(1), Some(1), true).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    // The spawned reap first runs when this single-threaded test yields.
+    let reaps = core.idle_policy_sweep().await;
+    assert_eq!(reaps.len(), 1);
+    core.quiesce_shutdown_ingress();
+    for reap in reaps {
+        reap.await.unwrap();
+    }
+    assert_eq!(vm_state(&core, id), "suspended");
+}
+
+#[tokio::test]
+async fn an_expired_vm_is_torn_down_even_when_the_tick_is_aborted() {
+    let (core, vmm, id, tmp) = core_with_running_vm("expired");
+    rusqlite::Connection::open(tmp.path().join("test.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO vm_expirations (vm_id, expires_at) VALUES (?1, 0)",
+            [id.to_string()],
+        )
+        .unwrap();
+    let gate = Arc::new(SnapshotGate::default());
+    *vmm.destroy_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let tick = tokio::spawn({
+        let core = Arc::clone(&core);
+        async move { core.expiration_tick().await }
+    });
+    gate.entered.notified().await;
+    tick.abort();
+    assert!(tick.await.unwrap_err().is_cancelled());
+
+    gate.release.notify_one();
+    let grace = std::time::Duration::from_secs(5);
+    assert_eq!(core.wait_for_operations(grace).await, 0);
+    assert!(core.get_vm("expired").is_err());
 }
 
 #[tokio::test]

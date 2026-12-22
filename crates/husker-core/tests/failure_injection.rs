@@ -39,10 +39,22 @@ struct TestHostNetwork {
     isolate_delay_ms: std::sync::atomic::AtomicU64,
     /// Milliseconds `attach_to_bridge` takes to finish; logs `attach_done`.
     attach_delay_ms: std::sync::atomic::AtomicU64,
+    /// Milliseconds TAP removal and single port-forward changes take to
+    /// answer once they have taken effect.
+    answer_delay_ms: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(feature = "linux-net")]
 impl TestHostNetwork {
+    async fn answer_slowly(&self) {
+        let delay = self
+            .answer_delay_ms
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+    }
+
     fn fail_next_isolate(&self) {
         self.fail_next_isolate
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -152,6 +164,7 @@ impl husker_net::HostNetwork for TestHostNetwork {
             self.taps.lock().await.remove(name);
             // Like the real driver, removing the TAP removes its isolation.
             self.isolated.lock().await.remove(name);
+            self.answer_slowly().await;
             Ok(())
         })
     }
@@ -220,6 +233,7 @@ impl husker_net::HostNetwork for TestHostNetwork {
                 .lock()
                 .await
                 .insert((host_port, tap_name.to_string()));
+            self.answer_slowly().await;
             Ok(())
         })
     }
@@ -244,6 +258,7 @@ impl husker_net::HostNetwork for TestHostNetwork {
                 .lock()
                 .await
                 .remove(&(host_port, tap_name.to_string()));
+            self.answer_slowly().await;
             Ok(())
         })
     }
@@ -325,6 +340,7 @@ impl husker_net::HostNetwork for TestHostNetwork {
 struct PreparingStorage {
     clone_calls: std::sync::atomic::AtomicUsize,
     prepare_calls: std::sync::atomic::AtomicUsize,
+    gate: Option<Arc<CreateGate>>,
 }
 
 #[cfg(feature = "linux-net")]
@@ -359,6 +375,9 @@ impl husker_storage::StorageDriver for PreparingStorage {
         Box::pin(async move {
             if let Some(parent) = request.destination.parent() {
                 tokio::fs::create_dir_all(parent).await?;
+            }
+            if let Some(gate) = &self.gate {
+                gate.hold().await;
             }
             tokio::fs::write(request.destination, b"prepared-disk").await?;
             Ok(None)
@@ -429,16 +448,10 @@ impl husker_core::OciImageMaterializer for CatalogRacingOciMaterializer {
                 .map_err(|error| {
                     husker_core::OciMaterializationError::Runtime(error.to_string())
                 })?;
-            let name = request
-                .destination
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap()
-                .to_string();
             self.state
                 .insert_image(&husker_state::ImageRecord {
                     id: Uuid::new_v4(),
-                    name,
+                    name: "race".into(),
                     source_path: "winner".into(),
                     file_path: "winner.ext4".into(),
                     format: "ext4".into(),
@@ -473,6 +486,9 @@ struct FailingVmm {
     suspend_refusal: Option<&'static str>,
     /// Agent connections served so far, so an injection can target the first.
     vsock_connects: std::sync::atomic::AtomicUsize,
+    /// How long stop, pause and destroy take to answer once they have taken
+    /// effect.
+    answer_delay: std::time::Duration,
 }
 
 impl FailingVmm {
@@ -485,6 +501,21 @@ impl FailingVmm {
             restore_log: None,
             suspend_refusal: None,
             vsock_connects: std::sync::atomic::AtomicUsize::new(0),
+            answer_delay: std::time::Duration::ZERO,
+        }
+    }
+
+    #[cfg(feature = "linux-net")]
+    fn answering_after(answer_delay: std::time::Duration) -> Self {
+        Self {
+            answer_delay,
+            ..Self::new(&[])
+        }
+    }
+
+    async fn answer_slowly(&self) {
+        if !self.answer_delay.is_zero() {
+            tokio::time::sleep(self.answer_delay).await;
         }
     }
 
@@ -559,6 +590,8 @@ impl VmmBackend for FailingVmm {
             return Err(VmmError::VmNotFound(id));
         };
         vm.state = VmState::Stopped;
+        drop(vms);
+        self.answer_slowly().await;
         Ok(())
     }
 
@@ -576,6 +609,7 @@ impl VmmBackend for FailingVmm {
         if self.vms.lock().await.remove(&id).is_none() {
             return Err(VmmError::VmNotFound(id));
         }
+        self.answer_slowly().await;
         Ok(())
     }
 
@@ -607,6 +641,8 @@ impl VmmBackend for FailingVmm {
             return Err(VmmError::VmNotFound(id));
         };
         vm.state = VmState::Paused;
+        drop(vms);
+        self.answer_slowly().await;
         Ok(())
     }
 
@@ -960,7 +996,17 @@ async fn eventually(what: &str, mut holds: impl AsyncFnMut() -> bool) {
     }
 }
 
-/// Holds every gated `create_vm` at the VMM step until a test releases it,
+/// The files in `dir`, none if it does not exist.
+#[cfg(feature = "linux-net")]
+fn files_in(dir: &std::path::Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().path())
+        .collect()
+}
+
+/// Holds every gated creation at the step that owns the gate until a test releases it,
 /// and records that a creation got there.
 #[derive(Default)]
 struct CreateGate {
@@ -975,7 +1021,7 @@ impl CreateGate {
         self.release.notified().await;
     }
 
-    /// Let one held (or the next) creation past the VMM step.
+    /// Let one held (or the next) creation past the gate.
     fn release(&self) {
         self.release.notify_one();
     }
@@ -1045,6 +1091,160 @@ async fn create_uses_complete_disk_preparation_boundary() {
     assert_eq!(
         std::fs::read(tmp.path().join("vms/prepared/rootfs.ext4")).unwrap(),
         b"prepared-disk"
+    );
+}
+
+/// A core whose creations stop at `gate` while their disk is prepared.
+#[cfg(feature = "linux-net")]
+fn core_preparing_behind(
+    data_dir: &std::path::Path,
+    gate: &Arc<CreateGate>,
+    vmm: FailingVmm,
+) -> Arc<HuskerCore<FailingVmm>> {
+    Arc::new(
+        HuskerCore::new(
+            vmm,
+            husker_state::StateStore::open_memory().unwrap(),
+            husker_net::IpAllocator::new(std::net::Ipv4Addr::new(172, 20, 0, 0), 24),
+            husker_storage::StorageConfig {
+                data_dir: data_dir.to_path_buf(),
+                state_dir: data_dir.to_path_buf(),
+            },
+            "husker0".into(),
+            vec![],
+            data_dir.join("run"),
+        )
+        .with_host_network(Arc::new(TestHostNetwork::default()))
+        .with_storage_driver(Arc::new(PreparingStorage {
+            gate: Some(Arc::clone(gate)),
+            ..Default::default()
+        })),
+    )
+}
+
+/// The creation has destroyed the stopped VM it replaces by the time its disk
+/// is prepared, so refusing it then would leave neither.
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_replacement_in_progress_survives_the_start_of_a_shutdown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (kernel, rootfs) = boot_fixture(tmp.path());
+    let gate = Arc::new(CreateGate::default());
+    let core = core_preparing_behind(tmp.path(), &gate, FailingVmm::new(&[]));
+    gate.release();
+    let first = core
+        .create_vm(create_request("a", &kernel, &rootfs))
+        .await
+        .unwrap();
+    core.stop_vm("a").await.unwrap();
+    gate.reached
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    abandon_create(&core, create_request("a", &kernel, &rootfs), &gate).await;
+    assert!(core.get_vm("a").is_err(), "the stopped VM is gone by now");
+    core.quiesce_shutdown_ingress();
+    gate.release();
+
+    eventually("the replacement to be recorded", async || {
+        core.get_vm("a").is_ok_and(|vm| vm.id != first.id)
+    })
+    .await;
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_disk_prepared_after_the_drain_began_boots_no_guest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (kernel, rootfs) = boot_fixture(tmp.path());
+    let gate = Arc::new(CreateGate::default());
+    let boot = Arc::new(CreateGate::default());
+    boot.release();
+    let vmm = FailingVmm::gated(&[], Arc::clone(&boot));
+    let core = core_preparing_behind(tmp.path(), &gate, vmm);
+    let create = tokio::spawn({
+        let core = Arc::clone(&core);
+        let request = create_request("late", &kernel, &rootfs);
+        async move { core.create_vm(request).await }
+    });
+    eventually("the creation to prepare its disk", async || gate.reached()).await;
+
+    core.quiesce_shutdown_ingress();
+    let (_, created) = tokio::join!(core.drain_vms(), async {
+        gate.release();
+        create.await.unwrap()
+    });
+
+    let error = created.unwrap_err().to_string();
+    assert!(error.contains("daemon is shutting down"), "{error}");
+    assert!(!boot.reached(), "the backend was asked to boot the guest");
+    assert!(core.list_vms().unwrap().is_empty());
+}
+
+/// The backend already has the start when the drain lists the live VMs.
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn the_drain_stops_a_guest_that_comes_up_while_it_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (kernel, rootfs) = boot_fixture(tmp.path());
+    let gate = Arc::new(CreateGate::default());
+    let core = fresh_linux_core_with_vmm(
+        tmp.path(),
+        husker_state::StateStore::open_memory().unwrap(),
+        Arc::new(TestHostNetwork::default()),
+        FailingVmm::gated(&[], Arc::clone(&gate)),
+    );
+    abandon_create(&core, create_request("late", &kernel, &rootfs), &gate).await;
+
+    core.quiesce_shutdown_ingress();
+    let (report, ()) = tokio::join!(core.drain_vms(), async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        gate.release();
+    });
+
+    assert_eq!((report.stopped, report.unclean), (1, 0));
+    assert_eq!(core.get_vm("late").unwrap().state, "stopped");
+}
+
+/// Neither the guest that was already up nor the one that comes up late stops,
+/// so the drain takes its worst-case time.
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_late_guest_does_not_wait_for_the_stop_of_a_stuck_one() {
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (kernel, rootfs) = boot_fixture(tmp.path());
+    let gate = Arc::new(CreateGate::default());
+    let core = fresh_linux_core_with_vmm(
+        tmp.path(),
+        husker_state::StateStore::open_memory().unwrap(),
+        Arc::new(TestHostNetwork::default()),
+        FailingVmm {
+            answer_delay: Duration::from_secs(3600),
+            ..FailingVmm::gated(&[], Arc::clone(&gate))
+        },
+    );
+    gate.release();
+    core.create_vm(create_request("stuck", &kernel, &rootfs))
+        .await
+        .unwrap();
+    gate.reached
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    abandon_create(&core, create_request("late", &kernel, &rootfs), &gate).await;
+
+    core.quiesce_shutdown_ingress();
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let (report, ()) = tokio::join!(core.drain_vms(), async {
+        tokio::time::sleep(husker_core::LATE_START_GRACE - Duration::from_secs(1)).await;
+        gate.release();
+    });
+
+    assert_eq!((report.stopped, report.unclean), (2, 2));
+    assert!(
+        started.elapsed() <= husker_core::LATE_START_GRACE + husker_core::DRAIN_STOP_TIMEOUT,
+        "the drain took {:?}",
+        started.elapsed()
     );
 }
 
@@ -1578,20 +1778,22 @@ async fn corrupt_fork_policy_is_rejected_before_allocating_resources() {
 async fn oci_import_persists_only_the_materializer_result() {
     let tmp = tempfile::tempdir().unwrap();
     let materializer = Arc::new(RecordingOciMaterializer::default());
-    let core = HuskerCore::new(
-        FailingVmm::new(&[]),
-        husker_state::StateStore::open_memory().unwrap(),
-        husker_net::IpAllocator::new(std::net::Ipv4Addr::new(172, 20, 0, 0), 24),
-        husker_storage::StorageConfig {
-            data_dir: tmp.path().to_path_buf(),
-            state_dir: tmp.path().to_path_buf(),
-        },
-        "husker0".into(),
-        vec![],
-        tmp.path().join("run"),
-    )
-    .with_embedded_agent(b"embedded-agent")
-    .with_oci_materializer(materializer.clone());
+    let core = Arc::new(
+        HuskerCore::new(
+            FailingVmm::new(&[]),
+            husker_state::StateStore::open_memory().unwrap(),
+            husker_net::IpAllocator::new(std::net::Ipv4Addr::new(172, 20, 0, 0), 24),
+            husker_storage::StorageConfig {
+                data_dir: tmp.path().to_path_buf(),
+                state_dir: tmp.path().to_path_buf(),
+            },
+            "husker0".into(),
+            vec![],
+            tmp.path().join("run"),
+        )
+        .with_embedded_agent(b"embedded-agent")
+        .with_oci_materializer(materializer.clone()),
+    );
 
     let image = core
         .import_oci_image("web", "oci://registry.example/acme/web:v1")
@@ -1622,23 +1824,25 @@ async fn oci_catalog_race_removes_the_losing_artifact() {
     let db_path = tmp.path().join("state.db");
     let core_state = husker_state::StateStore::open(&db_path).unwrap();
     let racing_state = husker_state::StateStore::open(&db_path).unwrap();
-    let core = HuskerCore::new(
-        FailingVmm::new(&[]),
-        core_state,
-        husker_net::IpAllocator::new(std::net::Ipv4Addr::new(172, 20, 0, 0), 24),
-        husker_storage::StorageConfig {
-            data_dir: tmp.path().to_path_buf(),
-            state_dir: tmp.path().to_path_buf(),
-        },
-        "husker0".into(),
-        vec![],
-        tmp.path().join("run"),
-    )
-    .with_embedded_agent(b"embedded-agent")
-    .with_oci_materializer(Arc::new(CatalogRacingOciMaterializer {
-        state: racing_state,
-    }));
-    let artifact = tmp.path().join("images/catalog/race.ext4");
+    let core = Arc::new(
+        HuskerCore::new(
+            FailingVmm::new(&[]),
+            core_state,
+            husker_net::IpAllocator::new(std::net::Ipv4Addr::new(172, 20, 0, 0), 24),
+            husker_storage::StorageConfig {
+                data_dir: tmp.path().to_path_buf(),
+                state_dir: tmp.path().to_path_buf(),
+            },
+            "husker0".into(),
+            vec![],
+            tmp.path().join("run"),
+        )
+        .with_embedded_agent(b"embedded-agent")
+        .with_oci_materializer(Arc::new(CatalogRacingOciMaterializer {
+            state: racing_state,
+        })),
+    );
+    let catalog = tmp.path().join("images/catalog");
 
     let error = core
         .import_oci_image("race", "example/race:latest")
@@ -1647,7 +1851,7 @@ async fn oci_catalog_race_removes_the_losing_artifact() {
 
     assert!(matches!(error, CoreError::ImageAlreadyExists(name) if name == "race"));
     assert!(
-        !artifact.exists(),
+        files_in(&catalog).is_empty(),
         "the catalog loser must remove the artifact it materialized"
     );
     let winner = core.get_image("race").unwrap();
@@ -3203,4 +3407,532 @@ async fn fork_asks_the_guest_to_take_the_forks_name_as_hostname() {
             .contains(&Some("renamed-clone".to_string())),
         "the restored guest keeps its source's hostname"
     );
+}
+
+/// A teardown gives up the durable owner of a guest address before the address
+/// itself, whatever interrupts it.
+#[cfg(feature = "linux-net")]
+mod teardown_order {
+    use super::*;
+
+    struct Rig {
+        tmp: tempfile::TempDir,
+        kernel: PathBuf,
+        rootfs: PathBuf,
+        core: Arc<HuskerCore<FailingVmm>>,
+    }
+
+    fn rig() -> Rig {
+        let tmp = tempfile::tempdir().unwrap();
+        let (kernel, rootfs) = boot_fixture(tmp.path());
+        let state = husker_state::StateStore::open(&tmp.path().join("state.db")).unwrap();
+        let core = fresh_linux_core_with_vmm(
+            tmp.path(),
+            state,
+            Arc::new(TestHostNetwork::default()),
+            FailingVmm::new(&[]),
+        );
+        Rig {
+            tmp,
+            kernel,
+            rootfs,
+            core,
+        }
+    }
+
+    impl Rig {
+        async fn create(&self, name: &str) -> String {
+            self.core
+                .create_vm(create_request(name, &self.kernel, &self.rootfs))
+                .await
+                .unwrap()
+                .guest_ip
+                .unwrap()
+        }
+
+        fn sql(&self, sql: &str) {
+            rusqlite::Connection::open(self.tmp.path().join("state.db"))
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap();
+        }
+
+        /// Fail the last step of every destroy, after all host cleanup.
+        fn block_retire(&self) {
+            self.sql(
+                "CREATE TRIGGER no_retire BEFORE DELETE ON vms \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            );
+        }
+
+        fn allow_retire(&self) {
+            self.sql("DROP TRIGGER no_retire;");
+        }
+    }
+
+    #[tokio::test]
+    async fn destroy_returns_the_address_once() {
+        let r = rig();
+        let a = r.create("a").await;
+        r.core.destroy_vm("a").await.unwrap();
+        let b = r.create("b").await;
+        assert_eq!(a, b, "a destroyed VM's address is available again");
+        assert_ne!(b, r.create("c").await);
+    }
+
+    #[tokio::test]
+    async fn a_destroy_that_cannot_retire_the_record_keeps_its_address() {
+        let r = rig();
+        let a = r.create("a").await;
+        r.block_retire();
+        r.core.destroy_vm("a").await.unwrap_err();
+        let b = r.create("b").await;
+        assert_ne!(a, b, "the retained record still owns its address");
+
+        r.allow_retire();
+        r.core.destroy_vm("a").await.expect("retry must succeed");
+        let c = r.create("c").await;
+        assert_eq!(a, c, "the retry returns the address");
+        assert_ne!(b, c);
+    }
+
+    /// A state database can already hold one address twice. Destroying one
+    /// owner must not put it back in circulation under the other.
+    #[tokio::test]
+    async fn an_address_another_vm_still_owns_is_not_released() {
+        let r = rig();
+        let a = r.create("a").await;
+        r.create("b").await;
+        r.sql(&format!(
+            "UPDATE vms SET guest_ip = '{a}' WHERE name = 'b';"
+        ));
+
+        r.core.destroy_vm("a").await.unwrap();
+        assert_ne!(a, r.create("c").await, "b still owns the address");
+    }
+
+    #[tokio::test]
+    async fn an_address_that_cannot_be_released_does_not_block_destroy() {
+        let r = rig();
+        for (name, address) in [("invalid", "not-an-address"), ("outside", "203.0.113.7")] {
+            r.create(name).await;
+            r.sql(&format!(
+                "UPDATE vms SET guest_ip = '{address}' WHERE name = '{name}';"
+            ));
+            r.core.destroy_vm(name).await.unwrap();
+            assert!(matches!(r.core.get_vm(name), Err(CoreError::VmNotFound(_))));
+        }
+    }
+}
+
+/// Dropping the caller, as an HTTP handler is when its client disconnects,
+/// leaves no operation half done.
+#[cfg(feature = "linux-net")]
+mod abandoned_operations {
+    use super::*;
+    use std::time::Duration;
+
+    const ANSWER: Duration = Duration::from_millis(400);
+
+    struct Rig {
+        tmp: tempfile::TempDir,
+        kernel: PathBuf,
+        rootfs: PathBuf,
+        network: Arc<TestHostNetwork>,
+        core: Arc<HuskerCore<FailingVmm>>,
+    }
+
+    fn rig(vmm: FailingVmm) -> Rig {
+        let tmp = tempfile::tempdir().unwrap();
+        let (kernel, rootfs) = boot_fixture(tmp.path());
+        let network = Arc::new(TestHostNetwork::default());
+        let core = fresh_linux_core_with_vmm(
+            tmp.path(),
+            husker_state::StateStore::open_memory().unwrap(),
+            Arc::clone(&network),
+            vmm,
+        );
+        Rig {
+            tmp,
+            kernel,
+            rootfs,
+            network,
+            core,
+        }
+    }
+
+    impl Rig {
+        async fn create(&self, name: &str) -> husker_core::VmRecord {
+            self.core
+                .create_vm(create_request(name, &self.kernel, &self.rootfs))
+                .await
+                .unwrap()
+        }
+
+        fn slow_network(&self) {
+            self.network.answer_delay_ms.store(
+                ANSWER.as_millis() as u64,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+
+        fn gone(&self, name: &str) -> bool {
+            matches!(self.core.get_vm(name), Err(CoreError::VmNotFound(_)))
+        }
+    }
+
+    /// Drop `operation` as soon as `effect` holds, before it is polled again.
+    async fn abandon_once<T>(
+        operation: impl Future<Output = Result<T, CoreError>>,
+        mut effect: impl AsyncFnMut() -> bool,
+    ) {
+        let mut operation = Box::pin(operation);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !effect().await {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the operation never took effect"
+            );
+            let poll =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(operation.as_mut().poll(cx)))
+                    .await;
+            assert!(poll.is_pending(), "finished before it could be abandoned");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn destroy() {
+        let r = rig(FailingVmm::new(&[]));
+        let vm = r.create("a").await;
+        let tap = vm.tap_device.unwrap();
+        r.slow_network();
+        abandon_once(r.core.destroy_vm("a"), async || {
+            !r.network.has_tap(&tap).await
+        })
+        .await;
+        assert!(!r.gone("a"), "abandoned before the record was retired");
+        eventually("the destroy to finish", async || r.gone("a")).await;
+        assert_eq!(vm.guest_ip, r.create("b").await.guest_ip);
+    }
+
+    #[tokio::test]
+    async fn destroy_generation() {
+        let r = rig(FailingVmm::new(&[]));
+        let vm = r.create("a").await;
+        let tap = vm.tap_device.unwrap();
+        r.slow_network();
+        abandon_once(r.core.destroy_vm_generation("a", vm.id), async || {
+            !r.network.has_tap(&tap).await
+        })
+        .await;
+        eventually("the destroy to finish", async || r.gone("a")).await;
+    }
+
+    #[tokio::test]
+    async fn stop() {
+        let r = rig(FailingVmm::answering_after(ANSWER));
+        r.create("a").await;
+        let _ = tokio::time::timeout(ANSWER / 4, r.core.stop_vm("a"))
+            .await
+            .expect_err("the backend answers later than the caller waits");
+        eventually("the VM to be recorded as stopped", async || {
+            r.core.get_vm("a").unwrap().state == "stopped"
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pause() {
+        let r = rig(FailingVmm::answering_after(ANSWER));
+        r.create("a").await;
+        let _ = tokio::time::timeout(ANSWER / 4, r.core.pause_vm("a"))
+            .await
+            .expect_err("the backend answers later than the caller waits");
+        eventually("the VM to be recorded as paused", async || {
+            r.core.get_vm("a").unwrap().state == "paused"
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn port_forwards() {
+        let r = rig(FailingVmm::new(&[]));
+        let tap = r.create("a").await.tap_device.unwrap();
+        let rule = (18080, tap);
+        r.slow_network();
+
+        abandon_once(r.core.add_port_forward("a", 18080, 80, None), async || {
+            r.network.forwards.lock().await.contains(&rule)
+        })
+        .await;
+        eventually("the new rule to be recorded", async || {
+            r.core.list_port_forwards("a").unwrap().len() == 1
+        })
+        .await;
+
+        abandon_once(r.core.remove_port_forward("a", 18080), async || {
+            !r.network.forwards.lock().await.contains(&rule)
+        })
+        .await;
+        eventually("the removed rule to be forgotten", async || {
+            r.core.list_port_forwards("a").unwrap().is_empty()
+        })
+        .await;
+    }
+
+    /// A stopped VM keeps its forwards for a while, but has no guest to send
+    /// the traffic to.
+    #[tokio::test]
+    async fn startup_restores_the_forwards_of_live_vms_only() {
+        let r = rig(FailingVmm::new(&[]));
+        let mut rules = Vec::new();
+        for (name, port) in [("live", 18080), ("stopped", 18081)] {
+            rules.push((port, r.create(name).await.tap_device.unwrap()));
+            r.core.add_port_forward(name, port, 80, None).await.unwrap();
+        }
+        r.core.stop_vm("stopped").await.unwrap();
+        r.network.forwards.lock().await.clear();
+
+        let outcome = r.core.reconcile_port_forwards_from_state().await;
+
+        assert_eq!(outcome.restored, 1);
+        let restored = r.network.forwards.lock().await;
+        assert!(restored.contains(&rules[0]));
+        assert!(!restored.contains(&rules[1]));
+    }
+
+    #[tokio::test]
+    async fn snapshots() {
+        let r = rig(FailingVmm::new(&[]));
+        r.create("a").await;
+        r.core.stop_vm("a").await.unwrap();
+        let dir = r.tmp.path().join("images/snapshots");
+        let request = || husker_core::CreateSnapshotRequest {
+            name: "snap".into(),
+            vm: "a".into(),
+        };
+
+        abandon_once(r.core.create_snapshot(request()), async || {
+            !files_in(&dir).is_empty()
+        })
+        .await;
+        eventually("the snapshot to be recorded", async || {
+            r.core.get_snapshot("snap").is_ok()
+        })
+        .await;
+
+        let files = files_in(&dir);
+        let duplicate = r.core.create_snapshot(request()).await.unwrap_err();
+        assert!(
+            matches!(duplicate, CoreError::SnapshotAlreadyExists(_)),
+            "got {duplicate:?}"
+        );
+        assert_eq!(files_in(&dir), files, "a refused duplicate leaves no file");
+
+        abandon_once(r.core.delete_snapshot("snap"), async || {
+            files_in(&dir).is_empty()
+        })
+        .await;
+        eventually("the snapshot record to be removed", async || {
+            r.core.list_snapshots().unwrap().is_empty()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn one_of_two_snapshots_under_one_name_is_refused_as_a_duplicate() {
+        let r = rig(FailingVmm::new(&[]));
+        for vm in ["a", "b"] {
+            r.create(vm).await;
+            r.core.stop_vm(vm).await.unwrap();
+        }
+        let snapshot = |vm: &str| {
+            r.core.create_snapshot(husker_core::CreateSnapshotRequest {
+                name: "snap".into(),
+                vm: vm.into(),
+            })
+        };
+        let (a, b) = tokio::join!(snapshot("a"), snapshot("b"));
+        let (kept, refused) = match (a, b) {
+            (Ok(kept), Err(refused)) | (Err(refused), Ok(kept)) => (kept, refused),
+            other => panic!("exactly one must succeed: {other:?}"),
+        };
+        assert!(
+            matches!(refused, CoreError::SnapshotAlreadyExists(_)),
+            "got {refused:?}"
+        );
+        assert_eq!(
+            files_in(&r.tmp.path().join("images/snapshots")),
+            [PathBuf::from(&kept.file_path)]
+        );
+    }
+
+    /// A restore or a delete that read the record of the first snapshot must
+    /// not reach the data of the second.
+    #[tokio::test]
+    async fn a_recreated_snapshot_does_not_reuse_the_file_of_its_predecessor() {
+        let r = rig(FailingVmm::new(&[]));
+        r.create("a").await;
+        r.core.stop_vm("a").await.unwrap();
+        let snapshot = || {
+            r.core.create_snapshot(husker_core::CreateSnapshotRequest {
+                name: "snap".into(),
+                vm: "a".into(),
+            })
+        };
+        let first = snapshot().await.unwrap();
+        r.core.delete_snapshot("snap").await.unwrap();
+        let second = snapshot().await.unwrap();
+        assert_ne!(first.file_path, second.file_path);
+        assert!(!std::path::Path::new(&first.file_path).exists());
+    }
+
+    /// A crash between writing a file and recording it leaves the file behind.
+    #[tokio::test]
+    async fn a_file_without_a_record_does_not_block_its_name() {
+        let r = rig(FailingVmm::new(&[]));
+        r.create("a").await;
+        r.core.stop_vm("a").await.unwrap();
+        let leftovers = [
+            "images/snapshots/data.ext4",
+            "images/catalog/data.ext4",
+            "volumes/data.img",
+        ]
+        .map(|path| r.tmp.path().join(path));
+        for leftover in &leftovers {
+            std::fs::create_dir_all(leftover.parent().unwrap()).unwrap();
+            std::fs::write(leftover, b"left behind").unwrap();
+        }
+
+        let snapshot = r
+            .core
+            .create_snapshot(husker_core::CreateSnapshotRequest {
+                name: "data".into(),
+                vm: "a".into(),
+            })
+            .await;
+        let image = r
+            .core
+            .import_image(husker_core::ImportImageRequest {
+                name: "data".into(),
+                source_path: r.rootfs.clone(),
+                format: None,
+                kind: None,
+            })
+            .await;
+        let volume = r
+            .core
+            .create_volume(husker_core::CreateVolumeRequest {
+                name: "data".into(),
+                size_bytes: 16 * 1024 * 1024,
+            })
+            .await;
+
+        assert!(snapshot.is_ok(), "{snapshot:?}");
+        assert!(image.is_ok(), "{image:?}");
+        assert!(volume.is_ok(), "{volume:?}");
+        for leftover in &leftovers {
+            assert_eq!(std::fs::read(leftover).unwrap(), b"left behind");
+        }
+    }
+
+    #[tokio::test]
+    async fn images() {
+        let r = rig(FailingVmm::new(&[]));
+        let dir = r.tmp.path().join("images/catalog");
+        let import = r.core.import_image(husker_core::ImportImageRequest {
+            name: "base".into(),
+            source_path: r.rootfs.clone(),
+            format: None,
+            kind: None,
+        });
+        abandon_once(import, async || !files_in(&dir).is_empty()).await;
+        eventually("the image to be recorded", async || {
+            r.core.get_image("base").is_ok()
+        })
+        .await;
+
+        abandon_once(r.core.delete_image("base"), async || {
+            files_in(&dir).is_empty()
+        })
+        .await;
+        eventually("the image record to be removed", async || {
+            r.core.list_images().unwrap().is_empty()
+        })
+        .await;
+    }
+
+    /// Materializes like `RecordingOciMaterializer`, then answers late.
+    struct SlowOciMaterializer(RecordingOciMaterializer);
+
+    impl husker_core::OciImageMaterializer for SlowOciMaterializer {
+        fn materialize<'a>(
+            &'a self,
+            request: husker_core::OciMaterializationRequest<'a>,
+        ) -> husker_core::OciMaterializationFuture<'a> {
+            Box::pin(async move {
+                let image = self.0.materialize(request).await;
+                tokio::time::sleep(ANSWER).await;
+                image
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn oci_import() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = Arc::new(
+            HuskerCore::new(
+                FailingVmm::new(&[]),
+                husker_state::StateStore::open_memory().unwrap(),
+                husker_net::IpAllocator::new(std::net::Ipv4Addr::new(172, 20, 0, 0), 24),
+                husker_storage::StorageConfig {
+                    data_dir: tmp.path().to_path_buf(),
+                    state_dir: tmp.path().to_path_buf(),
+                },
+                "husker0".into(),
+                vec![],
+                tmp.path().join("run"),
+            )
+            .with_embedded_agent(b"embedded-agent")
+            .with_oci_materializer(Arc::new(SlowOciMaterializer(
+                RecordingOciMaterializer::default(),
+            ))),
+        );
+        let dir = tmp.path().join("images/catalog");
+        abandon_once(
+            core.import_oci_image("web", "example/web:latest"),
+            async || !files_in(&dir).is_empty(),
+        )
+        .await;
+        eventually("the image to be recorded", async || {
+            core.get_image("web").is_ok()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn volumes() {
+        let r = rig(FailingVmm::new(&[]));
+        let dir = r.tmp.path().join("volumes");
+        let create = r.core.create_volume(husker_core::CreateVolumeRequest {
+            name: "data".into(),
+            size_bytes: 16 * 1024 * 1024,
+        });
+        abandon_once(create, async || !files_in(&dir).is_empty()).await;
+        eventually("the volume to be recorded", async || {
+            r.core.get_volume("data").is_ok()
+        })
+        .await;
+
+        abandon_once(r.core.delete_volume("data"), async || {
+            r.core.list_volumes().unwrap().is_empty()
+        })
+        .await;
+        eventually("the volume image to be removed", async || {
+            files_in(&dir).is_empty()
+        })
+        .await;
+    }
 }

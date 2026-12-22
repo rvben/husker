@@ -348,9 +348,20 @@ pub async fn serve_with_auth<B: VmmBackend + 'static>(
     addr: SocketAddr,
     auth_token: Option<BearerToken>,
 ) -> std::io::Result<()> {
-    let app = router_with_auth(Arc::clone(&core), policy, auth_token);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(%addr, "husker daemon listening");
+    serve_until(core, policy, listener, auth_token, shutdown_signal()).await
+}
+
+/// Serve on `listener` until `shutdown` resolves, then drain the connections.
+async fn serve_until<B: VmmBackend + 'static>(
+    core: Arc<HuskerCore<B>>,
+    policy: ApiPolicy,
+    listener: tokio::net::TcpListener,
+    auth_token: Option<BearerToken>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let app = router_with_auth(Arc::clone(&core), policy, auth_token);
 
     // Bound the graceful drain. Axum's `with_graceful_shutdown` waits for every
     // in-flight connection to close, and a long-lived shell/exec WebSocket would
@@ -365,8 +376,8 @@ pub async fn serve_with_auth<B: VmmBackend + 'static>(
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        core.close_factory_admission();
+        shutdown.await;
+        core.begin_shutdown();
         notify.notify_one();
     });
 
@@ -386,8 +397,8 @@ pub async fn serve_with_auth<B: VmmBackend + 'static>(
 }
 
 /// How long to wait for in-flight connections to drain after a shutdown signal
-/// before forcing the server to stop. This is the first of the daemon's three
-/// sequential stop phases (connection grace, worker grace, VM drain); the
+/// before forcing the server to stop. This is the first of the daemon's
+/// sequential stop phases, and the last is the VM drain; the
 /// shipped `contrib/husker.service` sets `TimeoutStopSec` above their sum, and
 /// a test in the daemon crate holds it there, so the service manager never
 /// kills the daemon while its guests are still draining.
@@ -600,4 +611,49 @@ async fn auth_middleware(
         ),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Connections get a grace period to finish, which must not be one in
+    /// which new guests still start.
+    #[tokio::test]
+    async fn shutdown_refuses_guests_while_connections_still_drain() {
+        use tokio::io::AsyncWriteExt;
+
+        let core = crate::tests::test_core();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let serve = tokio::spawn(serve_until(
+            Arc::clone(&core),
+            ApiPolicy::default(),
+            listener,
+            None,
+            async move { stopped.await.unwrap() },
+        ));
+        // Half a request keeps the connection, and so the server, alive.
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"POST /v1/vms HTTP/1.1\r\nhost: husker\r\ncontent-type: application/json\r\ncontent-length: 9\r\n\r\n{")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!serve.is_finished(), "the open connection must hold it");
+
+        let error = core
+            .create_vm(husker_core::CreateVmRequest {
+                name: "late".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("daemon is shutting down"), "{error}");
+        serve.abort();
+    }
 }

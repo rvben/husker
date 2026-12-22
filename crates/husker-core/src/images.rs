@@ -16,7 +16,24 @@ fn validate_catalog_image_name(name: &str) -> Result<(), CoreError> {
 
 impl<B: VmmBackend> HuskerCore<B> {
     /// Import an image into the managed image catalog.
-    pub async fn import_image(&self, req: ImportImageRequest) -> Result<ImageRecord, CoreError> {
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]).
+    pub async fn import_image(
+        self: &Arc<Self>,
+        req: ImportImageRequest,
+    ) -> Result<ImageRecord, CoreError>
+    where
+        B: 'static,
+    {
+        let core = Arc::clone(self);
+        let name = req.name.clone();
+        self.run_to_completion("import image", &name, async move {
+            core.import_image_inner(req).await
+        })
+        .await
+    }
+
+    async fn import_image_inner(&self, req: ImportImageRequest) -> Result<ImageRecord, CoreError> {
         validate_catalog_image_name(&req.name)?;
         let _image_guard = self.image_name_lock(&req.name).lock_owned().await;
         validate_host_path("import source", &req.source_path)?;
@@ -42,7 +59,8 @@ impl<B: VmmBackend> HuskerCore<B> {
             .extension()
             .and_then(|ext| ext.to_str())
             .unwrap_or("ext4");
-        let image_path = catalog_dir.join(format!("{}.{}", req.name, extension));
+        let id = Uuid::new_v4();
+        let image_path = catalog_dir.join(record_file_name(&req.name, id, extension));
         self.storage_driver
             .clone_rootfs(&req.source_path, &image_path)
             .await?;
@@ -57,7 +75,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         };
         let content_digest = digest_new_artifact(&image_path).await?;
         let record = ImageRecord {
-            id: Uuid::new_v4(),
+            id,
             name: req.name.clone(),
             source_path: req.source_path.to_string_lossy().into_owned(),
             file_path: image_path.to_string_lossy().into_owned(),
@@ -90,8 +108,29 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// registers it in the catalog as a `rootfs` image runnable with `husker run`.
     /// v1 targets busybox-init images (e.g. alpine); the host must have
     /// `mkfs.ext4` and the daemon must embed the guest agent.
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]).
     #[cfg(feature = "linux-net")]
     pub async fn import_oci_image(
+        self: &Arc<Self>,
+        name: &str,
+        reference: &str,
+    ) -> Result<ImageRecord, CoreError>
+    where
+        B: 'static,
+    {
+        let core = Arc::clone(self);
+        let owned_name = name.to_owned();
+        let owned_reference = reference.to_owned();
+        self.run_to_completion("import OCI image", name, async move {
+            core.import_oci_image_inner(&owned_name, &owned_reference)
+                .await
+        })
+        .await
+    }
+
+    #[cfg(feature = "linux-net")]
+    async fn import_oci_image_inner(
         &self,
         name: &str,
         reference: &str,
@@ -119,7 +158,8 @@ impl<B: VmmBackend> HuskerCore<B> {
         tokio::fs::create_dir_all(&catalog_dir)
             .await
             .map_err(husker_storage::StorageError::Io)?;
-        let image_path = catalog_dir.join(format!("{name}.ext4"));
+        let id = Uuid::new_v4();
+        let image_path = catalog_dir.join(record_file_name(name, id, "ext4"));
         let artifact = self
             .oci_materializer
             .materialize(OciMaterializationRequest {
@@ -131,7 +171,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             .map_err(map_oci_materialization_error)?;
         let content_digest = digest_new_artifact(&image_path).await?;
         let record = ImageRecord {
-            id: Uuid::new_v4(),
+            id,
             name: name.into(),
             source_path: oci_source_path(reference),
             file_path: image_path.to_string_lossy().into_owned(),
@@ -159,7 +199,25 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// Promote the prepared disk of a stopped direct-kernel VM into the image
     /// catalog. A repeated request with the same immutable name and bytes is a
     /// successful no-op; conflicting bytes fail closed.
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]).
     pub async fn commit_vm_image(
+        self: &Arc<Self>,
+        vm_name: &str,
+        req: CommitVmImageRequest,
+    ) -> Result<ImageRecord, CoreError>
+    where
+        B: 'static,
+    {
+        let core = Arc::clone(self);
+        let owned_vm_name = vm_name.to_owned();
+        self.run_to_completion("commit image", vm_name, async move {
+            core.commit_vm_image_inner(&owned_vm_name, req).await
+        })
+        .await
+    }
+
+    async fn commit_vm_image_inner(
         &self,
         vm_name: &str,
         req: CommitVmImageRequest,
@@ -197,9 +255,10 @@ impl<B: VmmBackend> HuskerCore<B> {
                         .into(),
                 )
             })?;
-        // A catalog path is reused when an image is deleted and re-imported
-        // under the same name, so the path alone does not identify the image
-        // the VM was cloned from. An image newer than the VM cannot be it.
+        // Catalogs written by earlier versions hold files named after the image
+        // alone, a path that a re-import could reuse, so the path does not
+        // always identify the image the VM was cloned from. An image newer than
+        // the VM cannot be it.
         if parent.created_at > vm.created_at {
             return Err(CoreError::InvalidArgument(format!(
                 "catalog image '{}' was replaced after VM '{vm_name}' was created from it; \
@@ -236,31 +295,17 @@ impl<B: VmmBackend> HuskerCore<B> {
         tokio::fs::create_dir_all(&catalog_dir)
             .await
             .map_err(husker_storage::StorageError::Io)?;
-        let image_path = catalog_dir.join(format!("{}.ext4", req.name));
-        let created_catalog_file = if image_path.exists() {
-            let orphan_digest = sha256_file(&image_path).await?;
-            if orphan_digest != content_digest {
-                return Err(CoreError::ImageAlreadyExists(req.name));
-            }
-            false
-        } else {
-            let staging = catalog_dir.join(format!(".{}.{}.staging", req.name, Uuid::new_v4()));
-            if let Err(error) = self.storage_driver.clone_rootfs(&source, &staging).await {
-                let _ = tokio::fs::remove_file(&staging).await;
-                return Err(error.into());
-            }
-            if let Err(error) = tokio::fs::rename(&staging, &image_path).await {
-                let _ = tokio::fs::remove_file(&staging).await;
-                return Err(husker_storage::StorageError::Io(error).into());
-            }
-            true
-        };
+        let id = Uuid::new_v4();
+        let image_path = catalog_dir.join(record_file_name(&req.name, id, "ext4"));
+        self.storage_driver
+            .clone_rootfs(&source, &image_path)
+            .await?;
 
         let metadata = tokio::fs::metadata(&image_path)
             .await
             .map_err(husker_storage::StorageError::Io)?;
         let record = ImageRecord {
-            id: Uuid::new_v4(),
+            id,
             name: req.name,
             source_path: format!("derived://{}/{}", parent.name, content_digest),
             file_path: image_path.to_string_lossy().into_owned(),
@@ -273,9 +318,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             created_at: jiff::Timestamp::now(),
         };
         if let Err(error) = self.state.insert_image(&record) {
-            if created_catalog_file {
-                let _ = tokio::fs::remove_file(&image_path).await;
-            }
+            let _ = tokio::fs::remove_file(&image_path).await;
             return Err(match error {
                 husker_state::StateError::ImageAlreadyExists(name) => {
                     CoreError::ImageAlreadyExists(name)
@@ -336,7 +379,21 @@ impl<B: VmmBackend> HuskerCore<B> {
     }
 
     /// Delete a catalog image by name.
-    pub async fn delete_image(&self, name: &str) -> Result<(), CoreError> {
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]).
+    pub async fn delete_image(self: &Arc<Self>, name: &str) -> Result<(), CoreError>
+    where
+        B: 'static,
+    {
+        let core = Arc::clone(self);
+        let owned_name = name.to_owned();
+        self.run_to_completion("delete image", name, async move {
+            core.delete_image_inner(&owned_name).await
+        })
+        .await
+    }
+
+    async fn delete_image_inner(&self, name: &str) -> Result<(), CoreError> {
         let _image_guard = self.image_name_lock(name).lock_owned().await;
         let image = self.get_image(name)?;
         match tokio::fs::remove_file(&image.file_path).await {
@@ -353,8 +410,7 @@ impl<B: VmmBackend> HuskerCore<B> {
 }
 
 /// Digest a catalog file this request just wrote. On failure the file is
-/// removed: no record points at it yet, and a leftover would make every retry
-/// of the import fail on an existing destination.
+/// removed: no record points at it yet, so nothing else would ever delete it.
 async fn digest_new_artifact(path: &Path) -> Result<String, CoreError> {
     match sha256_file(path).await {
         Ok(digest) => Ok(digest),

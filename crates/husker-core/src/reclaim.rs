@@ -48,7 +48,7 @@ pub(crate) fn is_reclaimable_leak(
 /// their reconciler has already stopped. Suspended VMs remain excluded: their
 /// network identity is part of the durable suspend slot contract.
 #[cfg(any(feature = "linux-net", test))]
-pub(crate) fn is_shutdown_reclaimable(vm: &VmRecord) -> bool {
+pub(crate) fn is_stopped_reclaimable(vm: &VmRecord) -> bool {
     let terminal = vm.state.is_terminal();
     let not_suspended = vm.suspended_at.is_none();
     let holds_resources = vm.tap_device.is_some() || vm.guest_ip.is_some() || vm.host_ip.is_some();
@@ -75,12 +75,16 @@ impl<B: husker_vmm::VmmBackend> super::HuskerCore<B> {
         .await
     }
 
-    /// Release host networking retained by VMs that the shutdown drain just
-    /// stopped. Normal `stop` keeps network identity for a grace period; daemon
-    /// shutdown cannot, because the bridge is about to be removed. The VM rows
-    /// remain visible as stopped while their TAP/IP/forward fields are cleared.
-    pub async fn reclaim_shutdown_vms(&self) -> usize {
-        self.reclaim_vm_network_resources(is_shutdown_reclaimable, ReclaimReason::Shutdown)
+    /// Release the host networking of every stopped VM. Normal `stop` keeps
+    /// network identity for a grace period; daemon shutdown cannot, because the
+    /// bridge is about to be removed. The VM rows remain visible as stopped
+    /// while their TAP/IP/forward fields are cleared.
+    ///
+    /// A VM whose name is still locked is skipped: whatever holds it outlasted
+    /// shutdown's wait for operations. The daemon calls this again at startup
+    /// for what a shutdown skipped or a crash left behind.
+    pub async fn reclaim_stopped_vms(&self) -> usize {
+        self.reclaim_vm_network_resources(is_stopped_reclaimable, ReclaimReason::Stopped)
             .await
     }
 
@@ -106,7 +110,17 @@ impl<B: husker_vmm::VmmBackend> super::HuskerCore<B> {
             }
             // Hold the per-VM name lock so a concurrent create/destroy/replace of
             // the same name cannot race the resource release.
-            let _guard = self.vm_name_lock(&vm.name).lock_owned().await;
+            let lock = self.vm_name_lock(&vm.name);
+            let _guard = match reason {
+                ReclaimReason::Abandoned => lock.lock_owned().await,
+                ReclaimReason::Stopped => match lock.try_lock_owned() {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        warn!(name = %vm.name, "reclaim: stopped VM is busy; its host resources are left to the next start");
+                        continue;
+                    }
+                },
+            };
             // Re-read under the lock: the VM may have been replaced (new id) or
             // resumed between listing and locking.
             let current = match self.state.get_vm(vm.id) {
@@ -134,7 +148,11 @@ impl<B: husker_vmm::VmmBackend> super::HuskerCore<B> {
             if let Err(e) = self.state.delete_port_forwards_for_vm(current.id) {
                 warn!(name = %current.name, error = %e, "reclaim: delete port-forward rows failed");
             }
-            if let Err(e) = self.state.clear_vm_network_resources(current.id) {
+            let cleared = self
+                .retire_address_owner(crate::host_resources::guest_address(&current), || {
+                    self.state.clear_vm_network_resources(current.id)
+                });
+            if let Err(e) = cleared {
                 warn!(name = %current.name, error = %e, "reclaim: clear network fields failed");
                 continue;
             }
@@ -142,8 +160,8 @@ impl<B: husker_vmm::VmmBackend> super::HuskerCore<B> {
                 ReclaimReason::Abandoned => {
                     info!(name = %current.name, "reclaimed host resources from abandoned crashed VM");
                 }
-                ReclaimReason::Shutdown => {
-                    info!(name = %current.name, "released VM host resources during shutdown");
+                ReclaimReason::Stopped => {
+                    info!(name = %current.name, "released the host resources of a stopped VM");
                 }
             }
             reclaimed += 1;
@@ -156,7 +174,7 @@ impl<B: husker_vmm::VmmBackend> super::HuskerCore<B> {
 #[derive(Clone, Copy)]
 enum ReclaimReason {
     Abandoned,
-    Shutdown,
+    Stopped,
 }
 
 #[cfg(test)]
@@ -267,7 +285,7 @@ mod tests {
     fn shutdown_reclaims_recent_and_service_vm_resources() {
         let mut vm = base_vm();
         vm.service_id = Some(Uuid::new_v4());
-        assert!(is_shutdown_reclaimable(&vm));
+        assert!(is_stopped_reclaimable(&vm));
     }
 
     #[test]
@@ -278,7 +296,7 @@ mod tests {
             if state == "suspended" {
                 vm.suspended_at = Some(jiff::Timestamp::now());
             }
-            assert!(!is_shutdown_reclaimable(&vm), "state {state}");
+            assert!(!is_stopped_reclaimable(&vm), "state {state}");
         }
     }
 

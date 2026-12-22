@@ -17,7 +17,7 @@ impl<B: VmmBackend> HuskerCore<B> {
     {
         let core = Arc::clone(self);
         let name = req.name.clone();
-        run_to_completion("create pool", &name, async move {
+        self.run_to_completion("create pool", &name, async move {
             core.create_pool_inner(req).await
         })
         .await
@@ -290,7 +290,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         {
             let core = Arc::clone(self);
             let member = name.to_owned();
-            run_to_completion("pool checkout", name, async move {
+            self.run_to_completion("pool checkout", name, async move {
                 core.fork_vm_inner(&template.name, &member, Some(&pool), &options)
                     .await
             })
@@ -304,7 +304,21 @@ impl<B: VmmBackend> HuskerCore<B> {
     }
 
     /// Delete a hot pool: destroy its template VM, then remove the record.
-    pub async fn delete_pool(&self, name: &str) -> Result<(), CoreError> {
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]).
+    pub async fn delete_pool(self: &Arc<Self>, name: &str) -> Result<(), CoreError>
+    where
+        B: 'static,
+    {
+        let core = Arc::clone(self);
+        let owned_name = name.to_owned();
+        self.run_to_completion("delete pool", name, async move {
+            core.delete_pool_inner(&owned_name).await
+        })
+        .await
+    }
+
+    async fn delete_pool_inner(&self, name: &str) -> Result<(), CoreError> {
         let pool = self.get_pool(name)?;
         let template = self.pool_template(&pool)?;
         let _template_guard = self.vm_name_lock(&template.name).lock_owned().await;

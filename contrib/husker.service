@@ -9,15 +9,17 @@ ExecStart=/usr/local/bin/husker daemon
 Restart=on-failure
 RestartSec=5
 
-# Bound shutdown. The daemon stops in three phases, one after another: it gives
+# Bound shutdown. The daemon stops in phases, one after another: it gives
 # in-flight API connections up to 20s to close, its background workers up to 5s
-# to finish, then drains the guests, up to 45s (every guest is stopped
-# concurrently under a 30s bound, plus the state bookkeeping around it). That is
-# 70s in the worst case; this ceiling sits above it so systemd never SIGKILLs
-# the daemon while guests are still flushing, yet a wedged stop cannot strand
-# the unit indefinitely. A test in crates/husker holds this value above the
-# daemon's constants.
-TimeoutStopSec=90
+# to finish, saves and other operations in flight up to 30s, factory jobs up to
+# 15s, drains the guests, up to 45s (every guest is stopped concurrently under
+# a 30s bound, plus the state bookkeeping around it), releases their host
+# networking, up to 10s, then removes the NAT rules and the bridge, up to 5s
+# each. That is 135s in the worst case; this ceiling sits above
+# it so systemd never SIGKILLs the daemon while guests are still flushing, yet a
+# wedged stop cannot strand the unit indefinitely. A test in crates/husker holds
+# this value above the daemon's constants.
+TimeoutStopSec=155
 
 # Signal only the daemon on stop. The default KillMode=control-group delivers
 # the SIGTERM to every Firecracker/QEMU process in the unit at the same instant,

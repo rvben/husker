@@ -45,7 +45,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         // client that disconnects must not abandon it between the pause and
         // the published state.
         let core = Arc::clone(self);
-        crate::run_to_completion("suspend", name, async move {
+        self.run_to_completion("suspend", name, async move {
             let _guard = _guard;
             core.suspend_vm_locked(&record).await
         })
@@ -711,6 +711,7 @@ impl<B: VmmBackend> HuskerCore<B> {
                 private_rootfs: bound.then_some(rootfs),
             }
         };
+        self.ensure_accepting_guests(&record.name)?;
         let cold_boot_target = match &target {
             RestoreTarget::Resume { .. } => Some(target.clone()),
             _ => None,
@@ -752,6 +753,9 @@ impl<B: VmmBackend> HuskerCore<B> {
                 else {
                     return Err(error.into());
                 };
+                // The failed restore can have taken long enough for the daemon
+                // to start shutting down. The saved state is still there.
+                self.ensure_accepting_guests(&record.name)?;
                 return self
                     .cold_boot_after_failed_restore(record, &paths, target, error)
                     .await;
@@ -908,7 +912,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         let owned_name = name.to_owned();
         // A disconnected client or timed-out readiness probe must not strand
         // the restored process or an aliased legacy source disk.
-        crate::run_to_completion("resume", name, async move {
+        self.run_to_completion("resume", name, async move {
             let _guard = guard;
             core.resume_vm_locked(&owned_name, allow_cold_boot).await
         })
@@ -921,6 +925,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         allow_cold_boot: bool,
     ) -> Result<ResumeOutcome, CoreError> {
         info!(%name, "resuming VM");
+        self.ensure_accepting_guests(name)?;
         let record = self.lookup_vm(name)?;
         self.ensure_not_wedged(&record)?;
         self.require_reconciled_fork_source(&record)?;

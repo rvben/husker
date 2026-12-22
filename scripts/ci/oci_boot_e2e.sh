@@ -111,8 +111,8 @@ C() { "${H}" --api-url "${BASE}" "$@"; }
 # 4. Import alpine as an OCI image (this sets boot_init=agent).
 log "importing OCI image: alpine"
 C image import-oci alpine --name "${IMG}" >/dev/null
-ROOTFS="${DATA_DIR}/images/catalog/${IMG}.ext4"
-[[ -f "${ROOTFS}" ]] || { echo "import did not produce ${ROOTFS}" >&2; exit 1; }
+ROOTFS="$(C --output json image get "${IMG}" | sed -n 's/.*"file_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+[[ -f "${ROOTFS}" ]] || { echo "import did not produce a rootfs (got '${ROOTFS}')" >&2; exit 1; }
 
 # 5. Boot it and wait for the agent (the supervisor's child) to be reachable.
 log "booting ${VM} from the imported image"
