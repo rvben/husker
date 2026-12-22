@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.7](https://github.com/rvben/husker/compare/v0.5.6...v0.5.7) - 2026-12-22
+
+### Upgrade notes
+
+- **Firecracker**: husker does not replace a Firecracker that is already installed. Install 1.16.2 yourself on existing Linux hosts; the daemon warns at startup when it finds an older one. Resume or stop suspended VMs first: 1.16.2 cannot load a snapshot written by an earlier release. New VMs use the new binary without a daemon restart.
+- **systemd**: a clean shutdown can now take up to 135 seconds. If you maintain your own unit, set `TimeoutStopSec=155`, as `contrib/husker.service` does; with a lower value systemd can kill the daemon while guests are still flushing.
+
+### Fixed
+
+- **husker**: install Firecracker 1.16.2 on hosts that have none. With 1.16.0, a resumed or forked guest could panic on x86_64 with Linux 6.18 or newer and a CPU with CET. Releases before 1.16.2 are also affected by CVE-2026-122192 ([c911262](https://github.com/rvben/husker/commit/c911262801ce1c80c261f5e43ef29c0c320edc64))
+- **husker**: the daemon, the client and `husker config check` now agree on which Firecracker runs. A configured path that cannot run is an error, and a daemon started without Firecracker picks up one installed later ([0fa063d](https://github.com/rvben/husker/commit/0fa063d51dc871d556b210a827fb20d79933dc61), [92f4e56](https://github.com/rvben/husker/commit/92f4e565db20f58d08815df83f4c8b9f69c28a9a))
+- **core**: a resume or fork whose guest dies right after the restore fails at once and records the VM as stopped, instead of reporting success or waiting for the deadline ([94fda95](https://github.com/rvben/husker/commit/94fda954e7a86ea997f31336c9ebd22d6e6cc176))
+- **core**: port forwards follow their VM. A connection never reaches another VM that took over the name or address, and forwards of a guest that ended are released ([94fda95](https://github.com/rvben/husker/commit/94fda954e7a86ea997f31336c9ebd22d6e6cc176))
+- **core**: destroying a VM frees its address only after its record is gone. Before, a crash at the wrong moment could leave two VMs with one address and a daemon that refused to start; startup now accepts such a database ([03ef4a4](https://github.com/rvben/husker/commit/03ef4a430956f0ebd29a32103691eea572766cb6))
+- **core**: destroy, stop, snapshot, volume, image, service and pool operations finish when their client disconnects. New guests are refused as soon as shutdown starts, and operations in flight get time to finish ([03ef4a4](https://github.com/rvben/husker/commit/03ef4a430956f0ebd29a32103691eea572766cb6))
+- **core**: forks between the same two VMs in opposite directions no longer deadlock, and a file left by a crash no longer blocks a snapshot, volume or image name ([03ef4a4](https://github.com/rvben/husker/commit/03ef4a430956f0ebd29a32103691eea572766cb6))
+- **vmm**: a guest that ended is reported as stopped. A process that could not be inspected once is asked again instead of staying failed ([c9a68c5](https://github.com/rvben/husker/commit/c9a68c5c1630fa57f3d055d864710f9d273c975b))
+- **storage**: a failed or abandoned clone never leaves a partial image behind or removes a file that was already there, and a source that is not a regular file is refused ([f739b5e](https://github.com/rvben/husker/commit/f739b5e5475a6f5ce061b7e14bc6c2b67ecfa74d))
+
 ## [0.5.6](https://github.com/rvben/husker/compare/v0.5.5...v0.5.6) - 2026-12-18
 
 ### Breaking Changes
