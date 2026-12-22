@@ -6,20 +6,23 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use futures_util::StreamExt;
 
-// `husker fork` overrides the host TAP name on `/snapshot/load` via the
-// `network_overrides` field, added in Firecracker 1.12.0 (PR #4731), so the
-// pinned binary must be >= 1.12.0. Pin a recent stable.
-pub const FIRECRACKER_VERSION: &str = "v1.16.0";
+// `husker fork` overrides the host TAP and the vsock socket on `/snapshot/load`
+// (`network_overrides`, 1.12.0, and `vsock_override`, 1.16.0). 1.16.2 is the
+// first release without the restore defects `husker_vmm::firecracker::restore_warning`
+// describes. A release refuses snapshots of another major format version (1.16.0
+// and 1.16.1 write 10, 1.16.2 writes 11). The pin is only downloaded when a host
+// has no Firecracker, so raising it strands no suspended VM.
+pub const FIRECRACKER_VERSION: &str = "v1.16.2";
 
 // SHA-256 of the pinned release tarballs, taken from the official per-asset
-// `firecracker-v1.16.0-<arch>.tgz.sha256.txt` published on the GitHub release.
+// `firecracker-v1.16.2-<arch>.tgz.sha256.txt` published on the GitHub release.
 // The downloaded tarball is verified against these before it is extracted and
 // executed as the hypervisor process for every VM. Update both when bumping
 // FIRECRACKER_VERSION.
 const FIRECRACKER_SHA256_X86_64: &str =
-    "bd04e26952d4e158085778c6230a0b383d2619c319182e27eaa9d61a212e92d6";
+    "32e3cdcd4081f91fe2b024a266f57dcb3b4e5fec5033e0cb22467ad7f7820bda";
 const FIRECRACKER_SHA256_AARCH64: &str =
-    "531c713cdbc37d4b8bc2533d851aabc0267096afa1768086a37672abb668efd7";
+    "751365040ca3dde7616c5a1d97cc1304674fae469ce02993104eab22f5961950";
 
 /// Pinned tarball checksum for the current architecture, or `None` on an arch
 /// Firecracker does not ship (in which case the download URL would 404 anyway).
@@ -140,6 +143,39 @@ mod tests {
             assert!(
                 sha.chars().all(|c| c.is_ascii_hexdigit()),
                 "non-hex in {sha}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_pinned_release_restores_guests_reliably() {
+        let mut parts = FIRECRACKER_VERSION
+            .trim_start_matches('v')
+            .split('.')
+            .map(|part| part.parse().unwrap());
+        let version = (
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+        );
+        assert_eq!(husker_vmm::firecracker::restore_warning(version), None);
+    }
+
+    /// The end-to-end gates install their own Firecracker. A different release
+    /// there would test something users do not run.
+    #[test]
+    fn the_end_to_end_gates_use_the_pinned_release() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/actions/kvm-host/action.yml");
+        let action = std::fs::read_to_string(&path).unwrap();
+        for line in [
+            format!("FIRECRACKER_VERSION: {FIRECRACKER_VERSION}"),
+            format!("FIRECRACKER_SHA256: {FIRECRACKER_SHA256_X86_64}"),
+        ] {
+            assert!(
+                action.lines().any(|candidate| candidate.trim() == line),
+                "{} lacks `{line}`",
+                path.display()
             );
         }
     }

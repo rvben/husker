@@ -41,14 +41,15 @@ runs:
         sudo modprobe tun
         test -c /dev/vhost-vsock
 
-    # The gates need Firecracker >= 1.16.0 (vsock_override for concurrent forks
-    # of one snapshot). The tarball is verified against the digest GitHub
-    # publishes for the release asset before anything in it runs.
+    # The version husker installs (FIRECRACKER_VERSION in
+    # crates/husker/src/firecracker.rs), so the gates test what users run. The
+    # tarball is verified against the digest GitHub publishes for the release
+    # asset before anything in it runs.
     - name: Install Firecracker
       shell: bash
       env:
-        FIRECRACKER_VERSION: v1.16.0
-        FIRECRACKER_SHA256: bd04e26952d4e158085778c6230a0b383d2619c319182e27eaa9d61a212e92d6
+        FIRECRACKER_VERSION: v1.16.2
+        FIRECRACKER_SHA256: 32e3cdcd4081f91fe2b024a266f57dcb3b4e5fec5033e0cb22467ad7f7820bda
       run: |
         set -euo pipefail
         work="$(mktemp -d)"
