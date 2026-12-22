@@ -78,6 +78,33 @@ fn optional_initrd() -> Option<PathBuf> {
     }
 }
 
+/// Prints the end of the guest console and the Firecracker log when the test
+/// panics: the temporary directory that holds them is gone afterwards.
+struct LogsOnFailure {
+    runtime_dir: PathBuf,
+}
+
+impl Drop for LogsOnFailure {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&self.runtime_dir) else {
+            return;
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            if path.extension().is_none_or(|extension| extension != "log") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            let text = String::from_utf8_lossy(&bytes);
+            let lines: Vec<&str> = text.lines().collect();
+            let tail = &lines[lines.len().saturating_sub(60)..];
+            eprintln!("--- {} ---\n{}", path.display(), tail.join("\n"));
+        }
+    }
+}
+
 /// Look up a VM's current record by id via the core's plain (non-refreshed) listing.
 async fn find_vm(core: &HuskerCore<FirecrackerBackend>, id: Uuid) -> husker_state::VmRecord {
     core.list_vms()
@@ -101,6 +128,9 @@ async fn idle_suspend_then_resume_on_connect_roundtrip() {
     let tmp = tempfile::tempdir().unwrap();
     let runtime_dir = tmp.path().join("run");
     std::fs::create_dir_all(&runtime_dir).unwrap();
+    let _logs = LogsOnFailure {
+        runtime_dir: runtime_dir.clone(),
+    };
 
     // A fresh state store starts CID allocation at its default floor; raise it
     // so this run's TAP names (`husker<cid>`) never collide with a real
