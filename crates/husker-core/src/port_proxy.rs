@@ -58,7 +58,6 @@ pub type ActiveDialer = DirectIpDialer;
 #[derive(Clone)]
 pub struct ResumeDialer<D, F> {
     inner: D,
-    vm_name: String,
     resume: F,
 }
 
@@ -66,15 +65,11 @@ pub struct ResumeDialer<D, F> {
 impl<D, F, Fut> ResumeDialer<D, F>
 where
     D: GuestDialer,
-    F: Fn(String) -> Fut + Clone + Send + Sync + 'static,
+    F: Fn() -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = io::Result<()>> + Send,
 {
-    pub fn new(inner: D, vm_name: String, resume: F) -> Self {
-        Self {
-            inner,
-            vm_name,
-            resume,
-        }
+    pub fn new(inner: D, resume: F) -> Self {
+        Self { inner, resume }
     }
 }
 
@@ -82,13 +77,13 @@ where
 impl<D, F, Fut> GuestDialer for ResumeDialer<D, F>
 where
     D: GuestDialer,
-    F: Fn(String) -> Fut + Clone + Send + Sync + 'static,
+    F: Fn() -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = io::Result<()>> + Send,
 {
     type Stream = D::Stream;
 
     async fn dial(&self, guest_ip: Ipv4Addr, guest_port: u16) -> io::Result<Self::Stream> {
-        (self.resume)(self.vm_name.clone()).await?; // idempotent wake
+        (self.resume)().await?; // idempotent wake
         self.inner.dial(guest_ip, guest_port).await
     }
 }
@@ -166,6 +161,10 @@ impl<D: GuestDialer> PortProxy<D> {
     }
 
     /// Bind a forward to a transport belonging to one VM instance.
+    ///
+    /// A VM has one forward per host port. The same port on another address
+    /// would bind, and storing it would close the forward that has the port,
+    /// so it is refused as in use.
     #[cfg(not(feature = "linux-net"))]
     pub async fn add_with_dialer<T: GuestDialer>(
         &self,
@@ -178,17 +177,19 @@ impl<D: GuestDialer> PortProxy<D> {
     ) -> io::Result<u16> {
         let listener = TcpListener::bind(SocketAddr::new(bind_addr, host_port)).await?;
         let bound = listener.local_addr()?.port();
+        let mut forwards = self.forwards.lock();
+        let std::collections::hash_map::Entry::Vacant(slot) =
+            forwards.entry(vm_id).or_default().entry(bound)
+        else {
+            return Err(io::ErrorKind::AddrInUse.into());
+        };
         let handle = tokio::spawn(accept_loop(
             Arc::new(listener),
             dialer,
             guest_ip,
             guest_port,
         ));
-        self.forwards
-            .lock()
-            .entry(vm_id)
-            .or_default()
-            .insert(bound, Forward { handle });
+        slot.insert(Forward { handle });
         Ok(bound)
     }
 
@@ -242,18 +243,31 @@ impl<D: GuestDialer> PortProxy<D> {
     }
 
     /// Drain up to 128 already-queued connections from `vm_id`'s forwards'
-    /// OS backlog into guarded relays, then close their listeners. Used when
+    /// OS backlog into guarded relays, then close their listeners, except for
+    /// the host ports in `keep`. Returns whether a listener is left. Used when
     /// suspending a VM: a connection that raced the accept loop right before
     /// teardown still gets serviced instead of being reset. Non-blocking:
     /// polling the listener never awaits, so in-flight relay tasks are never
     /// waited on.
     #[cfg(feature = "linux-net")]
-    pub fn drain_and_close(&self, vm_id: Uuid) {
+    pub fn drain_and_close(&self, vm_id: Uuid, keep: &[u16]) -> bool {
         const DRAIN_CAP: usize = 128;
-        let Some(map) = self.forwards.lock().remove(&vm_id) else {
-            return;
+        let (closing, left) = {
+            let mut forwards = self.forwards.lock();
+            let Some(map) = forwards.get_mut(&vm_id) else {
+                return false;
+            };
+            let closing: Vec<Forward> = map
+                .extract_if(|host_port, _| !keep.contains(host_port))
+                .map(|(_, forward)| forward)
+                .collect();
+            let left = !map.is_empty();
+            if !left {
+                forwards.remove(&vm_id);
+            }
+            (closing, left)
         };
-        for forward in map.into_values() {
+        for forward in closing {
             if let Some(relay) = &forward.drain_relay {
                 for _ in 0..DRAIN_CAP {
                     match try_accept_now(&forward.listener) {
@@ -270,10 +284,10 @@ impl<D: GuestDialer> PortProxy<D> {
             // task, and the listener closes once every `Arc<TcpListener>`
             // clone (ours here, and the aborted task's) is gone.
         }
+        left
     }
 
     /// Stop and remove one forward. No-op if absent.
-    #[cfg(not(feature = "linux-net"))]
     pub fn stop(&self, vm_id: Uuid, host_port: u16) {
         if let Some(map) = self.forwards.lock().get_mut(&vm_id) {
             map.remove(&host_port); // Drop aborts the task.
@@ -293,14 +307,36 @@ impl<D: GuestDialer> PortProxy<D> {
 /// the resume hook, and closure types cannot be named in a struct field.
 #[cfg(feature = "linux-net")]
 pub trait ResumeListenerHandle: Send + Sync {
-    /// Drain queued connections then close the listener (see `PortProxy::drain_and_close`).
-    fn drain_and_close(&self, vm_id: Uuid);
+    /// Drain queued connections then close the listeners, except those on the
+    /// host ports in `keep` (see `PortProxy::drain_and_close`). Returns whether
+    /// the VM still has a listener here.
+    fn drain_and_close(&self, vm_id: Uuid, keep: &[u16]) -> bool;
+    /// Close one host port's listener without serving its queued connections
+    /// (see `PortProxy::stop`). Returns whether the VM still has a listener here.
+    fn stop(&self, vm_id: Uuid, host_port: u16) -> bool;
+    /// Whether the VM has a listener on this host port here.
+    fn serves(&self, vm_id: Uuid, host_port: u16) -> bool;
 }
 
 #[cfg(feature = "linux-net")]
 impl<D: GuestDialer> ResumeListenerHandle for PortProxy<D> {
-    fn drain_and_close(&self, vm_id: Uuid) {
-        PortProxy::drain_and_close(self, vm_id);
+    fn drain_and_close(&self, vm_id: Uuid, keep: &[u16]) -> bool {
+        PortProxy::drain_and_close(self, vm_id, keep)
+    }
+
+    fn stop(&self, vm_id: Uuid, host_port: u16) -> bool {
+        PortProxy::stop(self, vm_id, host_port);
+        self.forwards
+            .lock()
+            .get(&vm_id)
+            .is_some_and(|forwards| !forwards.is_empty())
+    }
+
+    fn serves(&self, vm_id: Uuid, host_port: u16) -> bool {
+        self.forwards
+            .lock()
+            .get(&vm_id)
+            .is_some_and(|forwards| forwards.contains_key(&host_port))
     }
 }
 
@@ -685,7 +721,7 @@ mod tests {
         let vm = Uuid::new_v4();
 
         let r = Arc::clone(&resumed);
-        let dialer = ResumeDialer::new(DirectIpDialer, "vm".to_string(), move |_name| {
+        let dialer = ResumeDialer::new(DirectIpDialer, move || {
             let r = Arc::clone(&r);
             async move {
                 r.fetch_add(1, Ordering::SeqCst);
@@ -818,7 +854,7 @@ mod tests {
         // it blocks the runtime thread, so it does not weaken the guarantee.
         let client = std::net::TcpStream::connect(("127.0.0.1", host_port)).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
-        proxy.drain_and_close(vm);
+        proxy.drain_and_close(vm, &[]);
 
         client.set_nonblocking(true).unwrap();
         let mut client = TcpStream::from_std(client).unwrap();

@@ -523,9 +523,7 @@ impl<B: VmmBackend> HuskerCore<B> {
 
     /// Connect to a just-restored fork's agent and apply its new network identity.
     /// A failure logs what is known about the fork first: rollback deletes it,
-    /// and with it the only record of what happened after restore. The serial
-    /// tail shows the guest's side; the VMM state and its own log show whether
-    /// the VMM process was still there to accept a vsock connection at all.
+    /// and with it the only record of what happened after restore.
     #[cfg(feature = "linux-net")]
     async fn reconfigure_fork_network(
         &self,
@@ -538,17 +536,12 @@ impl<B: VmmBackend> HuskerCore<B> {
             .rehome_fork_guest(source, fork_id, fork_name, identity)
             .await;
         if let Err(error) = &result {
-            let serial = self.runtime_dir.join(self.vmm.serial_log_file(fork_id));
-            let vmm_log = self.runtime_dir.join(format!("{fork_id}.boot.log"));
-            let vmm_state = describe_vmm_state(self.vmm.vm_info(fork_id).await);
-            warn!(
-                fork = %fork_name,
-                %error,
-                vmm_state,
-                serial_tail = crate::tail_last_lines(&serial, 40).as_deref().unwrap_or("(empty)"),
-                vmm_log_tail = crate::tail_last_lines(&vmm_log, 40).as_deref().unwrap_or("(empty)"),
-                "fork guest re-home failed"
-            );
+            self.log_guest_failure(
+                fork_id,
+                fork_name,
+                &format!("fork guest re-home failed: {error}"),
+            )
+            .await;
         }
         result
     }
@@ -557,7 +550,7 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// returns with the snapshot. Restore resets the guest's vsock transport,
     /// so the first connections can be refused or closed while the guest
     /// settles; both are transport failures and are retried until the
-    /// deadline.
+    /// deadline, or until the backend reports that the guest has ended.
     #[cfg(feature = "linux-net")]
     async fn rehome_fork_guest(
         &self,
@@ -641,6 +634,13 @@ impl<B: VmmBackend> HuskerCore<B> {
                     )));
                 }
                 Err(e) => {
+                    if self.guest_has_stopped(fork_id).await {
+                        return Err(CoreError::Io(format!(
+                            "the guest of fork '{fork_name}' stopped right after its saved state \
+                             was restored (last attempt: {e}); the daemon log has the end of its \
+                             console"
+                        )));
+                    }
                     let now = tokio::time::Instant::now();
                     if now >= deadline {
                         return Err(timed_out(Some(e)));
@@ -774,11 +774,10 @@ fn explain_fork_refusal(message: &str, vm_name: &str, kernel_path: &str) -> Stri
     )
 }
 
-/// Name a fork's VMM state for a failure log. A VMM process that has exited
+/// Name a restored VM's VMM state for a failure log. A VMM process that has exited
 /// cannot accept a vsock connection, which is a different fault from a guest
 /// agent that is not listening yet, and both surface as a refused connect.
-#[cfg(any(feature = "linux-net", test))]
-fn describe_vmm_state(info: Result<husker_vmm::VmInfo, husker_vmm::VmmError>) -> String {
+pub(crate) fn describe_vmm_state(info: Result<husker_vmm::VmInfo, husker_vmm::VmmError>) -> String {
     match info {
         Ok(info) => match info.pid {
             Some(pid) => format!("{} (pid {pid})", info.state),

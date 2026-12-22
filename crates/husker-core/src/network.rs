@@ -1,5 +1,24 @@
 use super::*;
 
+/// The error for a host port whose userspace listener could not be bound.
+fn listener_bind_error(host_port: u16, error: &std::io::Error) -> CoreError {
+    match error.kind() {
+        std::io::ErrorKind::AddrInUse => CoreError::PortForwardConflict(host_port),
+        std::io::ErrorKind::PermissionDenied => CoreError::PortForwardDenied(host_port),
+        _ => CoreError::Io(error.to_string()),
+    }
+}
+
+/// No guest service can listen on port 0, so a forward to it never works.
+fn validate_guest_port(guest_port: u16) -> Result<(), CoreError> {
+    if guest_port == 0 {
+        return Err(CoreError::InvalidArgument(
+            "guest port must be between 1 and 65535".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// A forward belongs to a VM identity, never to a guest-reported IP address.
 /// Weak ownership avoids a cycle from core -> proxy -> dialer -> core.
 #[cfg(not(feature = "linux-net"))]
@@ -163,11 +182,15 @@ impl<B: VmmBackend> HuskerCore<B> {
     ///
     /// The backend's `vm_info` performs the actual liveness check (`try_wait`,
     /// which also reaps a child that exited on its own, e.g. a guest-initiated
-    /// `poweroff`/`reboot`). When the DB says running/paused but the process is
-    /// gone - the backend reports Stopped/Failed, or no longer tracks the VM at
-    /// all - the record is marked stopped in state and the updated record is
-    /// returned. Errors persisting the state are logged, not fatal: the caller
-    /// still sees the corrected in-memory record.
+    /// `poweroff`/`reboot`). When the DB says running/paused but the backend
+    /// reports the guest ended, or no longer tracks the VM at all, the record is
+    /// marked stopped in state and the updated record is returned. Errors
+    /// persisting the state are logged, not fatal: the caller still sees the
+    /// corrected in-memory record.
+    ///
+    /// A backend that cannot tell (a failed or timed-out inspection, a VM it
+    /// reports as `Failed`) leaves the record alone. A stopped VM cannot be
+    /// started again, so a slow answer must not turn a live guest into one.
     ///
     /// Platform scope: Firecracker and QEMU backends detect process exit via
     /// `try_wait` on the child process. The Apple VZ backend queries the live
@@ -177,30 +200,54 @@ impl<B: VmmBackend> HuskerCore<B> {
         if !vm.state.is_live() {
             return vm.clone();
         }
-        let alive = match self.vmm.vm_info(vm.id).await {
-            Ok(info) => matches!(info.state, VmState::Running | VmState::Paused),
+        match self.vmm.vm_info(vm.id).await {
+            Ok(info) if info.state == VmState::Stopped => {}
             // Backend does not track this VM (e.g. process reaped or daemon
             // restarted): it is not running.
-            Err(_) => false,
-        };
-        if alive {
-            return vm.clone();
+            Err(husker_vmm::VmmError::VmNotFound(_)) => {}
+            Ok(info) => {
+                if info.state == VmState::Failed {
+                    warn!(name = %vm.name, "the backend cannot tell whether the VM still runs; keeping its state");
+                }
+                return vm.clone();
+            }
+            Err(error) => {
+                warn!(name = %vm.name, %error, "could not inspect the VM; keeping its state");
+                return vm.clone();
+            }
         }
+        let mut updated = vm.clone();
+        updated.state = VmLifecycleState::Stopped;
+        updated.pid = None;
+        // The row and the forwards change together under the name lock, so a
+        // forward being added or removed never sees one without the other. An
+        // operation that holds the lock may take minutes and a read must not
+        // wait for it: that operation, or the next read, records the end.
+        let Ok(_guard) = self.vm_name_lock(&vm.name).try_lock_owned() else {
+            debug!(name = %vm.name, "VM process is gone; an operation in progress owns its record");
+            // That operation may have published a newer state since the probe,
+            // such as a suspend, which ends the process on purpose.
+            return match self.state.get_vm(vm.id) {
+                Ok(current) if current.updated_at != vm.updated_at => current,
+                _ => updated,
+            };
+        };
         info!(name = %vm.name, "VM process is gone; marking stopped");
         // The probe ran outside the name lock. Stop the row only if it is
         // still the one that was probed; a suspend or resume that published a
         // newer state in the meantime owns it now.
         match self.state.mark_vm_stopped_if_unchanged(vm) {
-            Ok(true) => {}
+            Ok(true) => {
+                if let Err(error) = self.release_forwards_of_ended_vm(vm.id) {
+                    warn!(name = %vm.name, %error, "failed to release the port forwards of a stopped VM");
+                }
+            }
             Ok(false) => {
                 info!(name = %vm.name, "VM changed during the liveness probe; keeping its newer state");
                 return self.state.get_vm(vm.id).unwrap_or_else(|_| vm.clone());
             }
             Err(e) => warn!(name = %vm.name, error = %e, "failed to persist stopped state"),
         }
-        let mut updated = vm.clone();
-        updated.state = VmLifecycleState::Stopped;
-        updated.pid = None;
         updated
     }
 
@@ -229,14 +276,28 @@ impl<B: VmmBackend> HuskerCore<B> {
 
     #[cfg(feature = "linux-net")]
     async fn add_port_forward_inner(
-        &self,
+        self: &Arc<Self>,
         name: &str,
         host_port: u16,
         guest_port: u16,
         bind_addr: Option<std::net::IpAddr>,
-    ) -> Result<husker_state::PortForwardRecord, CoreError> {
+    ) -> Result<husker_state::PortForwardRecord, CoreError>
+    where
+        B: 'static,
+    {
+        // Port 0 asks the OS to pick a port, which a kernel rule cannot do.
+        if host_port == 0 {
+            return Err(CoreError::InvalidArgument(
+                "host port must be between 1 and 65535".into(),
+            ));
+        }
+        validate_guest_port(guest_port)?;
+
         let _guard = self.vm_name_lock(name).lock_owned().await;
         let record = self.lookup_vm(name)?;
+        // No connection may wake a pool template, so a forward to one would
+        // only hold the host port.
+        self.ensure_vm_is_not_pool_template(&record)?;
 
         if record.network != NetworkMode::Nat {
             return Err(CoreError::InvalidArgument(format!(
@@ -267,21 +328,62 @@ impl<B: VmmBackend> HuskerCore<B> {
             .as_deref()
             .ok_or_else(|| CoreError::VmNotFound(format!("{name}: no TAP device")))?;
 
+        // A suspended guest cannot answer, so its forwards live in userspace
+        // resume listeners and the resume installs the kernel rules.
+        let suspended = match record.state {
+            VmLifecycleState::Suspended => true,
+            state if state.is_live() => false,
+            // A VM that ended keeps its address until its host resources are
+            // reclaimed, but no guest will answer there again.
+            state => {
+                return Err(CoreError::InvalidState {
+                    name: name.into(),
+                    actual: state.to_string(),
+                    expected: "running, paused or suspended".into(),
+                });
+            }
+        };
+
         // Idempotent behavior: if this exact forward already exists on this VM,
-        // treat it as success.
+        // treat it as success, once it is served. Its port may have been held by
+        // another process when the VM was suspended, or its kernel rule may have
+        // failed to install when the VM was resumed.
         if let Ok(existing) = self.state.list_port_forwards_for_vm(record.id)
             && let Some(found) = existing
                 .iter()
                 .find(|pf| pf.host_port == host_port && pf.guest_port == guest_port)
         {
+            if !suspended {
+                let rules = self
+                    .host_network
+                    .read_all_port_forward_counters(&self.bridge_name)
+                    .await?;
+                if !rules.contains_key(&format!("husker-pf:{tap_name}:{host_port}")) {
+                    self.host_network
+                        .add_port_forward(
+                            host_port,
+                            guest_ip,
+                            guest_port,
+                            tap_name,
+                            &self.bridge_name,
+                        )
+                        .await?;
+                }
+                let others: Vec<u16> = existing
+                    .iter()
+                    .map(|pf| pf.host_port)
+                    .filter(|port| *port != host_port)
+                    .collect();
+                self.close_resume_listeners(record.id, &others);
+            } else if record.auto_resume && !self.has_resume_listener(record.id, host_port) {
+                self.serve_from_resume_listener(&record, found).await?;
+            }
             info!(%name, host_port, guest_port, "port forward already present (no-op)");
             return Ok(found.clone());
         }
 
-        self.host_network
-            .add_port_forward(host_port, guest_ip, guest_port, tap_name, &self.bridge_name)
-            .await?;
-
+        // The row reserves the host port, so it is written first: a port that
+        // another forward holds is refused before any rule or listener exists.
         let pf_record = husker_state::PortForwardRecord {
             id: 0,
             vm_id: record.id,
@@ -291,34 +393,54 @@ impl<B: VmmBackend> HuskerCore<B> {
             bind_addr: None,
             created_at: jiff::Timestamp::now(),
         };
-        if let Err(e) = self
-            .state
+        self.state
             .insert_port_forward(&pf_record)
             .map_err(|e| match e {
                 husker_state::StateError::PortAlreadyForwarded(port) => {
                     CoreError::PortForwardConflict(port)
                 }
                 other => CoreError::State(other),
-            })
-        {
-            if let Err(rollback_err) = self
-                .host_network
-                .remove_port_forward(host_port, tap_name, &self.bridge_name)
+            })?;
+
+        let served = if !suspended {
+            self.host_network
+                .add_port_forward(host_port, guest_ip, guest_port, tap_name, &self.bridge_name)
                 .await
-            {
-                warn!(
-                    %name,
-                    host_port,
-                    tap = tap_name,
-                    error = %rollback_err,
-                    "failed to rollback nftables rule after state insert error"
-                );
+                .map_err(CoreError::from)
+        } else if record.auto_resume {
+            self.serve_from_resume_listener(&record, &pf_record).await
+        } else {
+            Ok(())
+        };
+        // A row left behind would make a retry look like a success.
+        if let Err(error) = served {
+            if let Err(rollback) = self.state.delete_port_forward(host_port) {
+                warn!(%name, host_port, error = %rollback, "failed to remove the row of a port forward that could not be served");
             }
-            return Err(e);
+            return Err(error);
         }
 
         info!(%name, host_port, guest_port, "port forward added");
         Ok(pf_record)
+    }
+
+    /// Bind the resume listener of one forward of a suspended VM.
+    #[cfg(feature = "linux-net")]
+    async fn serve_from_resume_listener(
+        self: &Arc<Self>,
+        record: &VmRecord,
+        forward: &husker_state::PortForwardRecord,
+    ) -> Result<(), CoreError>
+    where
+        B: 'static,
+    {
+        let unbound = self
+            .install_resume_listeners(record, std::slice::from_ref(forward))
+            .await;
+        match unbound.first() {
+            Some((host_port, error)) => Err(listener_bind_error(*host_port, error)),
+            None => Ok(()),
+        }
     }
 
     /// Remove a port forward.
@@ -366,6 +488,17 @@ impl<B: VmmBackend> HuskerCore<B> {
             .remove_port_forward(host_port, tap_name, &self.bridge_name)
             .await?;
         self.state.delete_port_forward(host_port)?;
+        // A suspended VM serves the port from a resume listener instead of a
+        // kernel rule; left open it would still wake the VM and relay to it.
+        {
+            let mut resume_listeners = self.resume_listeners.lock();
+            if let Some(listeners) = resume_listeners.get_mut(&record.id) {
+                listeners.retain(|listener| listener.stop(record.id, host_port));
+                if listeners.is_empty() {
+                    resume_listeners.remove(&record.id);
+                }
+            }
+        }
         self.network_counters
             .lock()
             .remove(&format!("husker-pf:{tap_name}:{host_port}"));
@@ -392,6 +525,7 @@ impl<B: VmmBackend> HuskerCore<B> {
     where
         B: 'static,
     {
+        validate_guest_port(guest_port)?;
         let _guard = self.vm_name_lock(name).lock_owned().await;
         let record = self.lookup_vm(name)?;
         if record.network != NetworkMode::Nat {
@@ -438,11 +572,7 @@ impl<B: VmmBackend> HuskerCore<B> {
                 },
             )
             .await
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::AddrInUse => CoreError::PortForwardConflict(host_port),
-                std::io::ErrorKind::PermissionDenied => CoreError::PortForwardDenied(host_port),
-                _ => CoreError::Io(e.to_string()),
-            })?;
+            .map_err(|e| listener_bind_error(host_port, &e))?;
 
         let pf_record = husker_state::PortForwardRecord {
             id: 0,
@@ -487,6 +617,23 @@ impl<B: VmmBackend> HuskerCore<B> {
             self.port_proxy.stop(record.id, host_port);
             self.state.delete_port_forward(host_port)?;
             info!(%name, host_port, "port forward removed (userspace proxy)");
+        }
+        Ok(())
+    }
+
+    /// Close the userspace listeners that serve the forwarded ports of a VM
+    /// whose guest has ended.
+    ///
+    /// On macOS a forward belongs to the running instance, so its row goes too.
+    /// On Linux the rows and kernel rules stay until the VM's host resources
+    /// are reclaimed.
+    pub(crate) fn release_forwards_of_ended_vm(&self, id: Uuid) -> Result<(), CoreError> {
+        #[cfg(feature = "linux-net")]
+        self.close_resume_listeners(id, &[]);
+        #[cfg(not(feature = "linux-net"))]
+        {
+            self.port_proxy.stop_all(id);
+            self.state.delete_port_forwards_for_vm(id)?;
         }
         Ok(())
     }

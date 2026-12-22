@@ -29,7 +29,24 @@ struct Calls {
     destroyed: Vec<Uuid>,
 }
 
+/// Why a restored guest's agent refuses connections.
+#[derive(Clone, Copy)]
+enum AgentRefusal {
+    /// The guest ended (a kernel panic, say) and took its VMM process along.
+    GuestEnded,
+    /// The guest ended, and the backend answers one inspection that says so.
+    GuestEndedThenHung,
+    /// The guest runs, but its agent does not answer.
+    AgentSilent,
+    /// The agent does not answer and the backend cannot vouch for the VM.
+    BackendUnsure,
+    /// Neither the agent nor the backend answers.
+    BackendHung,
+}
+
 struct RecordingVmm {
+    /// When set, `vsock_connect` is refused for this reason.
+    agent_refusal: Mutex<Option<AgentRefusal>>,
     vms: Mutex<HashMap<Uuid, VmInfo>>,
     calls: Mutex<Calls>,
     snapshot_gate: Mutex<Option<Arc<SnapshotGate>>>,
@@ -80,6 +97,7 @@ struct SnapshotGate {
 impl RecordingVmm {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            agent_refusal: Mutex::new(None),
             vms: Mutex::new(HashMap::new()),
             calls: Mutex::new(Calls::default()),
             snapshot_gate: Mutex::new(None),
@@ -108,11 +126,33 @@ impl RecordingVmm {
     }
 }
 
-/// Host network whose every operation succeeds. Resuming a suspended NAT VM
+/// Host network whose operations succeed unless told otherwise. Resuming a suspended NAT VM
 /// reattaches its TAP and re-applies its egress policy before the guest runs;
 /// these tests cover the suspend/resume state machine, not the host network.
 #[cfg(feature = "linux-net")]
-struct AcceptingHostNetwork;
+#[derive(Default)]
+struct AcceptingHostNetwork {
+    /// The forward rules in place, by the key the real driver counts them under.
+    rules: std::sync::Mutex<std::collections::HashSet<String>>,
+    rules_added: std::sync::atomic::AtomicUsize,
+    fail_next_forward: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "linux-net")]
+impl AcceptingHostNetwork {
+    fn fail_next_forward(&self) {
+        self.fail_next_forward
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn rule_count(&self) -> usize {
+        self.rules.lock().unwrap().len()
+    }
+
+    fn rules_added(&self) -> usize {
+        self.rules_added.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
 
 #[cfg(feature = "linux-net")]
 impl husker_net::HostNetwork for AcceptingHostNetwork {
@@ -134,37 +174,67 @@ impl husker_net::HostNetwork for AcceptingHostNetwork {
 
     fn add_port_forward<'a>(
         &'a self,
-        _host_port: u16,
+        host_port: u16,
         _guest_ip: std::net::Ipv4Addr,
         _guest_port: u16,
-        _tap_name: &'a str,
+        tap_name: &'a str,
         _bridge_name: &'a str,
     ) -> husker_net::NetworkFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        use std::sync::atomic::Ordering::SeqCst;
+        Box::pin(async move {
+            if self.fail_next_forward.swap(false, SeqCst) {
+                return Err(husker_net::NetError::CommandFailed {
+                    cmd: "nft -f -".into(),
+                    message: "injected forward failure".into(),
+                });
+            }
+            self.rules_added.fetch_add(1, SeqCst);
+            self.rules
+                .lock()
+                .unwrap()
+                .insert(format!("husker-pf:{tap_name}:{host_port}"));
+            Ok(())
+        })
     }
 
     fn remove_port_forward<'a>(
         &'a self,
-        _host_port: u16,
-        _tap_name: &'a str,
+        host_port: u16,
+        tap_name: &'a str,
         _bridge_name: &'a str,
     ) -> husker_net::NetworkFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.rules
+                .lock()
+                .unwrap()
+                .remove(&format!("husker-pf:{tap_name}:{host_port}"));
+            Ok(())
+        })
     }
 
     fn remove_all_port_forwards<'a>(
         &'a self,
-        _tap_name: &'a str,
+        tap_name: &'a str,
         _bridge_name: &'a str,
     ) -> husker_net::NetworkFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            let of_this_tap = format!("husker-pf:{tap_name}:");
+            self.rules
+                .lock()
+                .unwrap()
+                .retain(|rule| !rule.starts_with(&of_this_tap));
+            Ok(())
+        })
     }
 
     fn read_all_port_forward_counters<'a>(
         &'a self,
         _bridge_name: &'a str,
     ) -> husker_net::NetworkFuture<'a, HashMap<String, (u64, u64)>> {
-        Box::pin(async { Ok(HashMap::new()) })
+        Box::pin(async {
+            let rules = self.rules.lock().unwrap();
+            Ok(rules.iter().map(|rule| (rule.clone(), (0, 0))).collect())
+        })
     }
 
     fn apply_egress_policy<'a>(
@@ -230,6 +300,13 @@ impl VmmBackend for SharedRecordingVmm {
     }
 
     async fn vm_info(&self, id: Uuid) -> Result<VmInfo, VmmError> {
+        let refusal = *self.0.agent_refusal.lock().unwrap();
+        if matches!(refusal, Some(AgentRefusal::BackendHung)) {
+            std::future::pending::<()>().await;
+        }
+        if matches!(refusal, Some(AgentRefusal::GuestEndedThenHung)) {
+            *self.0.agent_refusal.lock().unwrap() = Some(AgentRefusal::BackendHung);
+        }
         self.0
             .vms
             .lock()
@@ -442,7 +519,21 @@ impl VmmBackend for SharedRecordingVmm {
         if let Some(observer) = self.0.vsock_observer.lock().unwrap().as_ref() {
             observer();
         }
-        Err(VmmError::VmNotFound(id))
+        let Some(refusal) = *self.0.agent_refusal.lock().unwrap() else {
+            return Err(VmmError::VmNotFound(id));
+        };
+        let observed = match refusal {
+            AgentRefusal::GuestEnded | AgentRefusal::GuestEndedThenHung => Some(VmState::Stopped),
+            AgentRefusal::BackendUnsure => Some(VmState::Failed),
+            AgentRefusal::AgentSilent | AgentRefusal::BackendHung => None,
+        };
+        if let Some(state) = observed
+            && let Some(info) = self.0.vms.lock().unwrap().get_mut(&id)
+        {
+            info.state = state;
+            info.pid = None;
+        }
+        Err(VmmError::ProcessError("connection refused".into()))
     }
 
     async fn set_balloon(&self, _id: Uuid, _amount_mib: u32) -> Result<(), VmmError> {
@@ -587,7 +678,7 @@ fn core_with_options(
             vec!["8.8.8.8".into(), "1.1.1.1".into()],
             tmp.path().join("run"),
         )
-        .with_host_network(Arc::new(AcceptingHostNetwork))
+        .with_host_network(Arc::new(AcceptingHostNetwork::default()))
         .with_stuck_operation_threshold(stuck_threshold.unwrap_or(DEFAULT_STUCK_THRESHOLD)),
     );
     #[cfg(not(feature = "linux-net"))]
@@ -1462,6 +1553,23 @@ async fn direct_stop_and_resume_cannot_mutate_a_pool_template() {
     assert!(calls.restore.is_empty());
 }
 
+/// No connection may wake a template, so a forward to it would only hold the
+/// host port.
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_pool_template_takes_no_port_forward() {
+    let (core, _vmm, _tmp) = core_with_named_pool_template("fwd-pool", "fwd-template");
+    let error = core
+        .add_port_forward("fwd-template", unused_port(), 80, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, husker_core::CoreError::PoolTemplateOwned { .. }),
+        "{error}"
+    );
+    assert!(core.list_port_forwards("fwd-template").unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn delete_pool_targets_its_stored_template_identity() {
     let (core, vmm, _tmp) = core_with_named_pool_template("web", "template-generation-7");
@@ -2022,6 +2130,41 @@ async fn stop_takes_over_a_save_the_backend_never_completes() {
     assert_eq!(vm_state(&core, id), "stopped", "the save came back to life");
 }
 
+/// macOS: a forward belongs to the running instance, and the save that was
+/// taken over records the stop before the stop command sees the VM.
+#[cfg(not(feature = "linux-net"))]
+#[tokio::test]
+async fn a_stop_that_takes_over_a_save_releases_the_port_forwards() {
+    let (core, vmm, id, _tmp) =
+        core_with_stuck_threshold("wedged-forward", std::time::Duration::from_millis(100));
+    core.add_port_forward("wedged-forward", 0, 80, None)
+        .await
+        .unwrap();
+    hang_snapshot(&vmm, id);
+    let saving = tokio::spawn({
+        let core = Arc::clone(&core);
+        async move { core.suspend_vm("wedged-forward").await }
+    });
+    wait_until_save_is_in_the_backend(&vmm, id).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        core.stop_vm("wedged-forward"),
+    )
+    .await
+    .expect("the stop queued behind the stuck save")
+    .unwrap();
+
+    assert!(saving.await.unwrap().is_err());
+    assert_eq!(vm_state(&core, id), "stopped");
+    assert!(
+        core.list_port_forwards("wedged-forward")
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn stop_takes_over_a_restore_the_backend_never_completes() {
     let (core, vmm, id, tmp) =
@@ -2421,4 +2564,520 @@ async fn the_guest_clock_is_reconciled_only_after_the_vm_is_recorded_running() {
         seen.iter().all(|state| state == "running"),
         "the guest ran with the row still {seen:?}, so a daemon exit in the clock window loses the checkpoint it already outran"
     );
+}
+
+#[tokio::test]
+async fn a_guest_that_ends_right_after_its_restore_is_reported_and_recorded_stopped() {
+    let (core, vmm, id, tmp) = core_with_running_vm("dies-on-restore");
+    core.suspend_vm("dies-on-restore").await.unwrap();
+    *vmm.agent_refusal.lock().unwrap() = Some(AgentRefusal::GuestEnded);
+
+    let started = std::time::Instant::now();
+    let error = core
+        .resume_vm_reported("dies-on-restore")
+        .await
+        .expect_err("a dead guest is not a successful resume");
+
+    assert!(error.to_string().contains("stopped right after"), "{error}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "a guest that has ended will never answer, so waiting for it is a stall: {:?}",
+        started.elapsed()
+    );
+    let record = core.get_vm("dies-on-restore").unwrap();
+    assert_eq!(record.state, VmLifecycleState::Stopped);
+    assert_eq!(record.pid, None);
+    assert_eq!(record.suspended_at, None);
+    assert!(
+        !tmp.path().join("suspend").join(id.to_string()).exists(),
+        "the guest ran, so its saved memory may no longer match its disk"
+    );
+    core.destroy_vm("dies-on-restore").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_restored_guest_that_may_still_run_is_resumed() {
+    let resume = async |name: &str, refusal: AgentRefusal| {
+        let (core, vmm, _id, _tmp) = core_with_running_vm(name);
+        core.suspend_vm(name).await.unwrap();
+        *vmm.agent_refusal.lock().unwrap() = Some(refusal);
+
+        let outcome = core.resume_vm_reported(name).await.unwrap();
+
+        assert_eq!(outcome, husker_core::ResumeOutcome::Restored, "{name}");
+        assert_eq!(
+            core.get_vm(name).unwrap().state,
+            VmLifecycleState::Running,
+            "{name}"
+        );
+    };
+    // Each waits out the full window for the agent, so they run together.
+    tokio::join!(
+        resume("silent-agent", AgentRefusal::AgentSilent),
+        resume("unsure-backend", AgentRefusal::BackendUnsure),
+    );
+}
+
+/// The resume holds the VM's name lock, so a backend that never answers must
+/// not keep it from returning.
+#[tokio::test(start_paused = true)]
+async fn a_resume_does_not_wait_forever_for_a_backend_that_stopped_answering() {
+    let (core, vmm, id, _tmp) = core_with_running_vm("hung-backend");
+    core.suspend_vm("hung-backend").await.unwrap();
+    *vmm.agent_refusal.lock().unwrap() = Some(AgentRefusal::BackendHung);
+
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        core.resume_vm_reported("hung-backend"),
+    )
+    .await
+    .expect("the resume must end")
+    .unwrap();
+
+    assert_eq!(outcome, husker_core::ResumeOutcome::Restored);
+    assert_eq!(vm_state(&core, id), "running");
+}
+
+/// One confirmed end is final: a later inspection that gets no answer must not
+/// turn it into a successful resume.
+#[tokio::test(start_paused = true)]
+async fn a_guest_seen_to_end_is_not_reported_as_resumed_when_the_backend_falls_silent() {
+    let (core, vmm, id, _tmp) = core_with_running_vm("ended-then-hung");
+    core.suspend_vm("ended-then-hung").await.unwrap();
+    *vmm.agent_refusal.lock().unwrap() = Some(AgentRefusal::GuestEndedThenHung);
+
+    let error = core
+        .resume_vm_reported("ended-then-hung")
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("stopped right after"), "{error}");
+    assert_eq!(vm_state(&core, id), "stopped");
+}
+
+/// The guest is gone whether or not its row can be updated.
+#[tokio::test]
+async fn a_dead_guest_is_cleaned_up_even_when_its_stop_cannot_be_recorded() {
+    let (core, vmm, id, tmp) = core_with_running_vm("unrecorded-end");
+    core.suspend_vm("unrecorded-end").await.unwrap();
+    *vmm.agent_refusal.lock().unwrap() = Some(AgentRefusal::GuestEnded);
+    rusqlite::Connection::open(tmp.path().join("test.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_stop BEFORE UPDATE ON vms WHEN NEW.state = 'stopped' \
+             BEGIN SELECT RAISE(ABORT, 'injected stop failure'); END;",
+        )
+        .unwrap();
+
+    let error = core
+        .resume_vm_reported("unrecorded-end")
+        .await
+        .expect_err("a dead guest is not a successful resume")
+        .to_string();
+
+    assert!(error.contains("stopped right after"), "{error}");
+    assert!(error.contains("injected stop failure"), "{error}");
+    assert!(!tmp.path().join("suspend").join(id.to_string()).exists());
+}
+
+/// The saved memory exists only in the slot, so it goes after the stop is
+/// recorded, not before.
+#[tokio::test]
+async fn a_stop_that_cannot_be_recorded_keeps_the_suspended_vm() {
+    let (core, _vmm, id, tmp) = core_with_running_vm("unrecorded-stop");
+    core.suspend_vm("unrecorded-stop").await.unwrap();
+    let db = rusqlite::Connection::open(tmp.path().join("test.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_stop BEFORE UPDATE ON vms WHEN NEW.state = 'stopped' \
+         BEGIN SELECT RAISE(ABORT, 'injected stop failure'); END;",
+    )
+    .unwrap();
+
+    core.stop_vm("unrecorded-stop").await.unwrap_err();
+
+    assert_eq!(vm_state(&core, id), "suspended");
+    assert_eq!(
+        core.resume_vm_reported("unrecorded-stop").await.unwrap(),
+        husker_core::ResumeOutcome::Restored
+    );
+}
+
+#[tokio::test]
+async fn a_vm_the_backend_cannot_inspect_is_not_recorded_as_stopped() {
+    let (core, vmm, id, _tmp) = core_with_running_vm("unsure-probe");
+    let report = |state| vmm.vms.lock().unwrap().get_mut(&id).unwrap().state = state;
+
+    report(VmState::Failed);
+    let seen = core.get_vm_refreshed("unsure-probe").await.unwrap();
+    assert_eq!(seen.state, VmLifecycleState::Running);
+    assert_eq!(vm_state(&core, id), "running");
+
+    report(VmState::Stopped);
+    let seen = core.get_vm_refreshed("unsure-probe").await.unwrap();
+    assert_eq!(seen.state, VmLifecycleState::Stopped);
+    assert_eq!(vm_state(&core, id), "stopped");
+}
+
+/// A running VM whose guest address is this host's loopback, so a relay that
+/// reaches the "guest" is refused at once instead of waiting for a network.
+#[cfg(feature = "linux-net")]
+fn core_with_forwardable_vm(
+    name: &str,
+) -> (
+    Arc<HuskerCore<SharedRecordingVmm>>,
+    Arc<RecordingVmm>,
+    tempfile::TempDir,
+) {
+    let (core, vmm, id, tmp) = core_with_running_vm(name);
+    husker_state::StateStore::open(&tmp.path().join("test.db"))
+        .unwrap()
+        .update_vm_guest_ip(id, "127.0.0.1")
+        .unwrap();
+    (core, vmm, tmp)
+}
+
+#[cfg(feature = "linux-net")]
+fn unused_port() -> u16 {
+    std::net::TcpListener::bind(("0.0.0.0", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[cfg(feature = "linux-net")]
+async fn accepts_connections(port: u16) -> bool {
+    tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .is_ok()
+}
+
+/// Wait for a closed listener: its accept loop holds the socket until the
+/// runtime has dropped the aborted task.
+#[cfg(feature = "linux-net")]
+async fn stops_accepting(port: u16) -> bool {
+    for _ in 0..100 {
+        if tokio::net::TcpListener::bind(("0.0.0.0", port))
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// Wait until a wake started by a connection has left `suspended`.
+#[cfg(feature = "linux-net")]
+async fn state_after_wake(
+    core: &Arc<HuskerCore<SharedRecordingVmm>>,
+    name: &str,
+) -> VmLifecycleState {
+    for _ in 0..100 {
+        let state = core.get_vm(name).unwrap().state;
+        if state != VmLifecycleState::Suspended {
+            return state;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    VmLifecycleState::Suspended
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_wake_whose_guest_ends_releases_the_forwarded_port() {
+    let (core, vmm, _tmp) = core_with_forwardable_vm("dead-wake");
+    let port = unused_port();
+    core.add_port_forward("dead-wake", port, 80, None)
+        .await
+        .unwrap();
+    core.suspend_vm("dead-wake").await.unwrap();
+    *vmm.agent_refusal.lock().unwrap() = Some(AgentRefusal::GuestEnded);
+
+    assert!(accepts_connections(port).await, "the listener must wake it");
+
+    assert!(
+        stops_accepting(port).await,
+        "nothing can wake a stopped VM, so its port must not stay bound"
+    );
+    // The port is released before the stop is recorded.
+    let mut state = core.get_vm("dead-wake").unwrap().state;
+    for _ in 0..100 {
+        if state == VmLifecycleState::Stopped {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        state = core.get_vm("dead-wake").unwrap().state;
+    }
+    assert_eq!(state, VmLifecycleState::Stopped);
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn stopping_a_suspended_vm_releases_its_forwarded_port() {
+    let (core, _vmm, _tmp) = core_with_forwardable_vm("stop-suspended");
+    let port = unused_port();
+    core.add_port_forward("stop-suspended", port, 80, None)
+        .await
+        .unwrap();
+    core.suspend_vm("stop-suspended").await.unwrap();
+    assert!(
+        tokio::net::TcpListener::bind(("0.0.0.0", port))
+            .await
+            .is_err(),
+        "a suspended VM must hold its forwarded port"
+    );
+
+    core.stop_vm("stop-suspended").await.unwrap();
+
+    assert!(stops_accepting(port).await);
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_forward_removed_from_a_suspended_vm_no_longer_wakes_it() {
+    let (core, _vmm, _tmp) = core_with_forwardable_vm("remove-suspended");
+    let removed = unused_port();
+    core.add_port_forward("remove-suspended", removed, 80, None)
+        .await
+        .unwrap();
+    let kept = unused_port();
+    core.add_port_forward("remove-suspended", kept, 81, None)
+        .await
+        .unwrap();
+    core.suspend_vm("remove-suspended").await.unwrap();
+
+    core.remove_port_forward("remove-suspended", removed)
+        .await
+        .unwrap();
+
+    assert!(stops_accepting(removed).await);
+    assert_eq!(
+        core.get_vm("remove-suspended").unwrap().state,
+        VmLifecycleState::Suspended
+    );
+    assert!(accepts_connections(kept).await);
+    assert_eq!(
+        state_after_wake(&core, "remove-suspended").await,
+        VmLifecycleState::Running,
+        "the other forward must still wake the VM"
+    );
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_forward_added_to_a_suspended_vm_wakes_it() {
+    let (core, _vmm, _tmp) = core_with_forwardable_vm("add-suspended");
+    core.suspend_vm("add-suspended").await.unwrap();
+    let port = unused_port();
+
+    core.add_port_forward("add-suspended", port, 80, None)
+        .await
+        .unwrap();
+
+    assert!(accepts_connections(port).await);
+    assert_eq!(
+        state_after_wake(&core, "add-suspended").await,
+        VmLifecycleState::Running
+    );
+    assert!(
+        stops_accepting(port).await,
+        "the resume must close a listener added during the suspend too"
+    );
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_forward_that_cannot_wake_a_suspended_vm_is_refused_and_can_be_retried() {
+    let (core, _vmm, _tmp) = core_with_forwardable_vm("add-taken");
+    core.suspend_vm("add-taken").await.unwrap();
+    let holder = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    let port = holder.local_addr().unwrap().port();
+
+    let error = core
+        .add_port_forward("add-taken", port, 80, None)
+        .await
+        .expect_err("another process holds the port");
+
+    assert!(
+        matches!(error, husker_core::CoreError::PortForwardConflict(taken) if taken == port),
+        "{error}"
+    );
+    assert!(core.list_port_forwards("add-taken").unwrap().is_empty());
+
+    drop(holder);
+    core.add_port_forward("add-taken", port, 80, None)
+        .await
+        .unwrap();
+    assert!(accepts_connections(port).await);
+    assert_eq!(
+        state_after_wake(&core, "add-taken").await,
+        VmLifecycleState::Running
+    );
+}
+
+/// The port was taken when the VM was suspended, so nothing listens on it.
+/// Repeating the forward is how a user repairs that.
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn repeating_a_forward_that_lost_its_port_makes_it_wake_the_vm() {
+    let (core, _vmm, _tmp) = core_with_forwardable_vm("add-again");
+    let holder = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    let port = holder.local_addr().unwrap().port();
+    core.add_port_forward("add-again", port, 80, None)
+        .await
+        .unwrap();
+    core.suspend_vm("add-again").await.unwrap();
+
+    let error = core
+        .add_port_forward("add-again", port, 80, None)
+        .await
+        .expect_err("the port is still taken, so the forward cannot wake the VM");
+    assert!(
+        matches!(error, husker_core::CoreError::PortForwardConflict(_)),
+        "{error}"
+    );
+    assert_eq!(core.list_port_forwards("add-again").unwrap().len(), 1);
+
+    drop(holder);
+    // The second repeat finds the listener of the first one in place.
+    for _ in 0..2 {
+        core.add_port_forward("add-again", port, 80, None)
+            .await
+            .unwrap();
+    }
+    assert!(accepts_connections(port).await);
+    assert_eq!(
+        state_after_wake(&core, "add-again").await,
+        VmLifecycleState::Running
+    );
+}
+
+/// Port 0 would bind an arbitrary port that no later command can name.
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_forward_with_port_zero_is_refused() {
+    let (core, _vmm, _tmp) = core_with_forwardable_vm("port-zero");
+    for suspended in [false, true] {
+        if suspended {
+            core.suspend_vm("port-zero").await.unwrap();
+        }
+        for (host_port, guest_port) in [(0, 80), (unused_port(), 0)] {
+            let error = core
+                .add_port_forward("port-zero", host_port, guest_port, None)
+                .await
+                .expect_err("port 0 names no port");
+            assert!(
+                matches!(error, husker_core::CoreError::InvalidArgument(_)),
+                "{error}"
+            );
+        }
+        assert!(core.list_port_forwards("port-zero").unwrap().is_empty());
+    }
+}
+
+/// A suspended VM with one forward, whose guest port is an echo service.
+/// Returns the core, its host network, and the forwarded host port.
+#[cfg(feature = "linux-net")]
+async fn core_with_echoing_guest(
+    name: &str,
+) -> (
+    Arc<HuskerCore<SharedRecordingVmm>>,
+    Arc<AcceptingHostNetwork>,
+    u16,
+    tempfile::TempDir,
+) {
+    let service = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let guest_port = service.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut connection, _)) = service.accept().await {
+            tokio::spawn(async move {
+                let (mut from, mut to) = connection.split();
+                let _ = tokio::io::copy(&mut from, &mut to).await;
+            });
+        }
+    });
+
+    let (core, _vmm, tmp) = core_with_forwardable_vm(name);
+    let network = Arc::new(AcceptingHostNetwork::default());
+    let core = Arc::into_inner(core).expect("the core has one owner");
+    let core = Arc::new(core.with_host_network(network.clone()));
+    let port = unused_port();
+    core.suspend_vm(name).await.unwrap();
+    core.add_port_forward(name, port, guest_port, None)
+        .await
+        .unwrap();
+    (core, network, port, tmp)
+}
+
+/// Send bytes through a forwarded host port and get them back from the guest.
+#[cfg(feature = "linux-net")]
+async fn guest_echoes(port: u16) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut connection = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        connection.write_all(b"ping").await?;
+        let mut answer = [0; 4];
+        connection.read_exact(&mut answer).await?;
+        assert_eq!(&answer, b"ping");
+        Ok(())
+    })
+    .await?
+}
+
+/// A listener that outlives its suspend serves a running VM. When that VM is
+/// paused on purpose, a connection reaches it but does not resume it.
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_connection_to_a_kept_listener_leaves_a_paused_vm_paused() {
+    let (core, network, port, _tmp) = core_with_echoing_guest("held").await;
+    network.fail_next_forward();
+    core.resume_vm("held").await.unwrap();
+    core.pause_vm("held").await.unwrap();
+
+    // The echo service is outside the paused guest, so it answers, which shows
+    // that the relay got past the point where it wakes a suspended VM.
+    guest_echoes(port).await.unwrap();
+
+    assert_eq!(core.get_vm("held").unwrap().state, "paused");
+}
+
+/// The rules are installed when the VM resumes. A port whose rule fails must
+/// stay reachable, across another suspend too, until the rule is in place.
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_forward_whose_rule_fails_at_resume_is_served_until_it_is_repaired() {
+    let (core, network, port, _tmp) = core_with_echoing_guest("owner").await;
+
+    for _ in 0..2 {
+        network.fail_next_forward();
+        core.resume_vm("owner").await.unwrap();
+        assert_eq!(network.rule_count(), 0);
+        guest_echoes(port).await.expect("the forward is dead");
+
+        core.suspend_vm("owner").await.unwrap();
+        guest_echoes(port)
+            .await
+            .expect("a suspended VM lost its listener");
+        // The answer came through the woken VM, so the wake is complete.
+        assert_eq!(network.rule_count(), 1, "the wake installs the rule");
+        core.suspend_vm("owner").await.unwrap();
+    }
+
+    network.fail_next_forward();
+    core.resume_vm("owner").await.unwrap();
+    let before = network.rules_added();
+    let guest_port = core.list_port_forwards("owner").unwrap()[0].guest_port;
+    // The first repeat installs the rule, the second finds it in place.
+    for _ in 0..2 {
+        core.add_port_forward("owner", port, guest_port, None)
+            .await
+            .unwrap();
+        assert_eq!(network.rule_count(), 1);
+        assert_eq!(network.rules_added(), before + 1);
+    }
+    assert!(stops_accepting(port).await, "the relay outlived the repair");
 }

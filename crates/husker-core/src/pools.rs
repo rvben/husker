@@ -86,6 +86,19 @@ impl<B: VmmBackend> HuskerCore<B> {
                     expected: "running".into(),
                 });
             }
+            // The VM is an ordinary one until its pool exists, so a forward can
+            // have been added to it. No connection may wake a template.
+            if !self
+                .state
+                .list_port_forwards_for_vm(template.id)?
+                .is_empty()
+            {
+                return Err(CoreError::InvalidState {
+                    name: req.name.clone(),
+                    actual: "running with a port forward".into(),
+                    expected: "running without port forwards".into(),
+                });
+            }
             self.agent_connect_ready(&req.name, default_ready_timeout(BootKind::DirectKernel))
                 .await?;
             if let Some(check) = &req.readiness {

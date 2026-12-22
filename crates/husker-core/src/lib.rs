@@ -1238,11 +1238,12 @@ pub struct HuskerCore<B: VmmBackend> {
     /// Per-VM resume listeners bound while a VM with `auto_resume` and active
     /// port forwards is suspended: a userspace `PortProxy<ResumeDialer<..>>`
     /// keeps the forwarded host ports accepting connections (which resume the
-    /// VM) after the DNAT rules are torn down. Type-erased because the
+    /// VM) after the DNAT rules are torn down. A forward added while the VM is
+    /// suspended brings its own proxy, hence the list. Type-erased because the
     /// `ResumeDialer`'s closure type is anonymous and cannot be named here.
     #[cfg(feature = "linux-net")]
     resume_listeners: parking_lot::Mutex<
-        std::collections::HashMap<Uuid, Box<dyn crate::port_proxy::ResumeListenerHandle>>,
+        std::collections::HashMap<Uuid, Vec<Box<dyn crate::port_proxy::ResumeListenerHandle>>>,
     >,
 }
 
@@ -2296,7 +2297,10 @@ pub fn kernel_module_mismatch_hint(tail: &str) -> Option<&'static str> {
 /// when the file is missing or has no content. Used to attach the guest serial
 /// console tail to boot-failure errors.
 fn tail_last_lines(path: &std::path::Path, max_lines: usize) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
+    // A guest console carries whatever bytes the guest wrote, so invalid UTF-8
+    // must not hide the rest of the log.
+    let content = std::fs::read(path).ok()?;
+    let content = String::from_utf8_lossy(&content);
     let trimmed = content.trim_end();
     if trimmed.is_empty() {
         return None;
@@ -4219,7 +4223,7 @@ mod tests {
 
         core.reinstall_resume_listeners().await;
         assert!(
-            core.has_resume_listener_for_test(rec.id),
+            core.resume_listeners_for_test(rec.id) > 0,
             "reinstall_resume_listeners must bind a resume listener for a suspended, auto_resume VM with forwards"
         );
     }
@@ -4240,6 +4244,140 @@ mod tests {
         );
     }
 
+    /// Each forward added during a suspend brings its own proxy, so removing it
+    /// must drop that proxy too, or repeated edits accumulate empty ones.
+    #[cfg(feature = "linux-net")]
+    #[tokio::test]
+    async fn removing_forwards_of_a_suspended_vm_drops_their_resume_proxies() {
+        let core = test_core().await;
+        let rec = staged_suspended_vm_with_forward(&core, "edited", 0).await;
+        let host_port = std::net::TcpListener::bind(("0.0.0.0", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        for _ in 0..3 {
+            core.add_port_forward("edited", host_port, 80, None)
+                .await
+                .unwrap();
+            assert_eq!(core.resume_listeners_for_test(rec.id), 1);
+            core.remove_port_forward("edited", host_port).await.unwrap();
+            assert_eq!(core.resume_listeners_for_test(rec.id), 0);
+            // The accept loop holds the socket until its aborted task drops.
+            for _ in 0..100 {
+                if std::net::TcpListener::bind(("0.0.0.0", host_port)).is_ok() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    /// A connection to a suspended VM waits for the operation that holds the
+    /// VM's name. When that operation replaces the VM, the connection belongs
+    /// to neither the new VM nor its guest.
+    #[cfg(feature = "linux-net")]
+    #[tokio::test]
+    async fn a_waiting_connection_does_not_reach_a_vm_that_took_the_name() {
+        use tokio::io::AsyncReadExt;
+
+        let core = test_core().await;
+        let guest = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        guest.set_nonblocking(true).unwrap();
+        let guest_port = guest.local_addr().unwrap().port();
+        let mut original = sample_vm_record("reused");
+        original.state = VmLifecycleState::Suspended;
+        original.auto_resume = true;
+        original.tap_device = Some("tap-reused".into());
+        original.guest_ip = Some("127.0.0.1".into());
+        core.state.insert_vm(&original).unwrap();
+        let host_port = std::net::TcpListener::bind(("0.0.0.0", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        core.add_port_forward("reused", host_port, guest_port, None)
+            .await
+            .unwrap();
+
+        let operation = core.vm_name_lock("reused").lock_owned().await;
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", host_port))
+            .await
+            .unwrap();
+        while !core.active_sessions.lock().contains_key(&original.id) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        core.state.delete_vm(original.id).unwrap();
+        let mut replacement = original.clone();
+        replacement.id = Uuid::new_v4();
+        replacement.state = VmLifecycleState::Running;
+        core.state.insert_vm(&replacement).unwrap();
+        drop(operation);
+
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(10), client.read(&mut byte))
+            .await
+            .expect("the connection must be closed");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+        assert_eq!(
+            guest.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "the connection reached the replacement"
+        );
+    }
+
+    /// The address of a destroyed VM can be leased again before a connection
+    /// that was dialing it arrives.
+    #[cfg(feature = "linux-net")]
+    #[tokio::test]
+    async fn a_connection_is_kept_only_while_the_vm_holds_the_address() {
+        use crate::port_proxy::GuestDialer;
+
+        let core = test_core().await;
+        let guest = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let guest_port = guest.local_addr().unwrap().port();
+        let mut vm = sample_vm_record("dialed");
+        vm.guest_ip = Some("127.0.0.1".into());
+        core.state.insert_vm(&vm).unwrap();
+        let dialer = crate::suspend::VmAddressDialer {
+            core: Arc::clone(&core),
+            vm_id: vm.id,
+        };
+        let dial = || dialer.dial(std::net::Ipv4Addr::LOCALHOST, guest_port);
+
+        dial().await.expect("the VM holds the address");
+        core.state.update_vm_guest_ip(vm.id, "172.20.0.9").unwrap();
+        dial().await.expect_err("the VM has another address");
+        core.state.delete_vm(vm.id).unwrap();
+        dial().await.expect_err("the VM is gone");
+    }
+
+    /// A suspend ends the VM's process on purpose. A read that probed the VM
+    /// just before must not report that suspended VM as stopped.
+    #[cfg(feature = "linux-net")]
+    #[tokio::test]
+    async fn a_read_during_a_suspend_reports_the_state_the_suspend_published() {
+        let core = test_core().await;
+        let mut vm = sample_vm_record("probed");
+        vm.state = VmLifecycleState::Running;
+        core.state.insert_vm(&vm).unwrap();
+        let probed = core.state.get_vm(vm.id).unwrap();
+
+        let _operation = core.vm_name_lock("probed").lock_owned().await;
+        assert_eq!(
+            core.refresh_vm_liveness(&probed).await.state,
+            VmLifecycleState::Stopped
+        );
+        core.state
+            .update_vm_state(vm.id, VmLifecycleState::Suspended)
+            .unwrap();
+        assert_eq!(
+            core.refresh_vm_liveness(&probed).await.state,
+            VmLifecycleState::Suspended
+        );
+    }
+
     #[cfg(feature = "linux-net")]
     #[tokio::test]
     async fn shutdown_quiesce_closes_resume_listener_without_resuming() {
@@ -4247,10 +4385,10 @@ mod tests {
         let rec = staged_suspended_vm_with_forward(&core, "shutdown", 0).await;
 
         core.reinstall_resume_listeners().await;
-        assert!(core.has_resume_listener_for_test(rec.id));
+        assert!(core.resume_listeners_for_test(rec.id) > 0);
         core.quiesce_shutdown_ingress();
         assert!(
-            !core.has_resume_listener_for_test(rec.id),
+            core.resume_listeners_for_test(rec.id) == 0,
             "shutdown quiescence must close auto-resume listeners"
         );
         assert_eq!(
@@ -5356,6 +5494,11 @@ mod tests {
 
         // Fewer lines than requested -> all of them.
         assert_eq!(tail_last_lines(&many, 20).unwrap(), "a\nb\nc\nd\ne");
+
+        // Bytes that are not UTF-8 do not hide the lines around them.
+        let binary = dir.path().join("binary.log");
+        std::fs::write(&binary, b"boot\n\xff\xfe\npanic\n").unwrap();
+        assert!(tail_last_lines(&binary, 5).unwrap().ends_with("\npanic"));
     }
 
     #[tokio::test]
@@ -5768,7 +5911,7 @@ exit "${HUSKER_FAKE_UMOUNT_EXIT:-0}"
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "linux-net"))]
     fn make_vm_record(
         name: &str,
         state: &str,
@@ -7872,6 +8015,94 @@ exit "${HUSKER_FAKE_UMOUNT_EXIT:-0}"
         );
     }
 
+    /// macOS: a forward belongs to the running instance, so it goes when the VM
+    /// is stopped while suspended and when its guest is found to have ended.
+    #[cfg(not(feature = "linux-net"))]
+    #[tokio::test]
+    async fn a_vm_whose_guest_is_gone_releases_its_port_forwards() {
+        for suspended in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state = husker_state::StateStore::open_memory().unwrap();
+            let vm = running_nat_vm("pf-gone");
+            state.insert_vm(&vm).unwrap();
+            let core = Arc::new(make_vz_core(state, tmp.path()));
+            let forward = core.add_port_forward("pf-gone", 0, 5, None).await.unwrap();
+
+            if suspended {
+                core.state
+                    .update_vm_state(vm.id, VmLifecycleState::Suspended)
+                    .unwrap();
+                core.stop_vm("pf-gone").await.unwrap();
+            } else {
+                // The backend does not know this VM, so its guest is gone.
+                let current = core.state.get_vm(vm.id).unwrap();
+                core.refresh_vm_liveness(&current).await;
+            }
+
+            assert_eq!(
+                core.state.get_vm(vm.id).unwrap().state,
+                VmLifecycleState::Stopped
+            );
+            assert!(core.list_port_forwards("pf-gone").unwrap().is_empty());
+            let mut freed = false;
+            for _ in 0..50 {
+                if std::net::TcpListener::bind(("127.0.0.1", forward.host_port)).is_ok() {
+                    freed = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(freed, "suspended={suspended}: host port stays bound");
+        }
+    }
+
+    /// An operation that holds the VM's name lock may be changing its forwards.
+    /// A read reports the end of the guest without waiting for that operation
+    /// and leaves the record and the forwards to it.
+    #[cfg(not(feature = "linux-net"))]
+    #[tokio::test]
+    async fn a_read_during_an_operation_leaves_the_record_and_forwards_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = husker_state::StateStore::open_memory().unwrap();
+        let vm = running_nat_vm("pf-busy");
+        state.insert_vm(&vm).unwrap();
+        let core = Arc::new(make_vz_core(state, tmp.path()));
+        core.add_port_forward("pf-busy", 0, 5, None).await.unwrap();
+        let current = core.state.get_vm(vm.id).unwrap();
+
+        let operation = core.vm_name_lock("pf-busy").try_lock_owned().unwrap();
+        let seen = core.refresh_vm_liveness(&current).await;
+        assert_eq!(seen.state, VmLifecycleState::Stopped);
+        assert_eq!(
+            core.state.get_vm(vm.id).unwrap().state,
+            VmLifecycleState::Running
+        );
+        assert_eq!(core.list_port_forwards("pf-busy").unwrap().len(), 1);
+
+        drop(operation);
+        core.refresh_vm_liveness(&current).await;
+        assert_eq!(
+            core.state.get_vm(vm.id).unwrap().state,
+            VmLifecycleState::Stopped
+        );
+        assert!(core.list_port_forwards("pf-busy").unwrap().is_empty());
+    }
+
+    #[cfg(not(feature = "linux-net"))]
+    #[tokio::test]
+    async fn a_forward_to_guest_port_zero_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = husker_state::StateStore::open_memory().unwrap();
+        state.insert_vm(&running_nat_vm("pf-zero")).unwrap();
+        let core = Arc::new(make_vz_core(state, tmp.path()));
+        let error = core
+            .add_port_forward("pf-zero", 0, 0, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CoreError::InvalidArgument(_)), "{error}");
+        assert!(core.list_port_forwards("pf-zero").unwrap().is_empty());
+    }
+
     /// macOS: removing a forward via the wrong VM must not drop the owning VM's
     /// row or orphan its listener (`delete_port_forward` keys on host_port).
     #[cfg(not(feature = "linux-net"))]
@@ -7938,6 +8169,36 @@ exit "${HUSKER_FAKE_UMOUNT_EXIT:-0}"
             .await
             .unwrap();
         assert_eq!(rec.host_port, host_port);
+    }
+
+    /// macOS: the same port on an unrelated address binds, so the refusal has
+    /// to come from the existing forward, which must keep its listener.
+    #[cfg(not(feature = "linux-net"))]
+    #[tokio::test]
+    async fn a_forward_refused_for_its_port_leaves_the_existing_one_listening() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = husker_state::StateStore::open_memory().unwrap();
+        state.insert_vm(&running_nat_vm("vm-d")).unwrap();
+        let core = Arc::new(make_vz_core(state, tmp.path()));
+        let first = core.add_port_forward("vm-d", 0, 80, None).await.unwrap();
+        let ipv6: std::net::IpAddr = "::1".parse().unwrap();
+        drop(
+            std::net::TcpListener::bind((ipv6, first.host_port))
+                .expect("the port is free on the other address"),
+        );
+
+        let err = core
+            .add_port_forward("vm-d", first.host_port, 80, Some(ipv6))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, CoreError::PortForwardConflict(_)), "{err}");
+        assert_eq!(core.list_port_forwards("vm-d").unwrap().len(), 1);
+        // A listener that was closed goes away with its task.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::net::TcpStream::connect(("127.0.0.1", first.host_port))
+            .await
+            .expect("the first forward must still listen");
     }
 
     /// cloud-image + volume must be rejected before any disk I/O.

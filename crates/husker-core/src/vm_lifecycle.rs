@@ -1456,17 +1456,21 @@ impl<B: VmmBackend> HuskerCore<B> {
         match record.state {
             VmLifecycleState::Running | VmLifecycleState::Paused => {}
             VmLifecycleState::Stopped => {
-                debug!(%name, "VM already stopped; stop is a no-op");
-                return Ok(());
+                // Usually a no-op. A save that was just taken over, or an earlier
+                // stop that failed halfway, still has its forwards to release.
+                debug!(%name, "VM already stopped");
+                return self.release_forwards_of_ended_vm(record.id);
             }
             VmLifecycleState::Suspended => {
-                // The process is already gone; discard the slot and mark stopped.
+                // The process is already gone. Record the stop before discarding
+                // the slot: if the write fails the VM is still suspended, and
+                // the slot is the only copy of its memory.
                 self.cancel_userdata_job(record.id).await;
-                let _ = tokio::fs::remove_dir_all(self.suspend_slot_dir(record.id)).await;
                 self.state.mark_vm_stopped(record.id)?;
+                let _ = tokio::fs::remove_dir_all(self.suspend_slot_dir(record.id)).await;
                 self.guest_protocol_versions.lock().remove(&record.id);
                 self.finish_userdata_interruption(record.id);
-                return Ok(());
+                return self.release_forwards_of_ended_vm(record.id);
             }
             _ => {
                 return Err(CoreError::InvalidState {
@@ -1489,14 +1493,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         }
         self.guest_protocol_versions.lock().remove(&record.id);
         self.finish_userdata_interruption(record.id);
-        // macOS userspace forwards are bound to the running instance: tear them
-        // down on stop. The name lock acquired above is still held.
-        #[cfg(not(feature = "linux-net"))]
-        {
-            self.port_proxy.stop_all(record.id);
-            self.state.delete_port_forwards_for_vm(record.id)?;
-        }
-        Ok(())
+        self.release_forwards_of_ended_vm(record.id)
     }
 
     /// Pause a running VM.
@@ -1853,9 +1850,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             // the host port it holds is freed instead of staying bound, which
             // would otherwise surface as EADDRINUSE the next time the port is
             // reused.
-            if let Some(proxy) = self.resume_listeners.lock().remove(&record.id) {
-                proxy.drain_and_close(record.id);
-            }
+            self.close_resume_listeners(record.id, &[]);
 
             if let Err(error) = host_cleanup {
                 if owning_pool.is_none() {

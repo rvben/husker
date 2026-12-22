@@ -1,5 +1,11 @@
 use super::*;
 use crate::long_ops::{Abandoned, OperationKind};
+#[cfg(feature = "linux-net")]
+use crate::port_proxy::GuestDialer;
+
+/// How long an operation that holds a VM's name lock waits for the backend to
+/// say how the guest is doing.
+const GUEST_INSPECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl<B: VmmBackend> HuskerCore<B> {
     /// Durable per-VM suspend slot: `<data_dir>/suspend/<vm_id>/`.
@@ -299,7 +305,11 @@ impl<B: VmmBackend> HuskerCore<B> {
                 .state
                 .list_port_forwards_for_vm(record.id)
                 .unwrap_or_default();
-            if record.auto_resume && !forwards.is_empty() {
+            if !record.auto_resume {
+                // A forward whose kernel rule could not be installed keeps its
+                // listener while the VM runs; it must not wake this one.
+                self.close_resume_listeners(record.id, &[]);
+            } else if !forwards.is_empty() {
                 // Bind the resume listeners FIRST, so there is no window where
                 // neither the kernel DNAT nor a userspace listener is accepting
                 // connections on the forwarded host ports.
@@ -324,26 +334,31 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// the kernel DNAT rule is removed: the first connection resumes the VM
     /// (idempotently) via the captured `Arc<Self>`, then relays through once
     /// the guest is back up.
+    ///
+    /// A port that already has a listener keeps it. Returns the ports that could
+    /// not be bound; the others are served.
     #[cfg(feature = "linux-net")]
     pub(crate) async fn install_resume_listeners(
         self: &Arc<Self>,
         record: &VmRecord,
         forwards: &[husker_state::PortForwardRecord],
-    ) where
+    ) -> Vec<(u16, std::io::Error)>
+    where
         B: 'static,
     {
         if record.tap_device.is_none() {
-            return;
+            return Vec::new();
         }
         let Some(guest_ip) = record.guest_ip.as_deref().and_then(|ip| ip.parse().ok()) else {
-            return;
+            return Vec::new();
         };
         let core = Arc::clone(self);
-        let vm_name = record.name.clone();
-        let resume = move |name: String| {
+        let (vm_id, vm_name) = (record.id, record.name.clone());
+        let resume = move || {
             let core = Arc::clone(&core);
+            let name = vm_name.clone();
             async move {
-                match core.resume_vm(&name).await {
+                match core.resume_vm_with_id(&name, vm_id).await {
                     // Only a real suspended->running transition counts as an
                     // auto-resume: concurrent connections racing the same
                     // suspended VM all land here, but only the first actually
@@ -362,14 +377,21 @@ impl<B: VmmBackend> HuskerCore<B> {
             }
         };
         let dialer = crate::port_proxy::ResumeDialer::new(
-            crate::port_proxy::DirectIpDialer,
-            vm_name,
+            VmAddressDialer {
+                core: Arc::clone(self),
+                vm_id,
+            },
             resume,
         );
         let proxy = crate::port_proxy::PortProxy::new(dialer);
+        let mut failed = Vec::new();
+        let mut bound = false;
         for pf in forwards {
+            if self.has_resume_listener(record.id, pf.host_port) {
+                continue;
+            }
             let bind_addr = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
-            if let Err(e) = proxy
+            match proxy
                 .add_guarded(
                     record.id,
                     bind_addr,
@@ -380,23 +402,57 @@ impl<B: VmmBackend> HuskerCore<B> {
                 )
                 .await
             {
-                warn!(
-                    vm = %record.name,
-                    host_port = pf.host_port,
-                    error = %e,
-                    "failed to bind resume listener; suspended VM will not auto-resume on this port"
-                );
+                Ok(_) => bound = true,
+                Err(e) => {
+                    warn!(
+                        vm = %record.name,
+                        host_port = pf.host_port,
+                        error = %e,
+                        "failed to bind resume listener; suspended VM will not auto-resume on this port"
+                    );
+                    failed.push((pf.host_port, e));
+                }
             }
         }
-        self.resume_listeners
-            .lock()
-            .insert(record.id, Box::new(proxy));
+        if bound {
+            self.resume_listeners
+                .lock()
+                .entry(record.id)
+                .or_default()
+                .push(Box::new(proxy));
+        }
+        failed
     }
 
-    /// Test-only: whether a resume listener is currently registered for `id`.
+    /// Whether a userspace listener serves this VM's `host_port`, so that a
+    /// connection to it wakes the VM if it is suspended.
+    #[cfg(feature = "linux-net")]
+    pub(crate) fn has_resume_listener(&self, id: Uuid, host_port: u16) -> bool {
+        self.resume_listeners
+            .lock()
+            .get(&id)
+            .is_some_and(|listeners| listeners.iter().any(|l| l.serves(id, host_port)))
+    }
+
+    /// Close the resume listeners of a VM, except those on the host ports in
+    /// `keep`, handing connections that already queued on them to a relay
+    /// first. Without this the host ports stay bound and keep accepting
+    /// connections for a VM they can no longer wake.
+    #[cfg(feature = "linux-net")]
+    pub(crate) fn close_resume_listeners(&self, id: Uuid, keep: &[u16]) {
+        let mut resume_listeners = self.resume_listeners.lock();
+        if let Some(listeners) = resume_listeners.get_mut(&id) {
+            listeners.retain(|listener| listener.drain_and_close(id, keep));
+            if listeners.is_empty() {
+                resume_listeners.remove(&id);
+            }
+        }
+    }
+
+    /// Test-only: how many resume listener proxies are registered for `id`.
     #[cfg(all(test, feature = "linux-net"))]
-    pub(crate) fn has_resume_listener_for_test(&self, id: Uuid) -> bool {
-        self.resume_listeners.lock().contains_key(&id)
+    pub(crate) fn resume_listeners_for_test(&self, id: Uuid) -> usize {
+        self.resume_listeners.lock().get(&id).map_or(0, Vec::len)
     }
 
     /// Take over a save or restore of `id` that has been waiting on the
@@ -770,6 +826,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         // timers. Keep old snapshots resumable and report unavailable hooks.
         // The agent may not be listening yet right after a restore, so retry
         // the connection until it answers or the window closes.
+        let mut guest_ended = false;
         let correction = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let mut backoff = std::time::Duration::from_millis(10);
             loop {
@@ -792,6 +849,11 @@ impl<B: VmmBackend> HuskerCore<B> {
                     Err(CoreError::Vmm(husker_vmm::VmmError::VmNotFound(_))) | Ok(_) => {
                         break attempt;
                     }
+                    // Nor will a guest that has ended.
+                    Err(_) if self.guest_has_stopped(record.id).await => {
+                        guest_ended = true;
+                        break attempt;
+                    }
                     Err(_) => {
                         tokio::time::sleep(backoff).await;
                         backoff = (backoff * 2).min(std::time::Duration::from_millis(100));
@@ -801,11 +863,89 @@ impl<B: VmmBackend> HuskerCore<B> {
         })
         .await;
         if !matches!(correction, Ok(Ok(true))) {
+            if guest_ended || self.guest_has_stopped(record.id).await {
+                return Err(self.retire_guest_that_ended_on_restore(record, &slot).await);
+            }
             warn!(vm = %record.name, ?correction, "guest wall-clock reconciliation unavailable; use a current guest agent");
         }
 
         let _ = tokio::fs::remove_dir_all(&slot).await;
         Ok(ResumeOutcome::Restored)
+    }
+
+    /// Whether the backend confirms that this VM's guest has ended. A backend
+    /// that cannot tell (an unknown VM, a failed inspection, a VM it reports as
+    /// `Failed`, no answer in time) is not a confirmation.
+    pub(crate) async fn guest_has_stopped(&self, id: Uuid) -> bool {
+        matches!(
+            self.inspect_guest(id).await,
+            Ok(info) if info.state == husker_vmm::VmState::Stopped
+        )
+    }
+
+    /// The backend's view of a VM, or an error when it does not answer in
+    /// time. Callers hold the VM's name lock, which a hypervisor that stopped
+    /// answering must not keep.
+    async fn inspect_guest(&self, id: Uuid) -> Result<husker_vmm::VmInfo, husker_vmm::VmmError> {
+        tokio::time::timeout(GUEST_INSPECTION_TIMEOUT, self.vmm.vm_info(id))
+            .await
+            .unwrap_or_else(|_| {
+                Err(husker_vmm::VmmError::ProcessError(
+                    "the backend did not answer in time".into(),
+                ))
+            })
+    }
+
+    /// Record that a guest ended right after its saved state was restored, and
+    /// return the error its caller reports.
+    ///
+    /// The saved state is discarded like after any other restore: the guest ran
+    /// and may have written to its disk, which the saved memory then no longer
+    /// matches.
+    async fn retire_guest_that_ended_on_restore(
+        &self,
+        record: &VmRecord,
+        slot: &std::path::Path,
+    ) -> CoreError {
+        self.log_guest_failure(
+            record.id,
+            &record.name,
+            "guest stopped right after its saved state was restored",
+        )
+        .await;
+        self.guest_protocol_versions.lock().remove(&record.id);
+        // The guest is gone whether or not its row can be updated, so a failed
+        // write must not leave its ports bound or its stale memory on disk.
+        if let Err(error) = self.release_forwards_of_ended_vm(record.id) {
+            warn!(vm = %record.name, %error, "could not release the port forwards of a VM whose guest ended");
+        }
+        let _ = tokio::fs::remove_dir_all(slot).await;
+        let recorded = match self.state.mark_vm_stopped(record.id) {
+            Ok(()) => "the VM is now stopped".to_owned(),
+            Err(error) => format!("recording the VM as stopped failed: {error}"),
+        };
+        CoreError::Io(format!(
+            "the guest of '{}' stopped right after its saved state was restored; its memory is \
+             lost, its disk is kept and {recorded} (the daemon log has the end of the guest \
+             console)",
+            record.name
+        ))
+    }
+
+    /// Log what is known about a guest that did not survive a restore: the end
+    /// of its serial console shows the guest's side; the VMM state and its own
+    /// log show whether the VMM process was still there at all.
+    pub(crate) async fn log_guest_failure(&self, id: Uuid, name: &str, reason: &str) {
+        let serial = self.runtime_dir.join(self.vmm.serial_log_file(id));
+        let vmm_log = self.runtime_dir.join(format!("{id}.boot.log"));
+        let vmm_state = crate::fork::describe_vmm_state(self.inspect_guest(id).await);
+        warn!(
+            vm = %name,
+            vmm_state,
+            serial_tail = crate::tail_last_lines(&serial, 40).as_deref().unwrap_or("(empty)"),
+            vmm_log_tail = crate::tail_last_lines(&vmm_log, 40).as_deref().unwrap_or("(empty)"),
+            "{reason}"
+        );
     }
 
     /// Record a VM that the backend just brought up as running. If the write
@@ -883,7 +1023,22 @@ impl<B: VmmBackend> HuskerCore<B> {
     where
         B: 'static,
     {
-        Ok(self.resume_with(name, false).await?.transitioned())
+        Ok(self.resume_with(name, None, false).await?.transitioned())
+    }
+
+    /// [`Self::resume_vm`] for a connection to a forward of one VM. A different
+    /// VM that has taken over the name is left alone, and so is a paused VM: a
+    /// listener whose kernel rule could not be installed also serves the VM
+    /// after its resume, and a connection must not undo an explicit pause.
+    #[cfg(feature = "linux-net")]
+    async fn resume_vm_with_id(self: &Arc<Self>, name: &str, id: Uuid) -> Result<bool, CoreError>
+    where
+        B: 'static,
+    {
+        Ok(self
+            .resume_with(name, Some(id), false)
+            .await?
+            .transitioned())
     }
 
     /// The explicit resume: says how the VM came back, and boots a VM from its
@@ -896,12 +1051,13 @@ impl<B: VmmBackend> HuskerCore<B> {
     where
         B: 'static,
     {
-        self.resume_with(name, true).await
+        self.resume_with(name, None, true).await
     }
 
     async fn resume_with(
         self: &Arc<Self>,
         name: &str,
+        expected_id: Option<Uuid>,
         allow_cold_boot: bool,
     ) -> Result<ResumeOutcome, CoreError>
     where
@@ -914,7 +1070,8 @@ impl<B: VmmBackend> HuskerCore<B> {
         // the restored process or an aliased legacy source disk.
         self.run_to_completion("resume", name, async move {
             let _guard = guard;
-            core.resume_vm_locked(&owned_name, allow_cold_boot).await
+            core.resume_vm_locked(&owned_name, expected_id, allow_cold_boot)
+                .await
         })
         .await
     }
@@ -922,11 +1079,17 @@ impl<B: VmmBackend> HuskerCore<B> {
     async fn resume_vm_locked(
         &self,
         name: &str,
+        expected_id: Option<Uuid>,
         allow_cold_boot: bool,
     ) -> Result<ResumeOutcome, CoreError> {
         info!(%name, "resuming VM");
         self.ensure_accepting_guests(name)?;
         let record = self.lookup_vm(name)?;
+        if expected_id.is_some_and(|id| id != record.id) {
+            return Err(CoreError::VmNotFound(format!(
+                "{name}: another VM now has this name"
+            )));
+        }
         self.ensure_not_wedged(&record)?;
         self.require_reconciled_fork_source(&record)?;
         self.ensure_vm_is_not_pool_template(&record)?;
@@ -938,6 +1101,12 @@ impl<B: VmmBackend> HuskerCore<B> {
         let restoring_from_suspend = record.state == VmLifecycleState::Suspended;
         let mut outcome = ResumeOutcome::Unpaused;
         match record.state {
+            // A forwarded connection waits for a paused guest, as it does when
+            // a kernel rule serves the forward.
+            VmLifecycleState::Paused if expected_id.is_some() => {
+                debug!(%name, "VM is paused; a connection does not resume it");
+                return Ok(ResumeOutcome::AlreadyRunning);
+            }
             VmLifecycleState::Paused => {
                 self.resume_paused_guest(&record).await?;
                 self.state
@@ -974,13 +1143,15 @@ impl<B: VmmBackend> HuskerCore<B> {
                     .unwrap_or_default();
                 // Re-add DNAT before draining the resume listener, so new
                 // connections use the kernel path while ones already queued on
-                // the userspace listener are still relayed.
+                // the userspace listener are still relayed. A forward whose
+                // rule cannot be installed keeps its listener, which relays to
+                // the running guest just as well.
+                let mut without_rule = Vec::new();
                 for pf in &forwards {
                     if let (Some(tap), Some(gip)) =
                         (record.tap_device.as_deref(), record.guest_ip.as_deref())
                         && let Ok(gip) = gip.parse()
-                    {
-                        let _ = self
+                        && let Err(error) = self
                             .host_network
                             .add_port_forward(
                                 pf.host_port,
@@ -989,12 +1160,19 @@ impl<B: VmmBackend> HuskerCore<B> {
                                 tap,
                                 &self.bridge_name,
                             )
-                            .await;
+                            .await
+                    {
+                        warn!(
+                            vm = %name,
+                            host_port = pf.host_port,
+                            %error,
+                            served = self.has_resume_listener(record.id, pf.host_port),
+                            "could not install the rule of a port forward; adding the forward again retries it"
+                        );
+                        without_rule.push(pf.host_port);
                     }
                 }
-                if let Some(proxy) = self.resume_listeners.lock().remove(&record.id) {
-                    proxy.drain_and_close(record.id);
-                }
+                self.close_resume_listeners(record.id, &without_rule);
                 // Drop stale counter baselines: the DNAT rules were just
                 // recreated at 0, so any pre-suspend baseline is invalid.
                 // Clear this VM's comment keys so the next tick re-baselines
@@ -1023,6 +1201,54 @@ impl<B: VmmBackend> HuskerCore<B> {
         }
 
         Ok(outcome)
+    }
+}
+
+/// Connects to a VM's address on behalf of a client of one of its forwards.
+///
+/// The connection is made after the wake released the VM's name lock, so the
+/// VM can be destroyed and its address leased to another VM in between. An
+/// address stays leased for as long as the VM's record holds it, so checking
+/// the record after connecting tells whose guest answered.
+#[cfg(feature = "linux-net")]
+pub(crate) struct VmAddressDialer<B: VmmBackend> {
+    pub(crate) core: Arc<HuskerCore<B>>,
+    pub(crate) vm_id: Uuid,
+}
+
+#[cfg(feature = "linux-net")]
+impl<B: VmmBackend> Clone for VmAddressDialer<B> {
+    fn clone(&self) -> Self {
+        Self {
+            core: Arc::clone(&self.core),
+            vm_id: self.vm_id,
+        }
+    }
+}
+
+#[cfg(feature = "linux-net")]
+impl<B: VmmBackend + 'static> GuestDialer for VmAddressDialer<B> {
+    type Stream = tokio::net::TcpStream;
+
+    async fn dial(
+        &self,
+        guest_ip: std::net::Ipv4Addr,
+        guest_port: u16,
+    ) -> std::io::Result<Self::Stream> {
+        let stream = crate::port_proxy::DirectIpDialer
+            .dial(guest_ip, guest_port)
+            .await?;
+        let record = self
+            .core
+            .state
+            .get_vm(self.vm_id)
+            .map_err(std::io::Error::other)?;
+        if record.guest_ip != Some(guest_ip.to_string()) {
+            return Err(std::io::Error::other(
+                "the VM no longer has the address of this forward",
+            ));
+        }
+        Ok(stream)
     }
 }
 

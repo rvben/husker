@@ -290,7 +290,13 @@ impl husker_net::HostNetwork for TestHostNetwork {
         &'a self,
         _bridge_name: &'a str,
     ) -> husker_net::NetworkFuture<'a, HashMap<String, (u64, u64)>> {
-        Box::pin(async { Ok(HashMap::new()) })
+        Box::pin(async {
+            let forwards = self.forwards.lock().await;
+            Ok(forwards
+                .iter()
+                .map(|(host_port, tap)| (format!("husker-pf:{tap}:{host_port}"), (0, 0)))
+                .collect())
+        })
     }
 
     fn apply_egress_policy<'a>(
@@ -706,6 +712,12 @@ impl VmmBackend for FailingVmm {
     }
 
     async fn vsock_connect(&self, id: Uuid, _port: u32) -> Result<Self::VsockStream, VmmError> {
+        if self.should_fail("guest_ends_after_restore") {
+            if let Some(info) = self.vms.lock().await.get_mut(&id) {
+                info.state = VmState::Stopped;
+            }
+            return Err(VmmError::ProcessError("connection refused".into()));
+        }
         if self
             .vms
             .lock()
@@ -1681,6 +1693,28 @@ async fn fork_retries_an_agent_connection_the_restored_guest_closed() {
 
 #[cfg(feature = "linux-net")]
 #[tokio::test]
+async fn fork_whose_guest_ends_after_the_restore_fails_at_once_and_is_rolled_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (core, network) = suspended_source_core(tmp.path(), &["guest_ends_after_restore"]);
+
+    let started = std::time::Instant::now();
+    let error = core.fork_vm("source", "clone").await.unwrap_err();
+
+    assert!(error.to_string().contains("stopped right after"), "{error}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "a guest that has ended must not be retried until the deadline"
+    );
+    assert!(network.taps.lock().await.is_empty());
+    assert!(core.get_vm("clone").is_err());
+    assert_eq!(
+        core.get_vm("source").unwrap().state,
+        husker_state::VmLifecycleState::Suspended
+    );
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
 async fn fork_whose_guest_keeps_closing_the_agent_connection_is_not_blamed_on_an_old_agent() {
     let tmp = tempfile::tempdir().unwrap();
     let (core, network) = suspended_source_core(tmp.path(), &["agent_closes_every_connection"]);
@@ -2502,6 +2536,113 @@ async fn nft_failure_does_not_persist_a_port_forward() {
     assert!(matches!(error, CoreError::Network(_)), "got {error:?}");
     assert!(core.list_port_forwards("forward-owner").unwrap().is_empty());
     assert!(network.forwards.lock().await.is_empty());
+}
+
+/// A stopped VM keeps its address for a while, but no guest answers there.
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_stopped_vm_takes_no_port_forward() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (kernel, rootfs) = boot_fixture(tmp.path());
+    let network = Arc::new(TestHostNetwork::default());
+    let core = fresh_linux_core(tmp.path(), Arc::clone(&network));
+    core.create_vm(create_request("ended", &kernel, &rootfs))
+        .await
+        .unwrap();
+    core.stop_vm("ended").await.unwrap();
+
+    let error = core
+        .add_port_forward("ended", 18080, 80, None)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, CoreError::InvalidState { .. }), "{error:?}");
+    assert!(core.list_port_forwards("ended").unwrap().is_empty());
+    assert!(network.forwards.lock().await.is_empty());
+}
+
+/// Until its pool exists, a template is a VM like any other. A forward queued
+/// behind its creation must not end up on the template.
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_forward_queued_behind_a_pool_creation_does_not_stay_on_the_template() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (kernel, rootfs) = boot_fixture(tmp.path());
+    let network = Arc::new(TestHostNetwork::default());
+    network
+        .attach_delay_ms
+        .store(300, std::sync::atomic::Ordering::SeqCst);
+    let core = fresh_linux_core(tmp.path(), Arc::clone(&network));
+    let creating = tokio::spawn({
+        let core = Arc::clone(&core);
+        async move {
+            core.create_pool(husker_core::CreatePoolRequest {
+                readiness: None,
+                name: "pool".into(),
+                rootfs_path: Some(rootfs),
+                kernel_path: Some(kernel),
+                initrd_path: None,
+                vcpu_count: Some(1),
+                mem_size_mib: Some(128),
+            })
+            .await
+        }
+    });
+    eventually("the template's creation to be under way", async || {
+        !network.taps.lock().await.is_empty()
+    })
+    .await;
+
+    core.add_port_forward("pool", 18080, 80, None)
+        .await
+        .expect("the VM is not a template yet");
+    let error = creating.await.unwrap().unwrap_err();
+
+    assert!(
+        matches!(&error, CoreError::InvalidState { actual, .. } if actual.contains("port forward")),
+        "{error:?}"
+    );
+    assert!(matches!(core.get_vm("pool"), Err(CoreError::VmNotFound(_))));
+    assert!(core.list_pools().unwrap().is_empty());
+    assert!(network.forwards.lock().await.is_empty());
+}
+
+/// A host port serves one forward. Asking for it again must not disturb the
+/// rule of the forward that has it.
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn a_conflicting_forward_leaves_the_rule_of_the_existing_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (kernel, rootfs) = boot_fixture(tmp.path());
+    let network = Arc::new(TestHostNetwork::default());
+    let core = fresh_linux_core(tmp.path(), Arc::clone(&network));
+    for name in ["owner", "other"] {
+        core.create_vm(create_request(name, &kernel, &rootfs))
+            .await
+            .unwrap();
+    }
+    core.add_port_forward("owner", 18080, 80, None)
+        .await
+        .unwrap();
+    let installed = network.forwards.lock().await.clone();
+    assert_eq!(installed.len(), 1);
+
+    for (name, guest_port) in [("owner", 81), ("other", 80)] {
+        let error = core
+            .add_port_forward(name, 18080, guest_port, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CoreError::PortForwardConflict(18080)),
+            "{name}: {error:?}"
+        );
+    }
+
+    assert_eq!(*network.forwards.lock().await, installed);
+    let kept = core.list_port_forwards("owner").unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].guest_port, 80);
+    assert!(core.list_port_forwards("other").unwrap().is_empty());
 }
 
 #[cfg(feature = "linux-net")]
