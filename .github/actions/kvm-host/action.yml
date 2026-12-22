@@ -9,6 +9,18 @@ description: >-
 runs:
   using: composite
   steps:
+    # Whether a guest survives a snapshot restore depends on the host's kernel
+    # and CPU, and hosted runners vary in both. `user_shstk` and `ibt` are the
+    # CPU's CET features.
+    - name: Describe the host
+      shell: bash
+      run: |
+        set -euo pipefail
+        uname -r
+        grep -m1 '^model name' /proc/cpuinfo
+        cet=$(grep -m1 '^flags' /proc/cpuinfo | grep -owE 'user_shstk|ibt' | paste -sd' ' - || true)
+        echo "CET: ${cet:-none}"
+
     # `udevadm trigger` only queues the event; settle waits until the rule has
     # applied the new mode before the access check reads it.
     - name: Enable KVM
