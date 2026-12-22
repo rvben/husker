@@ -56,6 +56,25 @@ pub enum AgentRequest {
     /// Write a file to the guest filesystem.
     WriteFile(WriteFileRequest),
 
+    /// Stream a file to the guest as raw length-prefixed binary chunks (v9+).
+    ///
+    /// After [`AgentResponse::WriteFileStreamReady`], the host writes a sequence
+    /// of `[u32 BE len][len raw bytes]` frames (each `<= FILE_STREAM_CHUNK_BYTES`),
+    /// terminated by a zero length (`0u32`). The agent then replies with
+    /// [`AgentResponse::WriteFile`] (or [`AgentResponse::Error`]) and closes
+    /// the stream.
+    WriteFileStream(WriteFileStreamRequest),
+
+    /// Stream a file from the guest as raw length-prefixed binary chunks (v9+).
+    ///
+    /// The agent replies with [`AgentResponse::ReadFileStreamMeta`] (or
+    /// [`AgentResponse::Error`]), then streams `[u32 BE len][len raw bytes]`
+    /// frames (each `<= FILE_STREAM_CHUNK_BYTES`), terminated by a zero length
+    /// (`0u32`) and then either [`AgentResponse::ReadFileStreamDone`] or, when
+    /// the read failed or the file changed, [`AgentResponse::Error`]. A
+    /// disconnect before that trailer is therefore never a clean EOF.
+    ReadFileStream(ReadFileStreamRequest),
+
     /// Check if the agent is alive.
     Ping,
 
@@ -148,6 +167,18 @@ pub enum AgentResponse {
 
     /// Acknowledgement of a file write.
     WriteFile(WriteFileResponse),
+
+    /// Ready to receive raw binary file chunks for [`AgentRequest::WriteFileStream`].
+    WriteFileStreamReady,
+
+    /// Metadata header sent before raw binary file chunks for [`AgentRequest::ReadFileStream`].
+    ReadFileStreamMeta(ReadFileStreamMeta),
+
+    /// Integrity trailer sent after the terminating zero-length chunk of
+    /// [`AgentRequest::ReadFileStream`].
+    ReadFileStreamDone {
+        bytes_sent: u64,
+    },
 
     /// Response to a ping.
     Pong,
@@ -333,6 +364,29 @@ pub struct WriteFileResponse {
     pub bytes_written: u64,
 }
 
+/// Request to stream a file to the guest as raw length-prefixed binary chunks (v9+).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WriteFileStreamRequest {
+    pub path: String,
+    pub mode: Option<u32>,
+}
+
+/// Request to stream a file from the guest as raw length-prefixed binary chunks (v9+).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadFileStreamRequest {
+    pub path: String,
+    #[serde(default)]
+    pub offset: u64,
+}
+
+/// File metadata sent before raw binary chunks in [`AgentRequest::ReadFileStream`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadFileStreamMeta {
+    pub total_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_nanos: Option<u64>,
+}
+
 /// Why the guest agent refused a request, when the refusal has a stable
 /// classification. It travels beside the human-readable message so the host
 /// can choose a status and an error kind without parsing prose. An agent
@@ -515,7 +569,15 @@ pub const AGENT_VSOCK_PORT: u32 = 52;
 /// v6 added [`GuestPowerAction`] to `Shutdown` and `ShuttingDown`. A v5 agent
 /// ignores the requested action and answers without one, which decodes as
 /// `Flush`, so a host needs no version check to stay correct against it.
-pub const PROTOCOL_VERSION: u32 = 8;
+/// v9 added raw binary streaming file transfer (`WriteFileStream` and
+/// `ReadFileStream`), eliminating per-chunk base64/JSON encoding and
+/// per-chunk vsock round-trips.
+pub const PROTOCOL_VERSION: u32 = 9;
+/// Minimum protocol version supporting [`AgentRequest::WriteFileStream`] and
+/// [`AgentRequest::ReadFileStream`].
+pub const MIN_PROTOCOL_VERSION_FOR_FILE_STREAM: u32 = 9;
+/// Maximum payload bytes per raw binary chunk in file streaming (256 KiB).
+pub const FILE_STREAM_CHUNK_BYTES: usize = 256 * 1024;
 pub const MIN_PROTOCOL_VERSION_FOR_EXEC_STDIN: u32 = 8;
 pub const EXEC_STDIN_CHUNK_BYTES: usize = 16 * 1024;
 /// Per-stream limit for buffered command output.
@@ -850,6 +912,61 @@ mod tests {
     }
 
     #[test]
+    fn file_stream_messages_round_trip() {
+        let write_req = AgentRequest::WriteFileStream(WriteFileStreamRequest {
+            path: "/tmp/blob.bin".into(),
+            mode: Some(0o640),
+        });
+        let encoded = encode_message(&write_req).unwrap();
+        let (decoded, _): (AgentRequest, usize) = decode_message(&encoded).unwrap().unwrap();
+        match decoded {
+            AgentRequest::WriteFileStream(r) => {
+                assert_eq!(r.path, "/tmp/blob.bin");
+                assert_eq!(r.mode, Some(0o640));
+            }
+            other => panic!("expected WriteFileStream, got {other:?}"),
+        }
+
+        let read_req = AgentRequest::ReadFileStream(ReadFileStreamRequest {
+            path: "/tmp/blob.bin".into(),
+            offset: 1024,
+        });
+        let encoded = encode_message(&read_req).unwrap();
+        let (decoded, _): (AgentRequest, usize) = decode_message(&encoded).unwrap().unwrap();
+        match decoded {
+            AgentRequest::ReadFileStream(r) => {
+                assert_eq!(r.path, "/tmp/blob.bin");
+                assert_eq!(r.offset, 1024);
+            }
+            other => panic!("expected ReadFileStream, got {other:?}"),
+        }
+
+        for resp in [
+            AgentResponse::WriteFileStreamReady,
+            AgentResponse::ReadFileStreamMeta(ReadFileStreamMeta {
+                total_size: 8192,
+                modified_nanos: Some(123_456),
+            }),
+            AgentResponse::ReadFileStreamDone { bytes_sent: 8192 },
+        ] {
+            let encoded = encode_message(&resp).unwrap();
+            let (decoded, _): (AgentResponse, usize) = decode_message(&encoded).unwrap().unwrap();
+            match (resp, decoded) {
+                (AgentResponse::WriteFileStreamReady, AgentResponse::WriteFileStreamReady) => {}
+                (AgentResponse::ReadFileStreamMeta(a), AgentResponse::ReadFileStreamMeta(b)) => {
+                    assert_eq!(a.total_size, b.total_size);
+                    assert_eq!(a.modified_nanos, b.modified_nanos);
+                }
+                (
+                    AgentResponse::ReadFileStreamDone { bytes_sent: a },
+                    AgentResponse::ReadFileStreamDone { bytes_sent: b },
+                ) => assert_eq!(a, b),
+                _ => panic!("mismatched response round trip"),
+            }
+        }
+    }
+
+    #[test]
     fn guest_info_round_trip() {
         let req = AgentRequest::GuestInfo;
         let bytes = serde_json::to_vec(&req).unwrap();
@@ -884,7 +1001,9 @@ mod tests {
             }
             other => panic!("expected GuestInfo, got {other:?}"),
         }
-        assert_eq!(PROTOCOL_VERSION, 8);
+        assert_eq!(PROTOCOL_VERSION, 9);
+        assert_eq!(MIN_PROTOCOL_VERSION_FOR_FILE_STREAM, 9);
+        assert_eq!(FILE_STREAM_CHUNK_BYTES, 262_144);
         assert_eq!(MIN_PROTOCOL_VERSION_FOR_EXEC_STDIN, 8);
         assert_eq!(MIN_PROTOCOL_VERSION_FOR_EXEC_STREAM, 4);
     }

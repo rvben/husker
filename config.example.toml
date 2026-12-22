@@ -88,13 +88,17 @@
 # exporter pattern).
 # metrics_token = "replace-with-a-long-random-token"
 
-# Global max HTTP request body size accepted by the API (bytes).
+# Global max HTTP request body size accepted by the API (bytes). Uploads to
+# files/stream are exempt: they pass through in small pieces.
 # api_max_request_bytes = 2097152
 
-# Max bytes returned by files/read endpoint before request is rejected.
+# Max bytes one files/read answer may hold. The daemon keeps the whole answer in
+# memory, so this bounds memory per request, not the size of a file: files/stream
+# sends a file of any size in small pieces. 0 turns off reading files altogether.
 # api_max_file_read_bytes = 1048576
 
-# Max decoded bytes accepted by files/write endpoint.
+# Max decoded bytes one files/write request may hold; as above, a limit on memory
+# and not on file size. 0 turns off writing files altogether.
 # api_max_file_write_bytes = 1048576
 
 # Sliding-window limit for sensitive API routes per client per minute.

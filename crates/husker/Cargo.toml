@@ -47,6 +47,7 @@ uuid = { workspace = true }
 crossterm = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
+bytes = { workspace = true }
 flate2 = { workspace = true }
 hex = { workspace = true }
 sha2 = { workspace = true }

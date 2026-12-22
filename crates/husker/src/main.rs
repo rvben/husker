@@ -522,7 +522,7 @@ async fn write_guest_file(
     data: &[u8],
 ) -> anyhow::Result<()> {
     daemon
-        .write_file_bytes(name, path, data, None, None)
+        .write_file_bytes(name, path, bytes::Bytes::copy_from_slice(data), None, None)
         .await
         .with_context(|| format!("writing {path}"))?;
     Ok(())
@@ -1759,7 +1759,7 @@ async fn run(cli: Cli) -> Result<()> {
                     let client = target.daemon().clone();
 
                     let bytes = client
-                        .write_file_bytes(&name, &path, &data, mode, connect_timeout)
+                        .write_file_bytes(&name, &path, data.into(), mode, connect_timeout)
                         .await?;
                     print_output(
                         output,

@@ -28,11 +28,12 @@ use std::sync::OnceLock;
 use anyhow::Result;
 use husker_agent_proto::{
     AgentErrorCode, AgentRequest, AgentResponse, ErrorResponse, ExecRequest, ExecResponse,
-    ExecStreamData, ExecStreamExit, FrameReader, GuestInfoResponse, GuestPowerAction,
-    MAX_EXEC_STREAM_BYTES, OCI_CONFIG_PATH, OciRuntimeConfig, ProtocolError, ReadFileResponse,
-    ReconfigureNetworkRequest, ReconfigureNetworkResponse, ShellDataResponse, ShellExitResponse,
-    ShellStartRequest, WriteFileResponse, base64_decode, base64_encode, read_message,
-    write_message,
+    ExecStreamData, ExecStreamExit, FILE_STREAM_CHUNK_BYTES, FrameReader, GuestInfoResponse,
+    GuestPowerAction, MAX_EXEC_STREAM_BYTES, OCI_CONFIG_PATH, OciRuntimeConfig, ProtocolError,
+    ReadFileResponse, ReadFileStreamMeta, ReadFileStreamRequest, ReconfigureNetworkRequest,
+    ReconfigureNetworkResponse, ShellDataResponse, ShellExitResponse, ShellStartRequest,
+    WriteFileResponse, WriteFileStreamRequest, base64_decode, base64_encode, default_read_timeout,
+    read_message, write_message,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::warn;
@@ -188,6 +189,12 @@ where
                 // Shell takes over the connection — no more request/response loop
                 return handle_shell(&mut stream, req).await;
             }
+            AgentRequest::WriteFileStream(req) => {
+                return handle_write_file_stream(&mut stream, req).await;
+            }
+            AgentRequest::ReadFileStream(req) => {
+                return handle_read_file_stream(&mut stream, req).await;
+            }
             AgentRequest::Shutdown { power: requested } => {
                 // `prepare` flushes dirty pages via `sync(2)`; offload it so
                 // the single-threaded agent runtime can keep serving other
@@ -217,6 +224,259 @@ where
             }
         }
     }
+}
+
+/// Stream raw length-prefixed binary chunks into a single open guest file.
+///
+/// Uses a bounded channel to a dedicated `spawn_blocking` writer so vsock
+/// receives overlap with disk writes without blocking the agent's
+/// `current_thread` runtime, while keeping peak memory at ~1 MiB.
+async fn handle_write_file_stream<S>(stream: &mut S, req: WriteFileStreamRequest) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let WriteFileStreamRequest { path, mode } = req;
+
+    let opened = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| format!("write failed: {e}"))?;
+        // Before any data, so a private file is never readable by others while
+        // a long transfer is under way.
+        if let Some(mode) = mode {
+            file.set_permissions(std::fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("set mode on {path} failed: {e}"))?;
+        }
+        Ok(file)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("write failed: {e}")));
+    let mut file = match opened {
+        Ok(file) => file,
+        Err(message) => {
+            write_message(stream, &AgentResponse::Error(ErrorResponse::new(message))).await?;
+            return Ok(());
+        }
+    };
+
+    write_message(stream, &AgentResponse::WriteFileStreamReady).await?;
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let writer = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+        use std::io::Write;
+        let mut total = 0u64;
+        while let Some(chunk) = rx.blocking_recv() {
+            file.write_all(&chunk)?;
+            total += chunk.len() as u64;
+        }
+        Ok(total)
+    });
+
+    let chunk_timeout = default_read_timeout();
+    let mut read_err: Option<String> = None;
+    loop {
+        let len = match tokio::time::timeout(chunk_timeout, stream.read_u32()).await {
+            Ok(Ok(len)) => len as usize,
+            Ok(Err(e)) => {
+                drop(tx);
+                let _ = writer.await;
+                return Err(e.into());
+            }
+            Err(_) => {
+                read_err = Some(format!(
+                    "write stream timed out waiting for chunk after {}s",
+                    chunk_timeout.as_secs()
+                ));
+                break;
+            }
+        };
+        if len == 0 {
+            break;
+        }
+        if len > FILE_STREAM_CHUNK_BYTES {
+            read_err = Some(format!(
+                "write stream chunk {len} exceeds max {FILE_STREAM_CHUNK_BYTES}"
+            ));
+            break;
+        }
+        let mut buf = Vec::with_capacity(len);
+        let fill = tokio::time::timeout(chunk_timeout, async {
+            let mut limited = stream.take(len as u64);
+            while buf.len() < len {
+                let n = limited.read_buf(&mut buf).await?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated write stream chunk",
+                    ));
+                }
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+        match fill {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                drop(tx);
+                let _ = writer.await;
+                return Err(e.into());
+            }
+            Err(_) => {
+                read_err = Some(format!(
+                    "write stream chunk read timed out after {}s",
+                    chunk_timeout.as_secs()
+                ));
+                break;
+            }
+        }
+        if tx.send(buf).await.is_err() {
+            // Writer exited early with an error; surface it below.
+            break;
+        }
+    }
+
+    drop(tx);
+    let written = writer.await.map_err(std::io::Error::other).flatten();
+    let response = match (read_err, written) {
+        (Some(message), _) => AgentResponse::Error(ErrorResponse::new(message)),
+        (None, Ok(bytes_written)) => AgentResponse::WriteFile(WriteFileResponse { bytes_written }),
+        (None, Err(e)) => AgentResponse::Error(ErrorResponse::new(format!("write failed: {e}"))),
+    };
+    write_message(stream, &response).await?;
+    Ok(())
+}
+
+/// When a file was last modified, in nanoseconds since the epoch. `None` when
+/// the filesystem does not record it.
+fn modified_nanos(meta: &std::fs::Metadata) -> Option<u64> {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// Read `file` from its current position up to `total_size` and hand each chunk
+/// to `send`, framed as `[u32 BE len][bytes]`. `send` returns false when the
+/// receiver is gone.
+///
+/// The file must still have the size and modification time in `opened` once it
+/// has been read, so a copy is never assembled from two versions of it.
+fn read_framed_chunks(
+    mut file: std::fs::File,
+    opened: &ReadFileStreamMeta,
+    offset: u64,
+    mut send: impl FnMut(Vec<u8>) -> bool,
+) -> Result<(), String> {
+    use std::io::Read;
+
+    let failed = |e: std::io::Error| format!("read failed: {e}");
+    let mut remaining = opened.total_size.saturating_sub(offset);
+    while remaining > 0 {
+        let want = remaining.min(FILE_STREAM_CHUNK_BYTES as u64) as usize;
+        // The length prefix shares the buffer, so a chunk is one write.
+        let mut framed = vec![0u8; 4 + want];
+        let n = match file.read(&mut framed[4..]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(failed(e)),
+        };
+        framed[..4].copy_from_slice(&(n as u32).to_be_bytes());
+        framed.truncate(4 + n);
+        remaining -= n as u64;
+        if !send(framed) {
+            return Ok(());
+        }
+    }
+
+    let after = file.metadata().map_err(failed)?;
+    if remaining > 0
+        || after.len() != opened.total_size
+        || modified_nanos(&after) != opened.modified_nanos
+    {
+        return Err("read failed: the file changed while it was being streamed".into());
+    }
+    // Files such as those in /proc report a size of zero whatever they hold.
+    if opened.total_size == 0 && file.read(&mut [0u8; 1]).map_err(failed)? > 0 {
+        return Err(
+            "read failed: the file does not report its size, so it cannot be streamed".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Stream a guest file as raw length-prefixed binary chunks.
+///
+/// After the last chunk come a zero length and a trailer: `ReadFileStreamDone`,
+/// or the error that makes the bytes already sent unusable.
+async fn handle_read_file_stream<S>(stream: &mut S, req: ReadFileStreamRequest) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let ReadFileStreamRequest { path, offset } = req;
+
+    let opened = tokio::task::spawn_blocking(
+        move || -> std::io::Result<(std::fs::File, ReadFileStreamMeta)> {
+            use std::io::Seek;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)?;
+            let meta = file.metadata()?;
+            if offset > 0 {
+                file.seek(std::io::SeekFrom::Start(offset))?;
+            }
+            Ok((
+                file,
+                ReadFileStreamMeta {
+                    total_size: meta.len(),
+                    modified_nanos: modified_nanos(&meta),
+                },
+            ))
+        },
+    )
+    .await
+    .map_err(std::io::Error::other)
+    .flatten();
+    let (file, meta) = match opened {
+        Ok(opened) => opened,
+        Err(e) => {
+            let refusal = ErrorResponse::new(format!("read failed: {e}"));
+            write_message(stream, &AgentResponse::Error(refusal)).await?;
+            return Ok(());
+        }
+    };
+    write_message(stream, &AgentResponse::ReadFileStreamMeta(meta.clone())).await?;
+
+    // A bounded channel lets file reads overlap with sends while holding only a
+    // few chunks in memory.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let reader = tokio::task::spawn_blocking(move || {
+        read_framed_chunks(file, &meta, offset, |chunk| tx.blocking_send(chunk).is_ok())
+    });
+    let mut bytes_sent = 0u64;
+    while let Some(framed) = rx.recv().await {
+        // A receiver that stops taking data must not hold on to the thread that
+        // reads the file: returning drops the channel, which ends the reader.
+        tokio::time::timeout(default_read_timeout(), stream.write_all(&framed))
+            .await
+            .map_err(|_| anyhow::anyhow!("file stream receiver stopped taking data"))??;
+        bytes_sent += (framed.len() - 4) as u64;
+    }
+    let trailer = match reader.await {
+        Ok(Ok(())) => AgentResponse::ReadFileStreamDone { bytes_sent },
+        Ok(Err(message)) => AgentResponse::Error(ErrorResponse::new(message)),
+        Err(e) => AgentResponse::Error(ErrorResponse::new(format!("read failed: {e}"))),
+    };
+    stream.write_all(&0u32.to_be_bytes()).await?;
+    write_message(stream, &trailer).await?;
+    Ok(())
 }
 
 /// Wait until the host closes the connection or the stream errors, bounded by
@@ -1081,11 +1341,7 @@ async fn handle_request_with_sessions(
                 // describe the same file the bytes come from.
                 let meta = file.metadata().map_err(|e| format!("read failed: {e}"))?;
                 let total_size = meta.len();
-                let modified_nanos = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+                let modified_nanos = modified_nanos(&meta);
                 if offset > 0 {
                     file.seek(std::io::SeekFrom::Start(offset))
                         .map_err(|e| format!("read failed: seeking to {offset}: {e}"))?;
@@ -1207,6 +1463,8 @@ async fn handle_request_with_sessions(
         | AgentRequest::ShellStart(_)
         | AgentRequest::ShellData(_)
         | AgentRequest::ShellResize(_)
+        | AgentRequest::WriteFileStream(_)
+        | AgentRequest::ReadFileStream(_)
         | AgentRequest::Shutdown { .. } => AgentResponse::Error(ErrorResponse::new(
             "shell messages are not valid outside a shell session",
         )),
@@ -1750,5 +2008,225 @@ mod tests {
         };
         assert_eq!(error.code, Some(AgentErrorCode::InvalidSessionId));
         assert_eq!(error.message, "invalid session id");
+    }
+
+    #[tokio::test]
+    async fn write_and_read_file_stream_round_trip_multi_chunk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let file_path = temp.path().join("streamed.bin");
+        // > 2 chunks (2 * 256 KiB + tail) to prove multi-chunk streaming.
+        let payload: Vec<u8> = (0..(FILE_STREAM_CHUNK_BYTES * 2 + 1337))
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+
+        // Stream write.
+        let (mut host, agent_io) = tokio::io::duplex(64 * 1024);
+        let agent = tokio::spawn(async move { handle_connection(agent_io).await });
+        write_message(
+            &mut host,
+            &AgentRequest::WriteFileStream(WriteFileStreamRequest {
+                path: file_path.to_string_lossy().into_owned(),
+                mode: Some(0o640),
+            }),
+        )
+        .await
+        .unwrap();
+        let ready: AgentResponse = read_message(&mut host).await.unwrap().unwrap();
+        assert!(matches!(ready, AgentResponse::WriteFileStreamReady));
+
+        for chunk in payload.chunks(FILE_STREAM_CHUNK_BYTES) {
+            host.write_all(&(chunk.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            host.write_all(chunk).await.unwrap();
+        }
+        host.write_all(&0u32.to_be_bytes()).await.unwrap();
+        host.flush().await.unwrap();
+
+        let ack: AgentResponse = read_message(&mut host).await.unwrap().unwrap();
+        match ack {
+            AgentResponse::WriteFile(r) => assert_eq!(r.bytes_written, payload.len() as u64),
+            other => panic!("expected WriteFile ack, got {other:?}"),
+        }
+        drop(host);
+        agent.await.unwrap().unwrap();
+
+        assert_eq!(std::fs::read(&file_path).unwrap(), payload);
+        let mode = std::fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+
+        // Stream read back from offset 500.
+        let offset = 500usize;
+        let (mut host, agent_io) = tokio::io::duplex(64 * 1024);
+        let agent = tokio::spawn(async move { handle_connection(agent_io).await });
+        write_message(
+            &mut host,
+            &AgentRequest::ReadFileStream(ReadFileStreamRequest {
+                path: file_path.to_string_lossy().into_owned(),
+                offset: offset as u64,
+            }),
+        )
+        .await
+        .unwrap();
+        let meta: AgentResponse = read_message(&mut host).await.unwrap().unwrap();
+        match meta {
+            AgentResponse::ReadFileStreamMeta(m) => {
+                assert_eq!(m.total_size, payload.len() as u64);
+                assert!(m.modified_nanos.is_some());
+            }
+            other => panic!("expected ReadFileStreamMeta, got {other:?}"),
+        }
+        let mut received = Vec::new();
+        loop {
+            let len = host.read_u32().await.unwrap() as usize;
+            if len == 0 {
+                break;
+            }
+            assert!(len <= FILE_STREAM_CHUNK_BYTES);
+            let mut chunk = vec![0u8; len];
+            host.read_exact(&mut chunk).await.unwrap();
+            received.extend_from_slice(&chunk);
+        }
+        let done: AgentResponse = read_message(&mut host).await.unwrap().unwrap();
+        match done {
+            AgentResponse::ReadFileStreamDone { bytes_sent } => {
+                assert_eq!(bytes_sent, (payload.len() - offset) as u64);
+            }
+            other => panic!("expected ReadFileStreamDone, got {other:?}"),
+        }
+        assert_eq!(received, payload[offset..]);
+        drop(host);
+        agent.await.unwrap().unwrap();
+    }
+
+    /// Stream `path` from a real agent connection and return its trailer.
+    async fn stream_trailer(path: &std::path::Path) -> (Vec<u8>, AgentResponse) {
+        let (mut host, agent_io) = tokio::io::duplex(4096);
+        let agent = tokio::spawn(async move { handle_connection(agent_io).await });
+        let request = AgentRequest::ReadFileStream(ReadFileStreamRequest {
+            path: path.to_string_lossy().into_owned(),
+            offset: 0,
+        });
+        write_message(&mut host, &request).await.unwrap();
+        let meta: AgentResponse = read_message(&mut host).await.unwrap().unwrap();
+        assert!(matches!(meta, AgentResponse::ReadFileStreamMeta(_)));
+        // The channel and pipe hold less than the file, so the agent is still
+        // reading while the first chunk is taken off the wire.
+        let mut received = Vec::new();
+        loop {
+            let len = host.read_u32().await.unwrap() as usize;
+            if len == 0 {
+                break;
+            }
+            if received.is_empty() {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .unwrap()
+                    .set_len(1)
+                    .unwrap();
+            }
+            let mut chunk = vec![0u8; len];
+            host.read_exact(&mut chunk).await.unwrap();
+            received.extend_from_slice(&chunk);
+        }
+        let trailer = read_message(&mut host).await.unwrap().unwrap();
+        drop(host);
+        agent.await.unwrap().unwrap();
+        (received, trailer)
+    }
+
+    #[tokio::test]
+    async fn a_private_upload_is_private_before_its_first_byte() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("secret");
+        let (mut host, agent_io) = tokio::io::duplex(4096);
+        let agent = tokio::spawn(async move { handle_connection(agent_io).await });
+        let request = AgentRequest::WriteFileStream(WriteFileStreamRequest {
+            path: path.to_string_lossy().into_owned(),
+            mode: Some(0o600),
+        });
+        write_message(&mut host, &request).await.unwrap();
+        let ready: AgentResponse = read_message(&mut host).await.unwrap().unwrap();
+        assert!(matches!(ready, AgentResponse::WriteFileStreamReady));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        drop(host);
+        assert!(
+            agent.await.unwrap().is_err(),
+            "a cut-off upload is not a success"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_that_changes_while_streamed_ends_in_an_error_not_a_clean_eof() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("shrinking.bin");
+        std::fs::write(&path, vec![7u8; FILE_STREAM_CHUNK_BYTES * 12]).unwrap();
+        let (received, trailer) = stream_trailer(&path).await;
+        assert!(received.len() < FILE_STREAM_CHUNK_BYTES * 12);
+        assert!(
+            matches!(&trailer, AgentResponse::Error(e) if e.message.contains("changed while")),
+            "{trailer:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_file_that_does_not_report_its_size_is_refused_not_streamed_as_empty() {
+        let (received, trailer) = stream_trailer(std::path::Path::new("/proc/cpuinfo")).await;
+        assert!(received.is_empty());
+        assert!(
+            matches!(&trailer, AgentResponse::Error(e) if e.message.contains("does not report")),
+            "{trailer:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_file_streams_as_a_clean_empty_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("empty");
+        std::fs::write(&path, b"").unwrap();
+        let (received, trailer) = stream_trailer(&path).await;
+        assert!(received.is_empty());
+        assert!(matches!(
+            trailer,
+            AgentResponse::ReadFileStreamDone { bytes_sent: 0 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_download_nobody_takes_ends() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("big.bin");
+        std::fs::write(&path, vec![7u8; FILE_STREAM_CHUNK_BYTES * 8]).unwrap();
+        let (mut host, agent_io) = tokio::io::duplex(1024);
+        let agent = tokio::spawn(async move { handle_connection(agent_io).await });
+        write_message(
+            &mut host,
+            &AgentRequest::ReadFileStream(ReadFileStreamRequest {
+                path: path.to_string_lossy().into_owned(),
+                offset: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let _meta: AgentResponse = read_message(&mut host).await.unwrap().unwrap();
+        // The clock is moved by hand because it does not run ahead by itself
+        // while a blocking thread, here the one reading the file, is busy.
+        tokio::time::pause();
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !agent.is_finished() {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the agent still waits for its receiver"
+            );
+            tokio::time::advance(default_read_timeout()).await;
+        }
+        let error = agent.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("stopped taking data"), "{error}");
     }
 }

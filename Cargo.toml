@@ -79,6 +79,7 @@ crossterm = "0.29"
 # WebSocket
 tokio-tungstenite = "0.30"
 futures-util = "0.3"
+bytes = "1"
 
 # Hyper for Unix socket HTTP
 hyper = { version = "1", features = ["client", "http1"] }

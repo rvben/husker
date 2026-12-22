@@ -67,6 +67,11 @@
   - `api_max_request_bytes`
   - `api_max_file_read_bytes`
   - `api_max_file_write_bytes`
+- These bound the memory one request takes, not the size of a file. A client can
+  move a larger file with several requests, or with one `files/stream` request,
+  which passes it through in small pieces. Setting a file limit to `0` turns off
+  that direction on every route. To limit how much a guest can store, give it a
+  smaller disk.
 
 ## 6. Host posture
 

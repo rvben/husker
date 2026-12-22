@@ -53,6 +53,12 @@ pub(crate) fn is_rate_limited_route(method: &Method, path: &str) -> Option<&'sta
     if *method == Method::POST && path.ends_with("/files/write") {
         return Some("file_write");
     }
+    if *method == Method::GET && path.ends_with("/files/stream") {
+        return Some("file_read");
+    }
+    if *method == Method::PUT && path.ends_with("/files/stream") {
+        return Some("file_write");
+    }
     if *method == Method::GET && path.ends_with("/shell") {
         return Some("shell");
     }
@@ -285,6 +291,12 @@ pub fn router_with_auth<B: VmmBackend + 'static>(
         .route("/v1/vms/{name}/exec/stream", get(exec_ws::<B>))
         .route("/v1/vms/{name}/files/read", post(read_file_handler::<B>))
         .route("/v1/vms/{name}/files/write", post(write_file_handler::<B>))
+        .route(
+            "/v1/vms/{name}/files/stream",
+            get(read_file_stream_handler::<B>)
+                .put(write_file_stream_handler::<B>)
+                .layer(DefaultBodyLimit::disable()),
+        )
         .route("/v1/vms/{name}/shell", get(shell_ws::<B>))
         .route("/v1/vms/{name}/logs", get(get_logs::<B>))
         .route("/v1/vms/{name}/ready", get(get_ready::<B>))
@@ -334,6 +346,7 @@ pub fn router_with_auth<B: VmmBackend + 'static>(
             rate_limit,
             rate_limit_middleware,
         ))
+        .layer(axum::middleware::from_fn(finish_refused_upload))
         .layer(axum::middleware::from_fn(trace_request))
         .with_state(AppState {
             core,
@@ -512,6 +525,42 @@ async fn trace_request(
         status = response.status().as_u16(),
         elapsed_ms = start.elapsed().as_millis() as u64,
     );
+    response
+}
+
+/// Keep taking the body of a streamed upload that was refused before its end.
+///
+/// Closing a connection with unread data on it resets it, and a client that is
+/// still sending may then never see the answer that says why. The rest is
+/// discarded while the answer is on its way, for a limited time.
+async fn finish_refused_upload(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use futures_util::StreamExt as _;
+
+    if req.method() != Method::PUT || !req.uri().path().ends_with("/files/stream") {
+        return next.run(req).await;
+    }
+    let (parts, body) = req.into_parts();
+    let body = Arc::new(tokio::sync::Mutex::new(body.into_data_stream()));
+    let shared = Arc::clone(&body);
+    let forwarded = axum::body::Body::from_stream(async_stream::stream! {
+        while let Some(chunk) = shared.lock().await.next().await {
+            yield chunk;
+        }
+    });
+    let response = next
+        .run(axum::extract::Request::from_parts(parts, forwarded))
+        .await;
+    if !response.status().is_success() {
+        tokio::spawn(async move {
+            let mut body = body.lock().await;
+            let limit = husker_agent_proto::default_read_timeout();
+            let rest = async { while let Some(Ok(_)) = body.next().await {} };
+            let _ = tokio::time::timeout(limit, rest).await;
+        });
+    }
     response
 }
 

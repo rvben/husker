@@ -377,7 +377,13 @@ async fn execute_created_job(
                 eprintln!("[job] {}", archive.summary());
             }
             daemon
-                .write_file_bytes(name, SYNC_ARCHIVE_GUEST_PATH, &archive.bytes, None, None)
+                .write_file_bytes(
+                    name,
+                    SYNC_ARCHIVE_GUEST_PATH,
+                    archive.bytes.into(),
+                    None,
+                    None,
+                )
                 .await?;
             // --write-back returns the synced files as the command left them
             // (modifications only; new build artifacts are never pulled back).

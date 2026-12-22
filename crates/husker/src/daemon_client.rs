@@ -240,6 +240,13 @@ fn route_is_missing(status: reqwest::StatusCode, failure: &ApiFailure) -> bool {
         )
 }
 
+/// Whether a refused file stream means the daemon or the guest agent predates
+/// streaming, so the same transfer is to go over the chunked routes.
+fn stream_is_unsupported(status: reqwest::StatusCode, failure: &ApiFailure) -> bool {
+    route_is_missing(status, failure)
+        || failure.daemon_kind.as_deref() == Some("file_stream_unsupported")
+}
+
 /// Classify a refused WebSocket handshake.
 ///
 /// A daemon that predates a route answers 404 with an empty body or the
@@ -323,6 +330,20 @@ impl std::ops::Deref for DecodedReadFile {
     fn deref(&self) -> &Self::Target {
         &self.body
     }
+}
+
+/// Result of reading the rest of a guest file as one binary stream.
+#[derive(Debug)]
+pub(crate) enum FileStreamReadOutcome {
+    /// The buffer now holds the whole file.
+    Complete,
+    /// The file is not the one the transfer started with; its size and
+    /// modification time now.
+    Changed((u64, Option<u64>)),
+    /// Daemon predates `/files/stream` or guest predates protocol v9; fall back
+    /// to ranged JSON reads.
+    Unsupported,
+    Failed(ApiFailure),
 }
 
 /// A guest-file read either carries a contract-checked slice or the daemon's
@@ -698,6 +719,164 @@ impl DaemonClient {
         Ok(FileReadOutcome::Read(DecodedReadFile { body, bytes }))
     }
 
+    fn file_stream_path(name: &str, params: &[(&str, String)]) -> String {
+        let mut url = reqwest::Url::parse(&format!("http://localhost/v1/vms/{name}/files/stream"))
+            .expect("static base url");
+        {
+            let mut pairs = url.query_pairs_mut();
+            for (k, v) in params {
+                pairs.append_pair(k, v);
+            }
+        }
+        match url.query() {
+            Some(q) => format!("{}?{q}", url.path()),
+            None => url.path().to_string(),
+        }
+    }
+
+    /// Fetch what `buf` does not hold yet of a guest file, over
+    /// `GET /v1/vms/{name}/files/stream`, and append it.
+    ///
+    /// `expected` is the size and modification time of the file the bytes in
+    /// `buf` came from. A stream of any other file is `Changed`, before a byte
+    /// of it is read.
+    pub(crate) async fn read_file_stream(
+        &self,
+        name: &str,
+        path: &str,
+        buf: &mut Vec<u8>,
+        expected: (u64, Option<u64>),
+        connect_timeout_secs: Option<u64>,
+    ) -> Result<FileStreamReadOutcome> {
+        let subject = format!("VM '{name}'");
+        let mut query = vec![
+            ("path", path.to_string()),
+            ("offset", buf.len().to_string()),
+        ];
+        if let Some(secs) = connect_timeout_secs {
+            query.push(("connect_timeout_secs", secs.to_string()));
+        }
+        let route = Self::file_stream_path(name, &query);
+        let mut response = self.send(self.get(route)).await?;
+        let status = response.status();
+        if !status.is_success() {
+            let failure = self.error(response, &subject).await;
+            if stream_is_unsupported(status, &failure) {
+                return Ok(FileStreamReadOutcome::Unsupported);
+            }
+            return Ok(FileStreamReadOutcome::Failed(failure));
+        }
+
+        let header = |name: &str| -> Option<u64> {
+            response.headers().get(name)?.to_str().ok()?.parse().ok()
+        };
+        let total = header("x-husker-total-size")
+            .ok_or_else(|| anyhow::anyhow!("{subject} streamed {path} without its size"))?;
+        let found = (total, header("x-husker-modified-nanos"));
+        if found != expected {
+            return Ok(FileStreamReadOutcome::Changed(found));
+        }
+
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
+            anyhow::anyhow!(
+                "reading {path} from {subject} stopped after {} of {total} bytes: {e}. The file \
+                 may have changed during the transfer; the daemon log has the reason",
+                buf.len()
+            )
+        })? {
+            anyhow::ensure!(
+                (buf.len() + chunk.len()) as u64 <= total,
+                "{subject} streamed more of {path} than its {total} bytes"
+            );
+            buf.extend_from_slice(&chunk);
+        }
+        anyhow::ensure!(
+            buf.len() as u64 == total,
+            "{subject} streamed {path} up to {} of its {total} bytes",
+            buf.len()
+        );
+        Ok(FileStreamReadOutcome::Complete)
+    }
+
+    /// Upload `data` over `PUT /v1/vms/{name}/files/stream`. `None` means the
+    /// daemon or guest cannot stream and the chunked route is to be used.
+    ///
+    /// An empty request goes first. It creates or empties the file and shows
+    /// whether streaming works. A refusal of the data itself could be lost, as
+    /// a daemon that does not read a body may close the connection on it, and
+    /// sending the file again then risks two writers in the guest at once.
+    async fn try_write_file_stream(
+        &self,
+        name: &str,
+        path: &str,
+        data: bytes::Bytes,
+        mode: Option<u32>,
+        connect_timeout_secs: Option<u64>,
+    ) -> Result<Option<u64>> {
+        let expected = data.len() as u64;
+        if self
+            .put_file_stream(name, path, bytes::Bytes::new(), mode, connect_timeout_secs)
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let written = self
+            .put_file_stream(name, path, data, mode, connect_timeout_secs)
+            .await
+            .and_then(|written| {
+                written.ok_or_else(|| anyhow::anyhow!("streaming stopped being supported"))
+            })
+            .and_then(|written| {
+                anyhow::ensure!(
+                    written == expected,
+                    "{written} of {expected} bytes were written"
+                );
+                Ok(written)
+            })
+            .with_context(|| {
+                format!("writing {path} to VM '{name}' failed; the file there may be incomplete")
+            })?;
+        Ok(Some(written))
+    }
+
+    /// Send one `PUT /v1/vms/{name}/files/stream` and return the number of bytes
+    /// the guest reports, or `None` if the daemon or guest predates streaming.
+    async fn put_file_stream(
+        &self,
+        name: &str,
+        path: &str,
+        data: bytes::Bytes,
+        mode: Option<u32>,
+        connect_timeout_secs: Option<u64>,
+    ) -> Result<Option<u64>> {
+        let subject = format!("VM '{name}'");
+        let mut query = vec![("path", path.to_string())];
+        if let Some(mode) = mode {
+            query.push(("mode", mode.to_string()));
+        }
+        if let Some(secs) = connect_timeout_secs {
+            query.push(("connect_timeout_secs", secs.to_string()));
+        }
+        let response = self
+            .send(
+                self.put(Self::file_stream_path(name, &query))
+                    .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                    .body(data),
+            )
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            let failure = self.error(response, &subject).await;
+            if stream_is_unsupported(status, &failure) {
+                return Ok(None);
+            }
+            return Err(failure.into());
+        }
+        let body: WriteFileResponse = self.decode_json(response, &subject).await?;
+        Ok(Some(body.bytes_written))
+    }
+
     /// Fetch the readiness state without allowing a missing `ready` field to
     /// become a false value.
     pub(crate) async fn ready(&self, name: &str) -> Result<ReadyResponse> {
@@ -763,17 +942,26 @@ impl DaemonClient {
         &self,
         name: &str,
         path: &str,
-        data: &[u8],
+        data: bytes::Bytes,
         mode: Option<u32>,
         connect_timeout_secs: Option<u64>,
     ) -> Result<u64> {
+        // A file that fits one request gains nothing from a stream.
+        if data.len() > FILE_WRITE_CHUNK_BYTES
+            && let Some(written) = self
+                .try_write_file_stream(name, path, data.clone(), mode, connect_timeout_secs)
+                .await?
+        {
+            return Ok(written);
+        }
+
         if data.len() <= FILE_WRITE_CHUNK_BYTES {
             return Ok(self
                 .write_file_expecting(
                     name,
                     &WriteFileRequest {
                         path: path.to_string(),
-                        data: husker_agent_proto::base64_encode(data),
+                        data: husker_agent_proto::base64_encode(&data),
                         mode,
                         append: false,
                         connect_timeout_secs,
@@ -2016,7 +2204,13 @@ mod tests {
         let client = DaemonClient::new(base_url, None);
 
         let bytes = client
-            .write_file_bytes("demo", "/tmp/hosts", b"hello", Some(0o644), Some(5))
+            .write_file_bytes(
+                "demo",
+                "/tmp/hosts",
+                bytes::Bytes::from_static(b"hello"),
+                Some(0o644),
+                Some(5),
+            )
             .await
             .unwrap();
 
@@ -2066,7 +2260,13 @@ mod tests {
         let data = vec![0x5a; FILE_WRITE_CHUNK_BYTES + 17];
 
         let bytes = client
-            .write_file_bytes("demo", "/tmp/archive.tar.gz", &data, Some(0o600), Some(9))
+            .write_file_bytes(
+                "demo",
+                "/tmp/archive.tar.gz",
+                data.clone().into(),
+                Some(0o600),
+                Some(9),
+            )
             .await
             .unwrap();
 
@@ -2116,7 +2316,13 @@ mod tests {
         let data = vec![0; FILE_WRITE_CHUNK_BYTES + 1];
 
         let error = client
-            .write_file_bytes("demo", "/tmp/archive.tar.gz", &data, None, None)
+            .write_file_bytes(
+                "demo",
+                "/tmp/archive.tar.gz",
+                data.clone().into(),
+                None,
+                None,
+            )
             .await
             .unwrap_err();
 
