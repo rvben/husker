@@ -498,9 +498,9 @@ impl FirecrackerBackend {
         }
     }
 
-    /// Run the binary at `path` instead of the configured one from the moment it
-    /// exists. For a host that has no Firecracker yet: a client can install one
-    /// while the daemon runs.
+    /// Run the binary at `path` instead of the configured one from the moment
+    /// this process may run it. For a host that has no Firecracker yet: a client
+    /// can install one while the daemon runs.
     pub fn with_fallback_binary(mut self, path: PathBuf) -> Self {
         self.fallback_bin = Some(path);
         self
@@ -510,7 +510,7 @@ impl FirecrackerBackend {
     fn binary(&self) -> &Path {
         self.fallback_bin
             .as_deref()
-            .filter(|path| path.is_file())
+            .filter(|path| crate::is_executable_file(path))
             .unwrap_or(&self.firecracker_bin)
     }
 
@@ -2111,6 +2111,29 @@ mod tests {
             .assert_firecracker_supports_fork(Uuid::new_v4())
             .await
             .unwrap();
+        assert_eq!(backend.binary(), installed);
+    }
+
+    /// A copy that cannot run, such as one on a `noexec` filesystem, must not
+    /// hide a working Firecracker on PATH.
+    #[cfg(unix)]
+    #[test]
+    fn an_installed_binary_that_cannot_run_is_not_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("firecracker");
+        std::fs::write(&installed, "").unwrap();
+        let backend = FirecrackerBackend::new(
+            "firecracker",
+            dir.path(),
+            std::sync::Arc::new(crate::cgroup::CgroupSupervisor::disabled()),
+        )
+        .with_fallback_binary(installed.clone());
+
+        std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(backend.binary(), Path::new("firecracker"));
+
+        std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(backend.binary(), installed);
     }
 

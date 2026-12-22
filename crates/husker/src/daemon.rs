@@ -143,7 +143,7 @@ fn installed_firecracker(config: &Config) -> std::path::PathBuf {
 pub(crate) fn resolve_firecracker(config: &Config) -> Option<std::path::PathBuf> {
     find_in_path(&config.firecracker_bin).or_else(|| {
         let installed = installed_firecracker(config);
-        (is_bare_name(&config.firecracker_bin) && is_executable_file(&installed))
+        (is_bare_name(&config.firecracker_bin) && husker_vmm::is_executable_file(&installed))
             .then_some(installed)
     })
 }
@@ -342,12 +342,12 @@ mod auto_install_tests {
 #[cfg(any(all(feature = "linux-net", target_os = "linux"), target_os = "macos"))]
 pub(crate) fn find_in_path(name: &Path) -> Option<std::path::PathBuf> {
     if !is_bare_name(name) {
-        return is_executable_file(name).then(|| name.to_path_buf());
+        return husker_vmm::is_executable_file(name).then(|| name.to_path_buf());
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(name);
-        if is_executable_file(&candidate) {
+        if husker_vmm::is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -361,32 +361,13 @@ fn is_bare_name(name: &Path) -> bool {
     name.components().count() == 1 && !name.is_absolute()
 }
 
-/// Whether `path` is a file this process may run. Running a bare name skips
-/// PATH entries it has no execute permission for, so a lookup must too.
-#[cfg(any(all(feature = "linux-net", target_os = "linux"), target_os = "macos"))]
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
-    let allowed = unsafe {
-        libc::faccessat(
-            libc::AT_FDCWD,
-            c_path.as_ptr(),
-            libc::X_OK,
-            libc::AT_EACCESS,
-        )
-    } == 0;
-    allowed && path.is_file()
-}
-
 #[cfg(all(
     test,
     any(all(feature = "linux-net", target_os = "linux"), target_os = "macos")
 ))]
 mod program_lookup_tests {
-    use super::{find_in_path, is_bare_name, is_executable_file};
+    use super::{find_in_path, is_bare_name};
+    use husker_vmm::is_executable_file;
     use std::path::Path;
 
     /// A child shell writes the script: a file this process held open for
