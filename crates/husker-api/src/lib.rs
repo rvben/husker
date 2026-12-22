@@ -440,6 +440,8 @@ pub(crate) struct ApiDoc;
 )]
 pub(crate) struct PortForwardApiDoc;
 
+/// The process-wide counters. Uptime counts from the first call, so every router
+/// constructor makes one before the router can serve a request.
 pub(crate) fn metrics() -> &'static ApiMetrics {
     API_METRICS.get_or_init(ApiMetrics::new)
 }

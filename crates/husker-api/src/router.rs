@@ -134,6 +134,7 @@ pub fn router_with_auth<B: VmmBackend + 'static>(
     policy: ApiPolicy,
     auth_token: Option<BearerToken>,
 ) -> Router {
+    metrics();
     let max_request_bytes = policy.max_request_bytes;
     let rate_limit = Arc::new(SensitiveRateLimit::new(
         policy.sensitive_rate_limit_per_minute,
@@ -414,6 +415,7 @@ pub fn metrics_router<B: VmmBackend + 'static>(
     core: Arc<HuskerCore<B>>,
     token: Option<BearerToken>,
 ) -> Router {
+    metrics();
     let router = Router::new()
         .route("/v1/metrics", get(metrics_handler::<B>))
         .fallback(crate::extract::route_not_found)
