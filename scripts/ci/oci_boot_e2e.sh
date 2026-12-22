@@ -82,8 +82,11 @@ log "building daemon (re-embeds the agent)"
 HUSKER_EMBED_AGENT_BIN="${AGENT}" cargo build --quiet --package husker
 H="${TARGET_DIR}/debug/husker"
 [[ -x "${H}" ]] || { echo "expected ${H} after build" >&2; exit 1; }
-"${H}" --output json capabilities | grep -Eq '"embedded_agent"[[:space:]]*:[[:space:]]*true' || {
-  echo "${H} does not report an embedded guest agent" >&2
+# Captured first: `grep -q` leaves at its first match, and under pipefail a writer
+# that is still printing then fails the pipeline with SIGPIPE.
+CAPABILITIES="$("${H}" --output json capabilities)"
+grep -Eq '"embedded_agent"[[:space:]]*:[[:space:]]*true' <<<"${CAPABILITIES}" || {
+  echo "${H} does not report an embedded guest agent: ${CAPABILITIES}" >&2
   exit 1
 }
 
@@ -133,8 +136,8 @@ fi
 #    mounted means the agent ran as the init supervisor (not plain agent mode).
 log "asserting supervisor mode and guest contract"
 OUT="$(C exec "${VM}" -- sh -c 'test -r /proc/cmdline && echo PROC_OK; ip -4 route 2>/dev/null | grep -q "^default" && echo ROUTE_OK; echo "ALPINE $(cat /etc/alpine-release 2>/dev/null)"')"
-echo "${OUT}" | grep -q PROC_OK  || { echo "/proc not mounted: agent did not run as the init supervisor" >&2; C logs "${VM}" --source serial -n 200 >&2 || true; exit 1; }
-echo "${OUT}" | grep -q ROUTE_OK || { echo "no default route in the guest" >&2; exit 1; }
+grep -q PROC_OK <<<"${OUT}"  || { echo "/proc not mounted: agent did not run as the init supervisor" >&2; C logs "${VM}" --source serial -n 200 >&2 || true; exit 1; }
+grep -q ROUTE_OK <<<"${OUT}" || { echo "no default route in the guest" >&2; exit 1; }
 log "guest: ${OUT//$'\n'/ }"
 
 # 7. Agent-child crash recovery: kill the agent child (the exec shell's parent),

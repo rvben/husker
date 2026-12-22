@@ -413,7 +413,9 @@ cutover_artifact() {
     [[ -x "$INSTALL_PATH" ]] || fail "installed daemon not found: $INSTALL_PATH"
     [[ -f "$STATE_DB" ]] || fail "state database not found: $STATE_DB"
     systemctl is-active --quiet "$SERVICE" || fail "$SERVICE is not active before deployment"
-    systemctl show "$SERVICE" -p ExecStart --value | grep -Fq "$INSTALL_PATH" ||
+    local exec_start
+    exec_start="$(systemctl show "$SERVICE" -p ExecStart --value)"
+    grep -Fq "$INSTALL_PATH" <<<"$exec_start" ||
         fail "$SERVICE does not execute $INSTALL_PATH"
     curl --fail --silent --show-error "$HEALTH_URL" >/dev/null ||
         fail "pre-deploy health check failed: $HEALTH_URL"

@@ -83,8 +83,11 @@ log "building daemon (re-embeds the agent)"
 HUSKER_EMBED_AGENT_BIN="${AGENT}" cargo build --quiet --package husker
 H="${TARGET_DIR}/debug/husker"
 [[ -x "${H}" ]] || { echo "expected ${H} after build" >&2; exit 1; }
-"${H}" --output json capabilities | grep -Eq '"embedded_agent"[[:space:]]*:[[:space:]]*true' || {
-  echo "${H} does not report an embedded guest agent" >&2
+# Captured first: `grep -q` leaves at its first match, and under pipefail a writer
+# that is still printing then fails the pipeline with SIGPIPE.
+CAPABILITIES="$("${H}" --output json capabilities)"
+grep -Eq '"embedded_agent"[[:space:]]*:[[:space:]]*true' <<<"${CAPABILITIES}" || {
+  echo "${H} does not report an embedded guest agent: ${CAPABILITIES}" >&2
   exit 1
 }
 
