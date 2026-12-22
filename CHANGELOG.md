@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.8](https://github.com/rvben/husker/compare/v0.5.7...v0.5.8) - 2026-12-22
+
+### Added
+
+- stream guest files in one connection ([aca92e2](https://github.com/rvben/husker/commit/aca92e2971ce627ec45e878a5e084f2f8b4efbd8))
+
+### Fixed
+
+- **cli**: copy guest files that report no size in full ([8f4efc1](https://github.com/rvben/husker/commit/8f4efc1f6774f5d01b1208131b676f660826be38))
+- **api**: count daemon uptime from startup ([860d0e7](https://github.com/rvben/husker/commit/860d0e79d00114d7c6742d755fdc50ef84481e68))
+
 ## [0.5.7](https://github.com/rvben/husker/compare/v0.5.6...v0.5.7) - 2026-12-22
 
 ### Upgrade notes
