@@ -425,6 +425,13 @@ impl VmmBackend for AppleVzWorkerBackend {
                     entry.info.lock().await.state = VmState::Failed;
                 }
             }
+            // A worker that exited took its guest along; one that is merely
+            // slow to answer says nothing about it.
+            Err(_) if entry.owner.has_exited().await => {
+                let mut info = entry.info.lock().await;
+                info.state = VmState::Stopped;
+                info.pid = None;
+            }
             Err(_) => entry.info.lock().await.state = VmState::Failed,
         }
         // One-second observation keeps the core's 15s cleanup pass able to
@@ -697,6 +704,28 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(entry.owner.death_confirmed().await);
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_exited_reports_its_guest_stopped() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let backend = backend(dir.path());
+        let (id, entry) = tracked(&backend).await;
+        entry.owner.install_sleeper_fixture().await;
+        let pid = entry.owner.pid().await.unwrap();
+        entry.info.lock().await.pid = Some(pid);
+        // SAFETY: `pid` is the child this test spawned and has not reaped.
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+
+        let mut info = backend.vm_info(id).await.unwrap();
+        for _ in 0..5 {
+            if info.state == VmState::Stopped {
+                break;
+            }
+            info = backend.vm_info(id).await.unwrap();
+        }
+        assert_eq!(info.state, VmState::Stopped);
+        assert_eq!(info.pid, None);
     }
 
     #[tokio::test]

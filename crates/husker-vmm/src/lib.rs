@@ -521,7 +521,9 @@ pub enum VmState {
     Creating,
     Running,
     Paused,
+    /// The guest has ended.
     Stopped,
+    /// The backend cannot vouch for the VM, whose process may still exist.
     Failed,
 }
 

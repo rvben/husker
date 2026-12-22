@@ -1265,8 +1265,11 @@ impl VmmBackend for FirecrackerBackend {
                     // still be alive), so do NOT reap the cgroup here. remove()
                     // SIGKILLs any pids in the cgroup, which could kill a live
                     // VMM. destroy_vm and the startup orphan sweep reclaim it.
-                    instance.info.state = VmState::Failed;
-                    instance.info.pid = None;
+                    // The answer is not stored, so the next call asks again.
+                    let mut unsure = instance.info.clone();
+                    unsure.state = VmState::Failed;
+                    unsure.pid = None;
+                    return Ok(unsure);
                 }
             }
         }
@@ -2826,6 +2829,32 @@ mod tests {
         };
         backend.instances.lock().await.insert(id, instance);
         id
+    }
+
+    /// A child whose exit status another reader took, so asking for it fails.
+    fn exited_and_reaped_elsewhere() -> tokio::process::Child {
+        let process = tokio::process::Command::new("true").spawn().unwrap();
+        let pid = process.id().unwrap() as libc::pid_t;
+        // SAFETY: `pid` is a child of this process that nothing has reaped, and
+        // a null status pointer asks for no status.
+        assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
+        process
+    }
+
+    /// A failed look at the process is reported but not remembered: the next
+    /// call may well get an answer.
+    #[tokio::test]
+    async fn a_process_that_cannot_be_checked_is_not_remembered_as_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = test_backend("firecracker", dir.path());
+        let process = exited_and_reaped_elsewhere();
+        let id = register_running_process(&backend, dir.path(), process).await;
+
+        assert_eq!(backend.vm_info(id).await.unwrap().state, VmState::Failed);
+        assert_eq!(
+            backend.instances.lock().await[&id].info.state,
+            VmState::Running
+        );
     }
 
     async fn process_has_exited(backend: &FirecrackerBackend, id: Uuid) -> bool {

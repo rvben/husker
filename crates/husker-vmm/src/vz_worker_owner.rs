@@ -273,6 +273,17 @@ impl WorkerOwner {
         self.process.lock().await.death_confirmed
     }
 
+    /// Whether the worker process is known to have exited. The VM ends with the
+    /// process that hosts it, but this is not a destruction receipt.
+    pub async fn has_exited(&self) -> bool {
+        let mut state = self.process.lock().await;
+        state.death_confirmed
+            || state
+                .child
+                .as_mut()
+                .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+    }
+
     /// Closing the pipe requests worker exit; it is deliberately not a receipt.
     pub async fn request_parent_exit(&self) {
         self.process.lock().await.keepalive.take();
