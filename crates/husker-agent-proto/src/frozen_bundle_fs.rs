@@ -6,6 +6,7 @@ use std::fs::{File, Metadata};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{
     BundleError, BundleFile, CollectedArtifact, FrozenBundle, MAX_ARTIFACT_BYTES, MAX_BUNDLE_BYTES,
@@ -72,11 +73,65 @@ impl Stamp {
     }
 }
 
+/// Longer than one kernel timestamp tick (at most 10 ms, at `HZ=100`). Linux
+/// stamps files from a clock that only advances once per tick, so two changes
+/// within one tick carry the same timestamps.
+const TIMESTAMP_TICK: Duration = Duration::from_millis(20);
+
+/// Longer than the coarsest timestamps of a filesystem that stores whole
+/// seconds only.
+const WHOLE_SECOND_TICK: Duration = Duration::from_secs(2);
+
+/// How long to wait at `now` until any further change of a file last changed
+/// at `ctime` is certain to carry a different ctime. A ctime ahead of the clock
+/// needs no wait: a change made now is stamped with the earlier current time.
+fn time_until_settled(ctime: Duration, now: Duration) -> Duration {
+    let tick = if ctime.subsec_nanos() == 0 {
+        WHOLE_SECOND_TICK
+    } else {
+        TIMESTAMP_TICK
+    };
+    match now.checked_sub(ctime) {
+        Some(age) => tick.saturating_sub(age),
+        None => Duration::ZERO,
+    }
+}
+
+/// Metadata old enough that every later change of the file shows as a different
+/// [`Stamp`]. Only [`settle`] makes one, so [`read_stable`] cannot be handed
+/// metadata a same-length rewrite could leave identical.
+struct Settled(Metadata);
+
+/// Waits out the timestamp tick in which the file was last changed, if it is
+/// still running. A file that differs from `before` after the wait is refused.
+fn settle(file: &File, before: Metadata, changed: &'static str) -> Result<Settled, BundleError> {
+    let (Ok(secs), Ok(nanos)) = (
+        u64::try_from(before.ctime()),
+        u32::try_from(before.ctime_nsec()),
+    ) else {
+        // Changed before 1970 by a clock that has long moved on.
+        return Ok(Settled(before));
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let wait = time_until_settled(Duration::new(secs, nanos), now);
+    if wait.is_zero() {
+        return Ok(Settled(before));
+    }
+    std::thread::sleep(wait);
+    let settled = file.metadata()?;
+    if Stamp::of(&before) != Stamp::of(&settled) {
+        return Err(BundleError::Invalid(changed));
+    }
+    Ok(Settled(settled))
+}
+
 /// Reads at most `limit` bytes and refuses the result unless it has exactly the
 /// length `before` reported and the file's metadata is unchanged afterwards.
 fn read_stable(
     file: &mut File,
-    before: &Metadata,
+    Settled(before): &Settled,
     limit: u64,
     changed: &'static str,
 ) -> Result<Vec<u8>, BundleError> {
@@ -116,12 +171,9 @@ pub fn collect_declared_artifact(
                     "artifact is linked, special or oversized",
                 ));
             }
-            let data = read_stable(
-                &mut file,
-                &before,
-                max_bytes as u64 + 1,
-                "artifact changed during collection",
-            )?;
+            let changed = "artifact changed during collection";
+            let before = settle(&file, before, changed)?;
+            let data = read_stable(&mut file, &before, max_bytes as u64 + 1, changed)?;
             return Ok(CollectedArtifact {
                 digest: super::digest(&data),
                 data,
@@ -245,19 +297,11 @@ fn walk(
             if *budget > MAX_BUNDLE_BYTES {
                 return Err(BundleError::Invalid("archive exceeds 32 MiB"));
             }
-            let data = read_stable(
-                &mut file,
-                &before,
-                size as u64 + 1,
-                "source changed while being frozen",
-            )?;
-            files.insert(
-                path,
-                BundleFile {
-                    data,
-                    executable: before.mode() & 0o111 != 0,
-                },
-            );
+            let changed = "source changed while being frozen";
+            let executable = before.mode() & 0o111 != 0;
+            let before = settle(&file, before, changed)?;
+            let data = read_stable(&mut file, &before, size as u64 + 1, changed)?;
+            files.insert(path, BundleFile { data, executable });
         } else {
             return Err(BundleError::Invalid("links and special files forbidden"));
         }
@@ -643,12 +687,16 @@ mod tests {
         assert_eq!(message, "links and special files forbidden");
     }
 
+    fn settled(file: &File) -> Settled {
+        settle(file, file.metadata().unwrap(), "unsettled").unwrap()
+    }
+
     #[test]
     fn read_stable_returns_the_bytes_of_an_unchanged_file() {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("f"), b"abc").unwrap();
         let mut file = open(&directory(temp.path()), "f", libc::O_RDONLY).unwrap();
-        let before = file.metadata().unwrap();
+        let before = settled(&file);
         assert_eq!(read_stable(&mut file, &before, 4, "moved").unwrap(), b"abc");
     }
 
@@ -661,7 +709,7 @@ mod tests {
             fs::write(&path, b"abc").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
             let mut file = open(&parent, "f", libc::O_RDONLY).unwrap();
-            let before = file.metadata().unwrap();
+            let before = settled(&file);
             mutate();
             read_stable(&mut file, &before, 4, "moved")
         };
@@ -694,11 +742,46 @@ mod tests {
         fs::remove_file(&twin).unwrap();
         fs::write(&path, b"abc").unwrap();
         let mut file = open(&parent, "f", libc::O_RDONLY).unwrap();
-        let before = file.metadata().unwrap();
+        let before = settled(&file);
         assert_eq!(
             invalid(read_stable(&mut file, &before, 2, "moved")),
             "moved"
         );
+    }
+
+    #[test]
+    fn read_stable_detects_every_same_length_rewrite_of_a_new_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("f");
+        let parent = directory(temp.path());
+        // Each round rewrites a file created moments earlier. On a kernel that
+        // stamps files once per tick, a rewrite within the tick of the creation
+        // is invisible in the metadata, so one round alone could pass by luck.
+        for round in 0..25 {
+            fs::write(&path, b"abc").unwrap();
+            let mut file = open(&parent, "f", libc::O_RDONLY).unwrap();
+            let before = settled(&file);
+            fs::write(&path, b"xyz").unwrap();
+            assert!(
+                read_stable(&mut file, &before, 4, "moved").is_err(),
+                "round {round}: the rewrite went unnoticed"
+            );
+        }
+    }
+
+    #[test]
+    fn settling_waits_out_the_timestamp_tick_and_nothing_more() {
+        let at = |secs, millis: u32| Duration::new(secs, millis * 1_000_000);
+        let ms = Duration::from_millis;
+        assert_eq!(time_until_settled(at(100, 500), at(100, 500)), ms(20));
+        assert_eq!(time_until_settled(at(100, 500), at(100, 519)), ms(1));
+        assert_eq!(time_until_settled(at(100, 500), at(100, 520)), ms(0));
+        assert_eq!(time_until_settled(at(100, 500), at(900, 0)), ms(0));
+        // Whole seconds: the filesystem may not store anything finer.
+        assert_eq!(time_until_settled(at(100, 0), at(100, 900)), ms(1100));
+        assert_eq!(time_until_settled(at(100, 0), at(102, 0)), ms(0));
+        // A clock that was set back must not stall the read.
+        assert_eq!(time_until_settled(at(900, 500), at(100, 0)), ms(0));
     }
 
     #[test]
