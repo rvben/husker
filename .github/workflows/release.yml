@@ -274,7 +274,12 @@ jobs:
           sdist, = pathlib.Path("dist").glob("*.tar.gz")
           with tarfile.open(sdist) as archive:
               names = archive.getnames()
-          for required in ("husker/__init__.py", "guest/dev/provision.sh"):
+          for required in (
+              "husker/__init__.py",
+              "guest/dev/provision.sh",
+              "guest/desktop/provision.sh",
+              "guest/desktop/husker-desktop",
+          ):
               assert any(name.endswith("/" + required) for name in names), required
           PY
 

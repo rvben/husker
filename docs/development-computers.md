@@ -431,6 +431,5 @@ Firecracker, Ubuntu provisioning and kernel behavior require the live gate.
 
 Set `HUSKER_DEV_E2E_TOKEN` for an authenticated daemon. Local tests do not establish
 that the Ubuntu recipe, Docker, or full-state restore works on a particular host;
-the live gate verifies those runtime boundaries. Browser automation and a
-streamed desktop are subsequent features; this milestone establishes their
-session and guest-local transport foundations.
+the live gate verifies those runtime boundaries. For a browser that an agent can
+see and control, see [Virtual desktops](desktops.md).

@@ -19,6 +19,7 @@ mod config;
 mod daemon;
 mod daemon_client;
 mod daemon_target;
+mod desktop;
 mod dev;
 mod guest_file;
 mod job;
@@ -996,6 +997,9 @@ async fn run(cli: Cli) -> Result<()> {
     match command {
         Commands::Dev { action } => {
             dev::development(&target, config_path.as_deref(), output, action).await
+        }
+        Commands::Desktop { action } => {
+            desktop::desktop(&target, config_path.as_deref(), output, action).await
         }
         Commands::Prompt {
             name,

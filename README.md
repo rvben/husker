@@ -44,6 +44,9 @@ boundary.
 For the prepared-image, agent, and private-preview workflow, see
 [Development computers](docs/development-computers.md).
 
+To give an agent a browser it can see and control, see
+[Virtual desktops](docs/desktops.md).
+
 ### Install
 
 macOS (Homebrew):
