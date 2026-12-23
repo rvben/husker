@@ -747,9 +747,12 @@ pub(crate) fn check_guest_ip(
 /// Map an OCI/Docker reference to a deterministic catalog image name, so repeat
 /// `run`/`job` of the same reference reuse the cached import. Characters not
 /// allowed in a resource name become `-` (e.g. `python:3.12-alpine` ->
-/// `python-3.12-alpine`, `ghcr.io/o/r:v1` -> `ghcr.io-o-r-v1`).
+/// `python-3.12-alpine`, `ghcr.io/o/r:v1` -> `ghcr.io-o-r-v1`). A reference too
+/// long for a resource name, such as one pinned by digest, keeps its start and
+/// ends in a hash of the whole reference.
 fn oci_ref_to_catalog_name(reference: &str) -> String {
-    reference
+    const HASH_LEN: usize = 16;
+    let mut name: String = reference
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
@@ -758,7 +761,15 @@ fn oci_ref_to_catalog_name(reference: &str) -> String {
                 '-'
             }
         })
-        .collect()
+        .collect();
+    if name.len() > MAX_RESOURCE_NAME_LEN {
+        use sha2::{Digest, Sha256};
+        let hash = hex::encode(Sha256::digest(reference.as_bytes()));
+        name.truncate(MAX_RESOURCE_NAME_LEN - HASH_LEN - 1);
+        name.push('-');
+        name.push_str(&hash[..HASH_LEN]);
+    }
+    name
 }
 
 /// Whether a `run`/`job` rootfs argument is path-shaped (so a typo'd path is
@@ -5208,6 +5219,20 @@ mod tests {
             oci_ref_to_catalog_name("python:3.12-alpine"),
             oci_ref_to_catalog_name("python:3.12-alpine")
         );
+    }
+
+    #[test]
+    fn oci_ref_to_catalog_name_fits_the_name_limit() {
+        let longest = "r".repeat(MAX_RESOURCE_NAME_LEN);
+        assert_eq!(oci_ref_to_catalog_name(&longest), longest);
+
+        let pinned = |last: &str| format!("ghcr.io/owner/repo@sha256:{}{last}", "a".repeat(63));
+        let name = oci_ref_to_catalog_name(&pinned("a"));
+        validate_resource_name("image", &name).unwrap();
+        assert!(name.starts_with("ghcr.io-owner-repo-sha256-aaa"), "{name}");
+        assert_eq!(name, oci_ref_to_catalog_name(&pinned("a")));
+        assert_ne!(name, oci_ref_to_catalog_name(&pinned("b")));
+        validate_resource_name("image", &oci_ref_to_catalog_name(&format!("{longest}:1"))).unwrap();
     }
 
     #[test]
