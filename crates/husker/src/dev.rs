@@ -21,6 +21,9 @@ const PROVISION: &str = include_str!("../../../guest/dev/provision.sh");
 const CHECK: &str = "set -eu; git --version; node --version; python3 --version; RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo rustc --version; codex --version; runuser -u developer -- claude --version; docker info >/dev/null; test -d /workspace; cat /etc/husker/dev-manifest.txt";
 const START_DOCKER: &str = "set -eu; mkdir -p /var/log/husker; if ! docker info >/dev/null 2>&1; then nohup dockerd </dev/null >/var/log/husker/docker.log 2>&1 & fi; n=0; until docker info >/dev/null 2>&1; do n=$((n+1)); if [ \"$n\" -ge 60 ]; then cat /var/log/husker/docker.log >&2; exit 1; fi; sleep 1; done";
 const CLEAN: &str = "rm -rf /var/lib/husker/sessions /root/.codex /root/.claude /home/developer/.codex /home/developer/.claude; sync";
+/// The daemon's limit for resource names.
+const MAX_IMAGE_NAME_LEN: usize = 64;
+
 pub(crate) fn segment(name: &str) -> Result<&str> {
     ensure!(
         !name.is_empty()
@@ -361,6 +364,11 @@ pub(crate) async fn prepare_image(
     let daemon = target.daemon();
     let image = recipe.image;
     segment(&image)?;
+    // The daemon checks the name only when it commits the finished disk.
+    ensure!(
+        image.len() <= MAX_IMAGE_NAME_LEN,
+        "image name exceeds {MAX_IMAGE_NAME_LEN} characters"
+    );
     // Refuse before allocating a builder; image names are immutable.
     let existing = daemon
         .send(daemon.get(format!("/v1/images/{image}")))

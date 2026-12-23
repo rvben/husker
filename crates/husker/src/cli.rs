@@ -1902,7 +1902,7 @@ const SECRET_ITEM: &[F] = &[
 ];
 
 pub(crate) const COMMAND_CONTRACTS: &[CommandContract] = &[
-    CommandContract::object("dev prepare", Effects::Idempotent, DEV_OUTPUT),
+    CommandContract::object("dev prepare", Effects::NonIdempotent, DEV_OUTPUT),
     CommandContract::object("dev new", Effects::NonIdempotent, DEV_OUTPUT),
     CommandContract::object("dev check", Effects::Idempotent, DEV_OUTPUT),
     CommandContract::object("desktop prepare", Effects::NonIdempotent, DEV_OUTPUT),

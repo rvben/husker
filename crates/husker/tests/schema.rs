@@ -388,6 +388,7 @@ fn schema_effects_are_declared_per_command() {
         ("port-forward add", "non_idempotent"),
         ("snapshot restore", "non_idempotent"),
         ("secret rotate", "non_idempotent"),
+        ("dev prepare", "non_idempotent"),
         ("dev new", "non_idempotent"),
         ("desktop prepare", "non_idempotent"),
         ("desktop new", "non_idempotent"),

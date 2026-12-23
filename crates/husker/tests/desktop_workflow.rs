@@ -365,6 +365,15 @@ async fn new_starts_the_desktop_and_keeps_a_vm_that_fails_to() {
 }
 
 #[tokio::test]
+async fn prepare_refuses_an_image_name_the_daemon_would_refuse_at_the_end() {
+    let f = Fixture::new(0, "", "").await;
+    let long = "i".repeat(65);
+    f.error(&["desktop", "prepare", "--image", &long]).await;
+    assert!(f.requests().iter().all(|(method, _, _)| method == "GET"));
+    f.ok(&["desktop", "prepare", "--image", &long[..64]]).await;
+}
+
+#[tokio::test]
 async fn prepare_installs_the_helper_then_commits_a_stopped_builder() {
     let f = Fixture::new(0, "", "").await;
     f.ok(&["desktop", "prepare", "--image", "desk-v1"]).await;
