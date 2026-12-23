@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.9](https://github.com/rvben/husker/compare/v0.5.8...v0.5.9) - 2026-12-23
+
+### Added
+
+- **net**: verify live VM egress rules and report packet drops ([0dbfa44](https://github.com/rvben/husker/commit/0dbfa44fb022b4eda951f465a1836bbfb14df13c))
+
 ## [0.5.8](https://github.com/rvben/husker/compare/v0.5.7...v0.5.8) - 2026-12-22
 
 ### Added
