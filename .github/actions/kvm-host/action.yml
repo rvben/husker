@@ -53,6 +53,17 @@ runs:
         sudo modprobe tun
         test -c /dev/vhost-vsock
 
+    # The runner image starts Docker, which sets the policy of the iptables
+    # FORWARD chain to DROP. An accept in husker's own nftables table cannot
+    # override a drop in another table, so guests would have no route out.
+    - name: Let the host forward guest traffic
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "before: $(sudo iptables -S FORWARD | sed -n 1p)"
+        sudo iptables -P FORWARD ACCEPT
+        echo "after: $(sudo iptables -S FORWARD | sed -n 1p)"
+
     # The version husker installs (FIRECRACKER_VERSION in
     # crates/husker/src/firecracker.rs), so the gates test what users run. The
     # tarball is verified against the digest GitHub publishes for the release
