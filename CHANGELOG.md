@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.10](https://github.com/rvben/husker/compare/v0.5.9...v0.5.10) - 2026-12-23
+
+### Added
+
+- **cli**: add virtual desktops for agents ([638dd87](https://github.com/rvben/husker/commit/638dd878e9357a82f057831447ec77edeef646e1))
+
+### Fixed
+
+- **cli**: refuse overlong image names before preparing an image ([42a79d4](https://github.com/rvben/husker/commit/42a79d47cb512ee521396b09fd8c12d79dfd10ca))
+- **core**: run images pinned by digest ([d65c01e](https://github.com/rvben/husker/commit/d65c01e5fced0a002ec3e2ae00f8ee70e9917678))
+
 ## [0.5.9](https://github.com/rvben/husker/compare/v0.5.8...v0.5.9) - 2026-12-23
 
 ### Added
