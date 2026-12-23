@@ -595,6 +595,26 @@ async fn per_vm_egress_policy_installs_and_removes_real_nft_rules() {
     )
     .await
     .expect("policy should install atomically");
+    let observe = |port| async move {
+        husker_net::observe_egress(
+            tap,
+            bridge,
+            Ipv4Addr::new(192, 0, 2, 1),
+            &[Ipv4Addr::new(192, 0, 2, 53)],
+            &[husker_net::EgressRule {
+                destination: Ipv4Addr::new(203, 0, 113, 8),
+                protocol: husker_net::EgressProtocol::Tcp,
+                port,
+            }],
+        )
+        .await
+    };
+    let sample = observe(443).await.expect("live policy must match");
+    assert_eq!(sample.denied_packets, 0);
+    assert!(
+        observe(8443).await.is_err(),
+        "different allow rule must not verify"
+    );
 
     let output = nft_egress_table_output(bridge);
     assert!(
@@ -624,6 +644,10 @@ async fn per_vm_egress_policy_installs_and_removes_real_nft_rules() {
     husker_net::remove_egress_policy(tap, bridge)
         .await
         .expect("policy removal should succeed");
+    assert!(
+        observe(443).await.is_err(),
+        "missing rules are not zero denials"
+    );
     let output = nft_egress_table_output(bridge);
     assert!(
         !output.contains(&format!("husker-egress:{tap}:")),
@@ -723,8 +747,19 @@ async fn arp_policy_iteration(bridge: &str) -> Result<(), String> {
     // Let the bridge ports leave the learning/listening state.
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
 
+    let before = husker_net::observe_egress(&port_a, bridge, Ipv4Addr::new(192, 0, 2, 1), &[], &[])
+        .await
+        .map_err(|e| e.to_string())?;
     let host_view = resolve(None, bridge, "192.0.2.10");
     let peer_view = resolve(Some(&ns_b), &format!("{port_b}g"), "192.0.2.10");
+    let after = husker_net::observe_egress(&port_a, bridge, Ipv4Addr::new(192, 0, 2, 1), &[], &[])
+        .await
+        .map_err(|e| e.to_string())?;
+    if before.generation != after.generation || after.denied_packets <= before.denied_packets {
+        return Err(format!(
+            "expected the guest drop counter to increase: {before:?} {after:?}"
+        ));
+    }
     husker_net::remove_egress_policy(&port_a, bridge)
         .await
         .map_err(|e| format!("remove_egress_policy: {e}"))?;

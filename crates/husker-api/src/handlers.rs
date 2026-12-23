@@ -1310,6 +1310,23 @@ pub(crate) async fn create_vm<B: VmmBackend + 'static>(
 }
 
 #[utoipa::path(
+    get, path = "/v1/vms/{name}/egress", tag = "vms",
+    params(("name" = String, Path, description = "VM name")),
+    responses(
+        (status = 200, description = "Verified filtered network and host packet counters", body = husker_core::EgressReport),
+        (status = 404, description = "VM not found", body = ErrorResponse),
+        (status = 409, description = "VM has no active filtered network", body = ErrorResponse),
+        (status = 500, description = "Live policy verification unavailable", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn get_egress<B: VmmBackend + 'static>(
+    State(core): State<SharedCore<B>>,
+    Path(name): Path<String>,
+) -> Result<Json<husker_core::EgressReport>, (StatusCode, Json<ErrorResponse>)> {
+    core.egress_report(&name).await.map(Json).map_err(map_error)
+}
+
+#[utoipa::path(
     get,
     path = "/v1/vms/{name}",
     tag = "vms",

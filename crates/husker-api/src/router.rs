@@ -271,6 +271,7 @@ pub fn router_with_auth<B: VmmBackend + 'static>(
         )
         .route("/v1/snapshots/{name}/restore", post(restore_snapshot::<B>))
         .route("/v1/vms", get(list_vms::<B>).post(create_vm::<B>))
+        .route("/v1/vms/{name}/egress", get(get_egress::<B>))
         .route("/v1/vms/{name}", get(get_vm::<B>).delete(destroy_vm::<B>))
         .route(
             "/v1/vms/{name}/generation/{id}",

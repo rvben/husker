@@ -19,6 +19,7 @@ mod port_proxy;
 mod agent_ops;
 mod diagnostics;
 mod egress;
+pub use egress::{EgressReport, ResolvedEgressRule};
 mod fork;
 mod guest_shutdown;
 mod host_resources;

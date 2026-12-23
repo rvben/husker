@@ -8,6 +8,8 @@ use std::pin::Pin;
 use std::sync::Mutex;
 
 use tracing::{debug, info, warn};
+mod observation;
+pub use observation::{EgressObservation, observe_egress};
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {
@@ -947,6 +949,7 @@ fn egress_rules_for_chain(
     gateway: Ipv4Addr,
     resolvers: &[Ipv4Addr],
     rules: &[EgressRule],
+    generation: u128,
 ) -> Vec<Vec<String>> {
     let mut result = Vec::new();
     let prefix = egress_comment_prefix(tap_name);
@@ -1034,9 +1037,10 @@ fn egress_rules_for_chain(
     result.push(vec![
         "iifname".into(),
         tap_name.into(),
+        "counter".into(),
         "drop".into(),
         "comment".into(),
-        format!("\"{prefix}default-deny\""),
+        format!("\"{prefix}default-deny:{generation}\""),
     ]);
     result
 }
@@ -1357,7 +1361,12 @@ pub async fn apply_egress_policy(
     let current = run_cmd("nft", &["-j", "list", "table", "bridge", &table]).await?;
     let prefix = egress_comment_prefix(tap_name);
     let existing = find_rules_by_comment_prefix(&current, &prefix);
-    let policy_rules = egress_rules_for_chain(tap_name, gateway, resolvers, rules);
+    // Each atomic replacement resets both counters, including during reconciliation.
+    let generation = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(std::io::Error::other)?
+        .as_nanos();
+    let policy_rules = egress_rules_for_chain(tap_name, gateway, resolvers, rules, generation);
     let (default_deny, allows) = policy_rules
         .split_last()
         .expect("an egress policy always contains a default-deny rule");
@@ -2227,6 +2236,7 @@ mod tests {
                     port: 9090,
                 },
             ],
+            123,
         );
         let joined: Vec<String> = rules.iter().map(|rule| rule_str(rule)).collect();
 
@@ -2247,14 +2257,19 @@ mod tests {
             rule.contains("10.10.30.53 udp dport 9090")
                 && rule.contains("meta mark set meta mark | 0x80000000 accept")
         }));
-        assert!(joined.last().unwrap().contains("default-deny"));
+        assert!(
+            joined
+                .last()
+                .unwrap()
+                .contains("counter drop comment \"husker-egress:husker9:default-deny:123")
+        );
         assert!(joined.last().unwrap().contains("drop"));
     }
 
     #[test]
     fn per_vm_egress_does_not_open_guest_to_guest_arp() {
         let joined: Vec<String> =
-            egress_rules_for_chain("husker9", "172.20.0.1".parse().unwrap(), &[], &[])
+            egress_rules_for_chain("husker9", "192.0.2.1".parse().unwrap(), &[], &[], 123)
                 .iter()
                 .map(|rule| rule_str(rule))
                 .collect();
@@ -2265,7 +2280,7 @@ mod tests {
             "gateway ARP request and reply plus default deny: {joined:?}"
         );
         for arp in &joined[..2] {
-            assert!(arp.contains("arp daddr ip 172.20.0.1 accept"), "{arp}");
+            assert!(arp.contains("arp daddr ip 192.0.2.1 accept"), "{arp}");
         }
         assert!(joined[2].contains("default-deny"));
         assert!(joined[2].contains("drop"));

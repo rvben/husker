@@ -313,6 +313,7 @@ pub(crate) static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
         restore_snapshot,
         list_vms,
         create_vm,
+        get_egress,
         get_vm,
         stop_vm,
         pause_vm,
@@ -1357,6 +1358,21 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let json = response_json(response).await;
         assert_eq!(json["kind"], "snapshot_not_found");
+    }
+
+    #[tokio::test]
+    async fn filtered_egress_is_documented_and_scoped_to_a_vm() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        assert!(doc["paths"]["/v1/vms/{name}/egress"]["get"].is_object());
+        let response = router(test_core())
+            .oneshot(
+                Request::get("/v1/vms/nonexistent/egress")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
