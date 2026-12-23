@@ -37,7 +37,11 @@ fn main() -> Result<()> {
             husker_agent::supervisor::mount_proc();
         }
         let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
-        if husker_agent::is_supervisor_mode(is_pid1, &cmdline) {
+        let pid_namespace = std::fs::read_link("/proc/self/ns/pid").ok();
+        let nested = husker_agent::is_nested_pid_namespace(
+            pid_namespace.as_deref().and_then(std::path::Path::to_str),
+        );
+        if husker_agent::is_supervisor_mode(is_pid1, &cmdline, nested) {
             husker_agent::supervisor::run(&cmdline);
         }
     }

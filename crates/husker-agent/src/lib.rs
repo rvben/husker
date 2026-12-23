@@ -827,12 +827,30 @@ const DEFAULT_MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 /// runaway exec buffer degrades gracefully instead of taking the agent down.
 pub const AGENT_MEMORY_HIGH_BYTES: u64 = 128 * 1024 * 1024;
 
+/// `/proc/self/ns/pid` of a process in the kernel's initial PID namespace. The
+/// inode number is fixed (`PROC_PID_INIT_INO` in the kernel's `proc_ns.h`).
+const INITIAL_PID_NAMESPACE_LINK: &str = "pid:[4026531836]";
+
+/// Whether a `/proc/self/ns/pid` link proves that the process runs in a PID
+/// namespace nested inside the VM's own, as in a container. `None` or a link of
+/// another form proves nothing.
+pub fn is_nested_pid_namespace(pid_namespace_link: Option<&str>) -> bool {
+    pid_namespace_link.is_some_and(|link| {
+        link.starts_with("pid:[") && link.ends_with(']') && link != INITIAL_PID_NAMESPACE_LINK
+    })
+}
+
 /// Whether this process should run as the guest init/supervisor. It must be
 /// PID 1 *and* the kernel cmdline must carry the explicit `husker.init=1`
 /// marker, so the agent never assumes init duties merely because it happens to
-/// be PID 1 (e.g. in a container, PID namespace, or test harness).
-pub fn is_supervisor_mode(is_pid1: bool, kernel_cmdline: &str) -> bool {
+/// be PID 1 (e.g. in a test harness). A container inside the VM sees the VM's
+/// cmdline, marker included, so a PID namespace proven to be nested
+/// ([`is_nested_pid_namespace`]) rules the role out: guest setup there would
+/// remount and reconfigure a container. Without that proof the marker decides,
+/// so a VM whose namespace link cannot be read still gets its supervisor.
+pub fn is_supervisor_mode(is_pid1: bool, kernel_cmdline: &str, nested_pid_namespace: bool) -> bool {
     is_pid1
+        && !nested_pid_namespace
         && kernel_cmdline
             .split_whitespace()
             .any(|t| t == "husker.init=1")
@@ -1834,14 +1852,27 @@ mod tests {
         // PID 1 with the explicit marker -> supervisor.
         assert!(is_supervisor_mode(
             true,
-            "ro init=/usr/local/bin/husker-agent husker.init=1"
+            "ro init=/usr/local/bin/husker-agent husker.init=1",
+            false,
         ));
         // PID 1 without the marker -> not supervisor (avoid accidental init).
-        assert!(!is_supervisor_mode(true, "ro console=ttyS0 quiet"));
+        assert!(!is_supervisor_mode(true, "ro console=ttyS0 quiet", false));
         // The marker without being PID 1 -> not supervisor.
-        assert!(!is_supervisor_mode(false, "husker.init=1"));
+        assert!(!is_supervisor_mode(false, "husker.init=1", false));
         // A substring must not match a whole token.
-        assert!(!is_supervisor_mode(true, "husker.init=10"));
+        assert!(!is_supervisor_mode(true, "husker.init=10", false));
+    }
+
+    #[test]
+    fn container_pid1_in_a_marked_vm_is_not_the_supervisor() {
+        let marked = "ro init=/usr/local/bin/husker-agent husker.init=1";
+        let role = |link| is_supervisor_mode(true, marked, is_nested_pid_namespace(link));
+        // A container shares the VM's cmdline but not its PID namespace.
+        assert!(!role(Some("pid:[4026532308]")));
+        // The VM's own init, and one whose namespace cannot be determined.
+        assert!(role(Some("pid:[4026531836]")));
+        assert!(role(None));
+        assert!(role(Some("")));
     }
 
     #[cfg(target_os = "linux")]

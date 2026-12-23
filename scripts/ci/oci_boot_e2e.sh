@@ -9,6 +9,8 @@ set -euo pipefail
 #   * the supervisor mounts /proc, configures networking, and spawns the agent
 #     as a restartable child
 #   * the agent is reachable over vsock (exec works)
+#   * an agent that is PID 1 of a container inside the VM serves, and leaves the
+#     guest setup to the VM's own supervisor
 #   * an agent-child crash is recovered (the VM survives)
 #
 # Requires Linux with KVM + Firecracker, the x86_64-musl target + musl-gcc, and
@@ -140,7 +142,27 @@ grep -q PROC_OK <<<"${OUT}"  || { echo "/proc not mounted: agent did not run as 
 grep -q ROUTE_OK <<<"${OUT}" || { echo "no default route in the guest" >&2; exit 1; }
 log "guest: ${OUT//$'\n'/ }"
 
-# 7. Agent-child crash recovery: kill the agent child (the exec shell's parent),
+# 7. PID 1 of a container in this VM sees the VM's cmdline, husker.init=1
+#    included. The agent must serve there (on the Unix socket) and never set the
+#    guest up. Own mount and network namespaces keep a regression inside them.
+log "asserting an agent in a nested PID namespace does not take the supervisor role"
+NESTED="$(C exec "${VM}" -- sh -c '
+  grep -qw husker.init=1 /proc/cmdline && echo MARKER_VISIBLE
+  HUSKER_AGENT_SOCKET=/tmp/nested.sock unshare -m -n -p -f --mount-proc \
+    /usr/local/bin/husker-agent >/tmp/nested.log 2>&1 &
+  for _ in $(seq 1 50); do [ -S /tmp/nested.sock ] && break; sleep 0.1; done
+  [ -S /tmp/nested.sock ] && echo NESTED_SERVES
+  cat /tmp/nested.log
+  pkill -9 -P $! 2>/dev/null; kill -9 $! 2>/dev/null; true')"
+for want in MARKER_VISIBLE NESTED_SERVES; do
+  grep -q "${want}" <<<"${NESTED}" || { echo "nested agent check: no ${want}: ${NESTED}" >&2; exit 1; }
+done
+if grep -q "running as the guest init/supervisor" <<<"${NESTED}"; then
+  echo "an agent in a nested PID namespace took the supervisor role: ${NESTED}" >&2
+  exit 1
+fi
+
+# 8. Agent-child crash recovery: kill the agent child (the exec shell's parent),
 #    then confirm the supervisor restarted it so the VM is still usable.
 log "asserting agent-child crash recovery"
 C exec "${VM}" -- sh -c 'kill -9 $PPID' >/dev/null 2>&1 || true
