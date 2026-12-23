@@ -2163,11 +2163,54 @@ mod tests {
 
     #[cfg(unix)]
     fn version_fixture(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("version-fixture");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // A child process writes the script, because a program that is open for
+        // writing cannot run ("Text file busy"). A writable descriptor in this
+        // process would leak into any child another test forks at that moment,
+        // and keep the script open until that child has started its program.
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$2" >"$1" && chmod 700 "$1""#, "sh"])
+            .arg(&path)
+            .arg(format!("#!/bin/sh\n{body}\n"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not write {}", path.display());
         path
+    }
+
+    /// Other tests start processes all the time; a fixture must run regardless.
+    #[cfg(unix)]
+    #[test]
+    fn version_fixture_can_run_while_other_threads_start_processes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let done = AtomicBool::new(false);
+        let failures = std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        // A pre_exec hook makes std fork, as tokio's and the
+                        // daemon's own process setup do.
+                        let mut child = std::process::Command::new("/bin/sh");
+                        unsafe {
+                            std::os::unix::process::CommandExt::pre_exec(&mut child, || Ok(()))
+                        };
+                        let _ = child.args(["-c", ":"]).status();
+                    }
+                });
+            }
+            let failures: Vec<_> = (0..100)
+                .filter_map(|_| {
+                    let script = version_fixture(dir.path(), "exit 0");
+                    let error = std::process::Command::new(&script).status().err();
+                    std::fs::remove_file(&script).unwrap();
+                    error
+                })
+                .collect();
+            done.store(true, Ordering::Relaxed);
+            failures
+        });
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     #[cfg(unix)]

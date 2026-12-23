@@ -86,10 +86,9 @@ const WHOLE_SECOND_TICK: Duration = Duration::from_secs(2);
 /// at `ctime` is certain to carry a different ctime. A ctime ahead of the clock
 /// needs no wait: a change made now is stamped with the earlier current time.
 fn time_until_settled(ctime: Duration, now: Duration) -> Duration {
-    let tick = if ctime.subsec_nanos() == 0 {
-        WHOLE_SECOND_TICK
-    } else {
-        TIMESTAMP_TICK
+    let tick = match ctime.subsec_nanos() {
+        0 => WHOLE_SECOND_TICK,
+        _ => TIMESTAMP_TICK,
     };
     match now.checked_sub(ctime) {
         Some(age) => tick.saturating_sub(age),
