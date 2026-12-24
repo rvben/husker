@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.12](https://github.com/rvben/husker/compare/v0.5.11...v0.5.12) - 2026-12-24
+
+### Fixed
+
+- **cli**: make the storage migration keep the config valid and the state intact ([5a29af0](https://github.com/rvben/husker/commit/5a29af0330c675a529745588b90989cac116e526))
+
 ## [0.5.11](https://github.com/rvben/husker/compare/v0.5.10...v0.5.11) - 2026-12-24
 
 ### Fixed
