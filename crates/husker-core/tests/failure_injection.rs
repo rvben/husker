@@ -2607,6 +2607,62 @@ async fn a_forward_queued_behind_a_pool_creation_does_not_stay_on_the_template()
     assert!(network.forwards.lock().await.is_empty());
 }
 
+/// A pool whose template never becomes ready removes that template. The error
+/// keeps the console it showed and does not point at the log that went with it.
+#[cfg(feature = "linux-net")]
+#[tokio::test(start_paused = true)]
+async fn a_failed_pool_creation_does_not_point_at_the_template_it_removed() {
+    for (console, evidence) in [
+        ("guest panicked\n", "guest panicked"),
+        ("", "the guest serial console had no output"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (kernel, rootfs) = boot_fixture(tmp.path());
+        let core = fresh_linux_core(tmp.path(), Arc::new(TestHostNetwork::default()));
+        let creating = tokio::spawn({
+            let core = Arc::clone(&core);
+            async move {
+                core.create_pool(husker_core::CreatePoolRequest {
+                    readiness: None,
+                    name: "pool".into(),
+                    rootfs_path: Some(rootfs),
+                    kernel_path: Some(kernel),
+                    initrd_path: None,
+                    vcpu_count: Some(1),
+                    mem_size_mib: Some(128),
+                })
+                .await
+            }
+        });
+        eventually("the template to run", async || {
+            core.get_vm("pool")
+                .is_ok_and(|vm| vm.state == husker_state::VmLifecycleState::Running)
+        })
+        .await;
+        let log = core.serial_log_path("pool").unwrap();
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(log, console).unwrap();
+
+        let error = creating.await.unwrap().unwrap_err();
+
+        assert!(
+            matches!(
+                &error,
+                CoreError::Agent(husker_core::AgentError::NotReady { .. })
+            ),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains(evidence), "{message}");
+        assert!(!message.contains("husker logs"), "{message}");
+        assert!(
+            message.contains("start a VM from the same rootfs with `husker run`"),
+            "{message}"
+        );
+        assert!(matches!(core.get_vm("pool"), Err(CoreError::VmNotFound(_))));
+    }
+}
+
 /// A host port serves one forward. Asking for it again must not disturb the
 /// rule of the forward that has it.
 #[cfg(feature = "linux-net")]

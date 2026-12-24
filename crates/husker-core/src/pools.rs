@@ -106,11 +106,19 @@ impl<B: VmmBackend> HuskerCore<B> {
             }
             self.suspend_vm_locked(&current).await
         };
-        if let Err(e) = warm_and_suspend.await {
+        if let Err(mut e) = warm_and_suspend.await {
             if let Err(cleanup) = self.destroy_vm_recoverable_locked(&template).await {
                 return Err(CoreError::Io(format!(
                     "pool creation failed ({e}), cleanup pending: {cleanup}"
                 )));
+            }
+            // The template's log went with it.
+            if let CoreError::Agent(AgentError::NotReady { next_step, .. }) = &mut e {
+                *next_step = Some(
+                    "the template VM was removed with the failed pool; start a VM from \
+                     the same rootfs with `husker run` to inspect its boot"
+                        .into(),
+                );
             }
             return Err(e);
         }

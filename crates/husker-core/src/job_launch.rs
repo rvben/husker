@@ -1,4 +1,5 @@
 //! Bounded staging and one-time guest submission. Running reconnects only query.
+use crate::CoreError;
 use crate::agent_client::{AgentConnection, AgentError};
 use husker_agent_proto::frozen_bundle::FrozenBundle;
 use husker_agent_proto::job_spec::JobSpec;
@@ -235,7 +236,13 @@ impl<B: husker_vmm::VmmBackend + 'static> crate::HuskerCore<B> {
             tokio::time::timeout(remaining, self.agent_connect_ready(name, readiness))
                 .await
                 .map_err(|_| JobLaunchError::Deadline)?
-                .map_err(|error| invalid(error.to_string()))?;
+                .map_err(|mut error| {
+                    // The worker destroys this VM, and its log with it.
+                    if let CoreError::Agent(AgentError::NotReady { next_step, .. }) = &mut error {
+                        *next_step = None;
+                    }
+                    invalid(error.to_string())
+                })?;
         if self
             .state
             .get_vm_by_name(name)

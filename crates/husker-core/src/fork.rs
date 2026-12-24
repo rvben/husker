@@ -594,6 +594,7 @@ impl<B: VmmBackend> HuskerCore<B> {
                 CoreError::Agent(AgentError::NotReady {
                     timeout: BUDGET,
                     detail,
+                    next_step: None,
                 })
             };
             let Ok(attempt) = attempt else {

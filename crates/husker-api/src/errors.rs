@@ -61,7 +61,8 @@ fn envelope(
     })
 }
 
-pub(crate) fn map_error(err: CoreError) -> Failure {
+pub(crate) fn map_error(mut err: CoreError) -> Failure {
+    let next_step = take_next_step(&mut err);
     let (status, kind, message) = match &err {
         CoreError::VmNotFound(_) => (StatusCode::NOT_FOUND, "vm_not_found", err.to_string()),
         CoreError::HostGroupNotFound(_) => (
@@ -254,7 +255,12 @@ pub(crate) fn map_error(err: CoreError) -> Failure {
     };
     (
         status,
-        envelope(kind, message, hint_for(&err), details_for(&err)),
+        envelope(
+            kind,
+            message,
+            next_step.or_else(|| hint_for(&err)),
+            details_for(&err),
+        ),
     )
 }
 
@@ -310,7 +316,21 @@ fn hint_for(err: &CoreError) -> Option<String> {
     }
 }
 
-pub(crate) fn map_agent_connect_error(err: CoreError) -> Failure {
+const RETRY_AFTER_BOOT: &str = "retry after the VM boot sequence has completed";
+
+/// Where to look next, taken out of the error so that it is the hint and the
+/// message holds only what happened. A client that destroys the VM has to be
+/// able to replace it.
+fn take_next_step(err: &mut CoreError) -> Option<String> {
+    match err {
+        CoreError::Agent(husker_core::AgentError::NotReady { next_step, .. }) => next_step.take(),
+        _ => None,
+    }
+}
+
+/// The answer for a guest agent that cannot be reached.
+pub(crate) fn map_agent_connect_error(mut err: CoreError) -> Failure {
+    let next_step = take_next_step(&mut err);
     match err {
         CoreError::Vmm(husker_vmm::VmmError::VmNotFound(_))
         | CoreError::Vmm(husker_vmm::VmmError::ProcessError(_))
@@ -320,7 +340,10 @@ pub(crate) fn map_agent_connect_error(err: CoreError) -> Failure {
             error_response_with_hint(
                 "agent_not_ready",
                 format!("agent not ready: {err}"),
-                "retry after the VM boot sequence has completed",
+                match next_step {
+                    Some(next_step) => format!("{RETRY_AFTER_BOOT}, or {next_step}"),
+                    None => RETRY_AFTER_BOOT.into(),
+                },
             ),
         ),
         other => map_error(other),

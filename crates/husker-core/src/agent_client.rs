@@ -46,14 +46,22 @@ pub enum AgentError {
          current husker-agent, or send the file in one write."
     )]
     AppendUnsupported { reported: u32, required: u32 },
-    #[error("agent not ready after {timeout:?}{detail}")]
+    #[error("agent not ready after {timeout:?}{detail}{}", hint_line(next_step.as_deref()))]
     NotReady {
         timeout: Duration,
-        /// Diagnostic context appended to the message (e.g. the guest serial
-        /// console tail and a pointer to the full log). Empty when the lower
-        /// level that produced the error has no access to the VM's logs.
+        /// The evidence appended to the message, such as the guest serial
+        /// console tail. Empty when the lower level that produced the error
+        /// has no access to the VM's logs.
         detail: String,
+        /// Where to look next. It names the log of a VM that exists, so a
+        /// caller that destroys the VM replaces or drops it.
+        next_step: Option<String>,
     },
+}
+
+fn hint_line(hint: Option<&str>) -> String {
+    hint.map(|hint| format!("\nhint: {hint}"))
+        .unwrap_or_default()
 }
 
 /// Classify a refusal by the code the agent reports. An agent that sends a
@@ -170,6 +178,7 @@ where
         tokio::time::timeout(timeout, self.session_request_inner(request)).await
             .map_err(|_| AgentError::NotReady { timeout,
                 detail: ": guest session operation timed out; inspect session status before retrying a start".into(),
+                next_step: None,
             })?
     }
 

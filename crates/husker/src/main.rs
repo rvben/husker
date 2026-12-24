@@ -318,16 +318,20 @@ fn merge_env(env_files: &[PathBuf], env_flags: Vec<String>) -> anyhow::Result<Ve
     Ok(merged)
 }
 
+/// Where to look next for a failure of a VM the job has destroyed since.
+pub(crate) const JOB_DESTROYED_VM_HINT: &str = "the job destroyed its VM and the full console \
+     with it; re-run with --keep to inspect them";
+
 /// What the guest serial console says about a VM that never became ready, so
 /// a `job` or `run` that times out waiting for boot is diagnosable without
 /// the user knowing to reach for `husker logs`. The console tail is evidence
-/// and belongs in the failure message; the remedy is a hint.
+/// and belongs in the failure message; the remedy is a hint, worded for
+/// whether the VM still exists when the user reads it.
+#[derive(Debug, Clone)]
 pub(crate) struct BootDiagnosis {
+    name: String,
     /// The last lines of the guest serial console, when it has any.
     pub(crate) console_tail: Option<String>,
-    /// Where to look next, naming a kernel module mismatch when the console
-    /// shows one.
-    pub(crate) hint: String,
 }
 
 impl BootDiagnosis {
@@ -338,6 +342,49 @@ impl BootDiagnosis {
             .as_deref()
             .map(|tail| format!("\n--- guest serial console (tail) ---\n{tail}"))
             .unwrap_or_default()
+    }
+
+    /// Where to look next while the VM exists.
+    pub(crate) fn hint(&self) -> String {
+        let name = &self.name;
+        self.with_remedy(match self.console_tail {
+            Some(_) => {
+                format!("run `husker logs --source serial {name}` for the full guest console")
+            }
+            None => format!(
+                "the guest serial console has no output yet; \
+                 run `husker logs --source serial {name}` to inspect it"
+            ),
+        })
+    }
+
+    /// Where to look next once a job has destroyed the VM, whose log went
+    /// with it.
+    pub(crate) fn hint_after_job_destroyed_vm(&self) -> String {
+        self.with_remedy(
+            match self.console_tail {
+                Some(_) => JOB_DESTROYED_VM_HINT,
+                None => {
+                    "the guest serial console had no output, and the job destroyed its VM; \
+                     re-run with --keep to inspect it"
+                }
+            }
+            .into(),
+        )
+    }
+
+    /// Append the remedy the console itself names, such as for a kernel
+    /// module mismatch.
+    fn with_remedy(&self, mut hint: String) -> String {
+        if let Some(remedy) = self
+            .console_tail
+            .as_deref()
+            .and_then(husker_core::boot_console_hint)
+        {
+            hint.push_str("; ");
+            hint.push_str(remedy);
+        }
+        hint
     }
 }
 
@@ -350,23 +397,9 @@ pub(crate) async fn boot_diagnosis(daemon: &DaemonClient, name: &str) -> BootDia
         _ => String::new(),
     };
     let tail = body.trim_end();
-    if tail.is_empty() {
-        return BootDiagnosis {
-            console_tail: None,
-            hint: format!(
-                "the guest serial console has no output yet; \
-                 run `husker logs --source serial {name}` to inspect it"
-            ),
-        };
-    }
-    let mut hint = format!("run `husker logs --source serial {name}` for the full guest console");
-    if let Some(console_hint) = husker_core::boot_console_hint(tail) {
-        hint.push_str("; ");
-        hint.push_str(console_hint);
-    }
     BootDiagnosis {
-        console_tail: Some(tail.to_string()),
-        hint,
+        name: name.to_string(),
+        console_tail: (!tail.is_empty()).then(|| tail.to_string()),
     }
 }
 
@@ -520,9 +553,7 @@ pub(crate) async fn wait_for_vm_ready(
                 if failure.refused_vm_state() != Some("stopped") {
                     return Err(error);
                 }
-                let diagnosis = boot_diagnosis(daemon, name).await;
-                failure.message.push_str(&diagnosis.console_block());
-                failure.add_hint(diagnosis.hint);
+                failure.attach_boot(boot_diagnosis(daemon, name).await);
                 return Err(failure.into());
             }
         };
@@ -1219,16 +1250,13 @@ async fn run(cli: Cli) -> Result<()> {
                 )
                 .await?;
                 if !ready {
-                    let diagnosis = boot_diagnosis(&client, &name).await;
-                    return Err(ApiFailure::with_kind(
+                    let mut failure = ApiFailure::with_kind(
                         CliErrorKind::Timeout,
-                        format!(
-                            "VM '{name}' did not become ready to apply --dns/--add-host{}",
-                            diagnosis.console_block()
-                        ),
-                        Some(diagnosis.hint),
-                    )
-                    .into());
+                        format!("VM '{name}' did not become ready to apply --dns/--add-host"),
+                        None,
+                    );
+                    failure.attach_boot(boot_diagnosis(&client, &name).await);
+                    return Err(failure.into());
                 }
                 apply_dns_hosts(&client, &name, &dns, &add_host).await?;
                 if output == OutputFormat::Text {
@@ -5481,6 +5509,7 @@ mod tests {
             daemon_kind: kind.map(str::to_string),
             details,
             hint: Some("from the daemon".into()),
+            boot: None,
         };
         let details = |actual: &str| {
             Some(serde_json::json!({

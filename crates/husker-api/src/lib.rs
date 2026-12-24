@@ -3113,11 +3113,17 @@ mod tests {
         let (status, _) = map_error(CoreError::InvalidArgument("bad value".into()));
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        let (status, _) = map_error(CoreError::Agent(AgentError::NotReady {
+        let (status, body) = map_error(CoreError::Agent(AgentError::NotReady {
             timeout: Duration::from_secs(5),
             detail: String::new(),
+            next_step: Some("start a VM from the same rootfs".into()),
         }));
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body.message, "agent error: agent not ready after 5s");
+        assert_eq!(
+            body.hint.as_deref(),
+            Some("start a VM from the same rootfs")
+        );
 
         let (status, _) = map_error(CoreError::Agent(AgentError::UnexpectedResponse));
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -3307,10 +3313,21 @@ mod tests {
         let (status, body) =
             map_agent_connect_error(CoreError::Agent(husker_core::AgentError::NotReady {
                 timeout: std::time::Duration::from_secs(30),
-                detail: String::new(),
+                detail: "\nguest panicked".into(),
+                next_step: Some("run `husker logs --source serial dev`".into()),
             }));
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body.0.kind, "agent_not_ready");
+        // The client may destroy the VM, so its log is named in the hint only.
+        assert!(body.0.message.contains("guest panicked"));
+        assert!(!body.0.message.contains("husker logs"));
+        assert_eq!(
+            body.0.hint.as_deref(),
+            Some(
+                "retry after the VM boot sequence has completed, or \
+                 run `husker logs --source serial dev`"
+            )
+        );
     }
 
     #[test]

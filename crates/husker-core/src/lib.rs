@@ -4964,10 +4964,14 @@ mod tests {
             "agent_connect_ready must hold a guard while retrying"
         );
 
-        let result = waiter.await.unwrap();
+        let Err(error) = waiter.await.unwrap() else {
+            panic!("vsock_connect never succeeds in this test, so the wait must time out");
+        };
         assert!(
-            result.is_err(),
-            "vsock_connect never succeeds in this test, so the wait must time out"
+            error
+                .to_string()
+                .contains("run `husker logs --source serial slow`"),
+            "{error}"
         );
         assert_eq!(
             core.active_session_count(id),
@@ -5019,6 +5023,8 @@ mod tests {
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(4));
         assert!(error.to_string().contains("agent not ready"));
+        // The worker destroys the VM of a failed job, so its log is no advice.
+        assert!(!error.to_string().contains("husker logs"), "{error}");
         let retained = core.state.get_job(job.id).unwrap();
         assert_eq!(retained.state, husker_state::jobs::JobState::Preparing);
         assert!(retained.cleanup_pending);

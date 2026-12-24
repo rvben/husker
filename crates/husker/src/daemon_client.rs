@@ -22,6 +22,7 @@ use husker_api::{
 };
 
 use crate::cli_contract::CliErrorKind;
+use crate::{BootDiagnosis, JOB_DESTROYED_VM_HINT};
 
 /// A blocked read from a pipe or terminal must not hold the Tokio runtime
 /// open when the guest exits first. The CLI process owns this reader thread.
@@ -104,6 +105,10 @@ pub(crate) struct ApiFailure {
     /// from these, never from the words of the message.
     pub(crate) details: Option<serde_json::Value>,
     pub(crate) hint: Option<String>,
+    /// What the console said, when the failure is a boot that failed. Its
+    /// hint depends on the VM still existing, so a caller that destroys the
+    /// VM words the hint again from this.
+    pub(crate) boot: Option<Box<BootDiagnosis>>,
 }
 
 impl ApiFailure {
@@ -115,6 +120,25 @@ impl ApiFailure {
             Some(existing) => format!("{existing}; {hint}"),
             None => hint,
         });
+    }
+
+    /// Add what the console says about the boot that failed: the evidence to
+    /// the message, the place to look next to the hint.
+    pub(crate) fn attach_boot(&mut self, diagnosis: BootDiagnosis) {
+        self.message.push_str(&diagnosis.console_block());
+        self.add_hint(diagnosis.hint());
+        self.boot = Some(Box::new(diagnosis));
+    }
+
+    /// Word the hint for a VM the job has destroyed since. A hint about
+    /// reaching a VM or reading its log cannot be followed any more; the way
+    /// to see more is to keep the VM of the next run.
+    pub(crate) fn job_destroyed_vm(&mut self) {
+        if let Some(boot) = &self.boot {
+            self.hint = Some(boot.hint_after_job_destroyed_vm());
+        } else if self.refused_as("agent_not_ready") {
+            self.hint = Some(JOB_DESTROYED_VM_HINT.into());
+        }
     }
 
     /// Whether the daemon refused the request under `kind`.
@@ -144,6 +168,7 @@ impl ApiFailure {
             daemon_kind: None,
             details: None,
             hint,
+            boot: None,
         }
     }
 
@@ -179,6 +204,7 @@ impl ApiFailure {
             daemon_kind: kind,
             details: None,
             hint,
+            boot: None,
         }
     }
 }
@@ -215,6 +241,7 @@ fn decode_failure(status: reqwest::StatusCode, body: &str, subject: &str) -> Api
         daemon_kind,
         details,
         hint,
+        boot: None,
     }
 }
 

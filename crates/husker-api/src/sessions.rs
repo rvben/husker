@@ -679,6 +679,7 @@ mod tests {
         let not_ready = || AgentError::NotReady {
             timeout: Duration::from_secs(10),
             detail: String::new(),
+            next_step: None,
         };
         let (status, body) = session_error(not_ready());
         let (general_status, general_body) = map_error(CoreError::Agent(not_ready()));

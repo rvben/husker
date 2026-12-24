@@ -102,12 +102,15 @@ impl Retrieval {
     /// The retrieval as it appears in `--output json`, so a machine consumer
     /// sees exactly what a human does. `error` is null rather than absent when
     /// the retrieval worked, so the field's presence never has to be tested.
+    /// `hint` is its remedy: a command that failed as well ends the job with
+    /// its own exit code and no envelope that could carry it.
     pub(crate) fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "files": self.files,
             "unmatched_out": self.unmatched_out,
             "unmatched_write_back": self.unmatched_write_back,
             "error": self.error.as_ref().map(|e| e.message.clone()),
+            "hint": self.error.as_ref().and_then(|e| e.hint.clone()),
         })
     }
 
@@ -248,13 +251,17 @@ where
     };
 
     match result {
-        Ok(outcome) => finish_job(&req, outcome).await,
+        Ok(mut outcome) => finish_job(&req, &mut outcome).await,
         Err(error) => {
-            let failure = ApiFailure::from_error(&error);
+            let mut failure = ApiFailure::from_error(&error);
             if req.keep {
                 eprintln!("[job] failed, keeping {}: {}", req.name, failure.message);
             } else {
-                report_secondary_cleanup_failure(cleanup_vm(&req).await);
+                let cleanup_failure = cleanup_vm(&req).await;
+                if cleanup_failure.is_none() {
+                    failure.job_destroyed_vm();
+                }
+                report_secondary_cleanup_failure(cleanup_failure);
             }
             JobTermination::Failure(failure)
         }
@@ -343,17 +350,16 @@ async fn execute_created_job(
     };
     let timeout = husker_core::default_ready_timeout(boot_mode);
     if !wait_for_vm_ready(daemon, name, timeout).await? {
-        let diagnosis = boot_diagnosis(daemon, name).await;
-        return Err(ApiFailure::with_kind(
+        let mut failure = ApiFailure::with_kind(
             CliErrorKind::Timeout,
             format!(
-                "timed out after {}s waiting for VM '{name}' to become ready{}",
-                timeout.as_secs(),
-                diagnosis.console_block()
+                "timed out after {}s waiting for VM '{name}' to become ready",
+                timeout.as_secs()
             ),
-            Some(diagnosis.hint),
-        )
-        .into());
+            None,
+        );
+        failure.attach_boot(boot_diagnosis(daemon, name).await);
+        return Err(failure.into());
     }
 
     // 2.4 Apply per-VM DNS / host overrides before running the command.
@@ -495,7 +501,23 @@ fn render_job_exec_event(event: DaemonExecEvent) -> Result<()> {
     Ok(())
 }
 
-async fn finish_job(req: &JobRequest<'_>, outcome: JobOutcome) -> JobTermination {
+async fn finish_job(req: &JobRequest<'_>, outcome: &mut JobOutcome) -> JobTermination {
+    let cleanup_failure = if req.keep {
+        None
+    } else {
+        cleanup_vm(req).await
+    };
+    // Hints about a VM that no longer exists cannot be followed.
+    if !req.keep
+        && cleanup_failure.is_none()
+        && let Some(failure) = outcome
+            .retrieval
+            .as_mut()
+            .and_then(|retrieval| retrieval.error.as_mut())
+    {
+        failure.job_destroyed_vm();
+    }
+
     let retrieval_failure = outcome.retrieval.as_ref().and_then(Retrieval::failure);
     let exit_code = outcome.exec.exit_code;
     let mut termination = if exit_code != 0 {
@@ -503,18 +525,15 @@ async fn finish_job(req: &JobRequest<'_>, outcome: JobOutcome) -> JobTermination
             && req.output == OutputFormat::Text
         {
             eprintln!("[job] note: {}", failure.message);
+            if let Some(hint) = &failure.hint {
+                eprintln!("[job] hint: {hint}");
+            }
         }
         JobTermination::Exit(exit_code.clamp(1, 255))
     } else if let Some(failure) = retrieval_failure.as_ref() {
         JobTermination::Failure(failure.clone())
     } else {
         JobTermination::Success
-    };
-
-    let cleanup_failure = if req.keep {
-        None
-    } else {
-        cleanup_vm(req).await
     };
     if let Some(failure) = cleanup_failure.as_ref() {
         if matches!(&termination, JobTermination::Success) {
@@ -526,7 +545,7 @@ async fn finish_job(req: &JobRequest<'_>, outcome: JobOutcome) -> JobTermination
 
     let delivered = render_outcome(
         req,
-        &outcome,
+        outcome,
         retrieval_failure.as_ref(),
         !matches!(&termination, JobTermination::Success),
     );
@@ -727,18 +746,25 @@ async fn retrieve_outputs(
         {
             GuestFile::Read(bytes) => bytes,
             GuestFile::Failed(failure) => {
+                // An agent that is gone says nothing about the manifest, and
+                // the daemon names where to look.
+                let hint = if failure.refused_as("agent_not_ready") {
+                    failure.hint.clone()
+                } else {
+                    Some(
+                        "the sandbox writes one numeric index per unmatched pattern after the \
+                         command finishes; keep its shell wrapper running and do not modify \
+                         the retrieval manifest"
+                            .to_string(),
+                    )
+                };
                 return Ok(Retrieval {
                     error: Some(ApiFailure {
                         message: format!(
                             "could not read the retrieval manifest from VM '{name}': {}",
                             failure.message
                         ),
-                        hint: Some(
-                            "the sandbox writes one numeric index per unmatched pattern after the \
-                         command finishes; keep its shell wrapper running and do not modify \
-                         the retrieval manifest"
-                                .to_string(),
-                        ),
+                        hint,
                         ..failure
                     }),
                     ..Retrieval::default()
@@ -1925,16 +1951,16 @@ mod tests {
              [    0.9] virtio_net: Invalid module format\n[    1.0] boot stalled"
         );
         assert_eq!(
-            diagnosis.hint,
+            diagnosis.hint(),
             format!(
                 "run `husker logs --source serial job-x` for the full guest console; {}",
                 husker_core::boot_console_hint(console).unwrap()
             )
         );
         assert!(
-            !diagnosis.hint.contains("---"),
+            !diagnosis.hint().contains("---"),
             "the console belongs in the message, not the hint: {}",
-            diagnosis.hint
+            diagnosis.hint()
         );
         server.abort();
     }
@@ -2055,6 +2081,252 @@ mod tests {
         server.abort();
     }
 
+    /// A daemon whose guest stopped while booting, and whose destroy route
+    /// answers `delete_status`.
+    fn stopped_during_boot_stub(delete_status: StatusCode, console: &'static str) -> Router {
+        serial_console_route(console)
+            .route(
+                "/v1/vms",
+                post(|| async { (StatusCode::CREATED, Json(running_vm_response())) }),
+            )
+            .route(
+                "/v1/vms/{name}",
+                axum::routing::delete(move || async move { delete_status }),
+            )
+            .route(
+                "/v1/vms/{name}/ready",
+                get(|| async {
+                    (
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "kind": "invalid_state",
+                            "message": "VM 'job-x' is stopped, expected running",
+                            "hint": "start VM 'job-x' first",
+                            "details": {"vm": "job-x", "actual": "stopped", "expected": "running"}
+                        })),
+                    )
+                }),
+            )
+    }
+
+    /// The failure of a job whose guest stopped while booting.
+    async fn failed_boot(
+        keep: bool,
+        delete_status: StatusCode,
+        console: &'static str,
+    ) -> ApiFailure {
+        let (api_url, server) = serve_stub(stopped_during_boot_stub(delete_status, console)).await;
+        let daemon = DaemonClient::new(&api_url, None);
+        let body = serde_json::json!({"name": "job-x"});
+        let command = vec!["true".to_string()];
+        let secret_env = HashMap::new();
+        let mut request = base_request(&daemon, &body, &command, &secret_env);
+        request.keep = keep;
+        let termination = run_job_with_interrupt(request, std::future::pending()).await;
+        server.abort();
+        match termination {
+            JobTermination::Failure(failure) => failure,
+            _ => panic!("a guest that stopped during boot fails the job"),
+        }
+    }
+
+    /// Once the job has destroyed its VM, no hint may send the user to it: the
+    /// evidence stays in the message, and the way to see more is `--keep`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_boot_does_not_point_at_the_vm_the_job_destroyed() {
+        const CONSOLE: &str = "[    0.9] virtio_net: Invalid module format\n";
+        for gone in [StatusCode::OK, StatusCode::NOT_FOUND] {
+            let failure = failed_boot(false, gone, CONSOLE).await;
+
+            assert!(
+                failure
+                    .message
+                    .contains("virtio_net: Invalid module format"),
+                "{}",
+                failure.message
+            );
+            assert_eq!(
+                failure.hint,
+                Some(format!(
+                    "the job destroyed its VM and the full console with it; \
+                     re-run with --keep to inspect them; {}",
+                    husker_core::boot_console_hint(CONSOLE).unwrap()
+                )),
+                "destroy answered {gone}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_silent_failed_boot_says_the_console_was_empty() {
+        let failure = failed_boot(false, StatusCode::OK, "").await;
+
+        assert_eq!(
+            failure.hint.as_deref(),
+            Some(
+                "the guest serial console had no output, and the job destroyed its VM; \
+                 re-run with --keep to inspect it"
+            )
+        );
+    }
+
+    /// While the VM still exists, because `--keep` was given or because the
+    /// destroy failed, its log is the place to look.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_boot_points_at_the_log_of_a_vm_that_still_exists() {
+        for (keep, delete_status) in [
+            (true, StatusCode::OK),
+            (false, StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let failure = failed_boot(keep, delete_status, "[    1.0] halted\n").await;
+
+            assert_eq!(
+                failure.hint.as_deref(),
+                Some(
+                    "start VM 'job-x' first; \
+                     run `husker logs --source serial job-x` for the full guest console"
+                ),
+                "keep {keep}, destroy answered {delete_status}"
+            );
+        }
+    }
+
+    /// The daemon's answer when the guest agent stops responding.
+    fn agent_not_ready() -> serde_json::Value {
+        serde_json::json!({
+            "kind": "agent_not_ready",
+            "message": "agent not ready: agent not ready after 30s\nguest panicked",
+            "hint": AGENT_NOT_READY_HINT,
+        })
+    }
+
+    const AGENT_NOT_READY_HINT: &str = "retry after the VM boot sequence has completed, or \
+         run `husker logs --source serial job-x` for the full guest console";
+
+    /// An agent that stops responding after the VM was ready is diagnosed by
+    /// the daemon, whose hint names the VM just as a failed boot's does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_agent_points_at_the_vm_only_while_it_exists() {
+        for (keep, delete_status, hint) in [
+            (false, StatusCode::OK, crate::JOB_DESTROYED_VM_HINT),
+            (true, StatusCode::OK, AGENT_NOT_READY_HINT),
+            (
+                false,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                AGENT_NOT_READY_HINT,
+            ),
+        ] {
+            let app = Router::new()
+                .route(
+                    "/v1/vms",
+                    post(|| async { (StatusCode::CREATED, Json(running_vm_response())) }),
+                )
+                .route(
+                    "/v1/vms/{name}",
+                    axum::routing::delete(move || async move { delete_status }),
+                )
+                .route(
+                    "/v1/vms/{name}/ready",
+                    get(|| async { Json(ready_response()) }),
+                )
+                .route(
+                    "/v1/vms/{name}/exec",
+                    post(|| async { (StatusCode::SERVICE_UNAVAILABLE, Json(agent_not_ready())) }),
+                );
+            let (api_url, server) = serve_stub(app).await;
+            let daemon = DaemonClient::new(&api_url, None);
+            let body = serde_json::json!({"name": "job-x"});
+            let command = vec!["true".to_string()];
+            let secret_env = HashMap::new();
+            let mut request = base_request(&daemon, &body, &command, &secret_env);
+            request.keep = keep;
+
+            let termination = run_job_with_interrupt(request, std::future::pending()).await;
+
+            server.abort();
+            let JobTermination::Failure(failure) = termination else {
+                panic!("a job whose agent is lost fails: {termination:?}");
+            };
+            assert!(failure.message.contains("guest panicked"), "{failure:?}");
+            assert_eq!(
+                failure.hint.as_deref(),
+                Some(hint),
+                "keep {keep}, destroy answered {delete_status}"
+            );
+        }
+    }
+
+    /// The agent can also be lost while the outputs are copied back, after a
+    /// command that succeeded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outputs_lost_with_the_agent_do_not_point_at_a_destroyed_vm() {
+        for (keep, delete_status, hint) in [
+            (false, StatusCode::OK, crate::JOB_DESTROYED_VM_HINT),
+            (true, StatusCode::OK, AGENT_NOT_READY_HINT),
+            (
+                false,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                AGENT_NOT_READY_HINT,
+            ),
+        ] {
+            let app = lifecycle_stub(0, delete_status, Arc::default()).route(
+                "/v1/vms/{name}/files/read",
+                post(|| async { (StatusCode::SERVICE_UNAVAILABLE, Json(agent_not_ready())) }),
+            );
+            let (api_url, server) = serve_stub(app).await;
+            let daemon = DaemonClient::new(&api_url, None);
+            let host = tempfile::tempdir().unwrap();
+            let out = [PathBuf::from("dist")];
+            let lost = retrieve_outputs(
+                &daemon,
+                "job-x",
+                host.path(),
+                &out,
+                &out,
+                OutputLimits::default(),
+            )
+            .await
+            .unwrap();
+            let body = serde_json::json!({"name": "job-x"});
+            let command = vec!["true".to_string()];
+            let secret_env = HashMap::new();
+            let mut request = base_request(&daemon, &body, &command, &secret_env);
+            request.keep = keep;
+            let mut outcome = JobOutcome {
+                exec: ExecResponse {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                },
+                streamed: false,
+                retrieval: Some(lost),
+            };
+            // A command that failed too ends the job without an envelope, so
+            // the retrieval itself has to carry the remedy.
+            assert_eq!(
+                outcome.retrieval.as_ref().unwrap().to_json()["hint"],
+                AGENT_NOT_READY_HINT
+            );
+
+            let termination = finish_job(&request, &mut outcome).await;
+
+            server.abort();
+            assert_eq!(
+                outcome.retrieval.as_ref().unwrap().to_json()["hint"],
+                hint,
+                "keep {keep}, destroy answered {delete_status}"
+            );
+            let JobTermination::Failure(failure) = termination else {
+                panic!("lost outputs fail the job: {termination:?}");
+            };
+            assert_eq!(
+                failure.hint.as_deref(),
+                Some(hint),
+                "keep {keep}, destroy answered {delete_status}"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_healthy_console_points_at_the_full_log_only() {
         let (api_url, server) = serve_stub(serial_console_route("[    1.0] login:\n")).await;
@@ -2064,7 +2336,7 @@ mod tests {
 
         assert_eq!(diagnosis.console_tail.as_deref(), Some("[    1.0] login:"));
         assert_eq!(
-            diagnosis.hint,
+            diagnosis.hint(),
             "run `husker logs --source serial job-x` for the full guest console"
         );
         server.abort();
@@ -2080,7 +2352,7 @@ mod tests {
         assert!(diagnosis.console_tail.is_none());
         assert_eq!(diagnosis.console_block(), "");
         assert_eq!(
-            diagnosis.hint,
+            diagnosis.hint(),
             "the guest serial console has no output yet; \
              run `husker logs --source serial job-x` to inspect it"
         );
