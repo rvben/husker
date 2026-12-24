@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.11](https://github.com/rvben/husker/compare/v0.5.10...v0.5.11) - 2026-12-24
+
+### Fixed
+
+- **core**: refuse a guest mount path with whitespace ([8c045be](https://github.com/rvben/husker/commit/8c045beaa14cb4b7677d0071dcfa761fd5b50799))
+- **agent**: end the boot of a rootfs started without husker.init=1 ([4467675](https://github.com/rvben/husker/commit/446767540149c13e54938711efb5ef846ccda2c7))
+- **agent**: keep an agent in a container inside a VM out of the supervisor role ([69cbda9](https://github.com/rvben/husker/commit/69cbda9572bd825c45d38b8a1d15d2b16507751c))
+- **agent-proto**: detect a rewrite within one timestamp tick while freezing files ([10610f8](https://github.com/rvben/husker/commit/10610f8e45867c6bb49dfa3997897da2d229217b))
+
 ## [0.5.10](https://github.com/rvben/husker/compare/v0.5.9...v0.5.10) - 2026-12-23
 
 ### Added
