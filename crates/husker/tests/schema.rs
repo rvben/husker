@@ -403,6 +403,7 @@ fn schema_effects_are_declared_per_command() {
         ("session cancel", "idempotent"),
         ("context use", "idempotent"),
         ("setup storage", "idempotent"),
+        ("setup storage-config", "idempotent"),
         ("desktop start", "idempotent"),
         ("desktop screenshot", "idempotent"),
         ("desktop status", "read_only"),

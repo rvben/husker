@@ -121,7 +121,7 @@ fn json_output_refusal(command: &Commands) -> Option<&'static str> {
             "an interactive shell is a byte stream; use `exec --output json` for a structured result"
         }
         Commands::Setup {
-            action: SetupAction::Storage { .. },
+            action: SetupAction::Storage { .. } | SetupAction::StorageConfig { .. },
         } => "storage setup reports its progress as text",
         Commands::Completions { .. } => "completions emit a shell script",
         Commands::GuestAgent => "the guest agent serves the host over vsock and prints nothing",
@@ -160,6 +160,13 @@ fn host_local_refusal(command: &Commands) -> Option<String> {
         Commands::Setup {
             action: SetupAction::Storage { .. },
         } => Some("setup storage runs on the daemon host; ssh to it and run there".to_string()),
+        Commands::Setup {
+            action: SetupAction::StorageConfig { .. },
+        } => Some(
+            "setup storage-config edits THIS machine's config file and cannot target a remote \
+             daemon; run it on the daemon host"
+                .to_string(),
+        ),
         Commands::Macos { .. } => Some(
             "macos commands manage images in THIS machine's husker data dir and cannot target a \
              remote context; run them on the Mac that runs the daemon"
@@ -726,24 +733,6 @@ fn which_on_path(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The managed config file the migration script edits: the first existing of
-/// the discovery order, else the system default.
-fn config_path_or_default() -> PathBuf {
-    let user = dirs_config_husker();
-    if user.exists() {
-        return user;
-    }
-    PathBuf::from("/etc/husker/config.toml")
-}
-
-/// `~/.config/husker/config.toml`.
-fn dirs_config_husker() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join(".config/husker/config.toml")
-}
-
 /// Derive a default catalog image name from an OCI reference: the last path
 /// component with its tag, sanitized (e.g. `alpine:3.20` -> `alpine-3.20`,
 /// `ghcr.io/o/img:v1` -> `img-v1`).
@@ -925,6 +914,31 @@ async fn run(cli: Cli) -> Result<()> {
         return match action {
             ConfigAction::Check => check_config(config_path.as_deref(), output),
         };
+    }
+    if let Commands::Setup {
+        action: SetupAction::StorageConfig { state_dir },
+    } = &command
+    {
+        // A saved default context says nothing about this file, but a daemon
+        // named on the command line does.
+        if (api_url.is_some() || context.is_some())
+            && !ResolvedDaemonTarget::resolve(
+                api_url.as_deref(),
+                context.as_deref(),
+                &load_contexts(),
+            )?
+            .is_local()
+            && let Some(msg) = host_local_refusal(&command)
+        {
+            exit_with_error(output, msg);
+        }
+        let config_file = resolve_config_path(config_path.as_deref());
+        husker::storage_setup::record_storage_config(&config_file, state_dir)?;
+        println!(
+            "recorded state_dir and storage_volume in {}",
+            config_file.display()
+        );
+        return Ok(());
     }
     if matches!(command, Commands::Schema) {
         let schema = structured_output("schema", &build_cli_schema())?;
@@ -2078,7 +2092,9 @@ async fn run(cli: Cli) -> Result<()> {
                 yes,
             } => {
                 use husker::storage_setup as ss;
-                let config = load_config(config_path.as_deref());
+                // The daemon refuses a config it cannot use, so planning a
+                // migration of the default data dir from one would be wrong.
+                let config = load_config_strict(config_path.as_deref())?;
                 let data_dir = config.data_dir.clone();
                 let images_dir = data_dir.join("images");
                 let vms_dir = data_dir.join("vms");
@@ -2098,6 +2114,8 @@ async fn run(cli: Cli) -> Result<()> {
                     }),
                     rsync_available: which_on_path("rsync"),
                     is_local_context: target.is_local(),
+                    configured_state_dir: config.state_dir.clone(),
+                    husker_bin: std::env::current_exe().context("locating the husker binary")?,
                 };
                 let opts = ss::StorageSetupOptions {
                     state_dir,
@@ -2110,7 +2128,9 @@ async fn run(cli: Cli) -> Result<()> {
                     },
                     thin,
                 };
-                let config_file = config_path_or_default();
+                // Absolute, because the script runs from any directory.
+                let config_file = std::path::absolute(resolve_config_path(config_path.as_deref()))
+                    .context("resolving the config path")?;
                 let api_addr = target
                     .api_url()
                     .strip_prefix("http://")
@@ -2173,6 +2193,9 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 }
                 Ok(())
+            }
+            SetupAction::StorageConfig { .. } => {
+                unreachable!("setup storage-config handled before target resolution")
             }
         },
         Commands::Doctor => {
@@ -6499,6 +6522,7 @@ mod tests {
             vec!["husker", "shell", "vm"],
             vec!["husker", "logs", "vm", "--follow"],
             vec!["husker", "setup", "storage"],
+            vec!["husker", "setup", "storage-config", "--state-dir", "/s"],
             vec!["husker", "completions", "bash"],
             vec!["husker", "guest-agent"],
         ] {
@@ -6538,6 +6562,7 @@ mod tests {
             vec!["husker", "daemon"],
             vec!["husker", "shell", "vm"],
             vec!["husker", "setup", "storage"],
+            vec!["husker", "setup", "storage-config", "--state-dir", "/s"],
             vec!["husker", "completions", "bash"],
             vec!["husker", "guest-agent"],
             vec!["husker", "logs", "vm", "--follow"],

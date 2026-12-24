@@ -281,7 +281,12 @@ fn enrich_v0_3(schema: &mut serde_json::Value) {
 
         if matches!(
             name.as_str(),
-            "daemon" | "shell" | "setup storage" | "completions" | "guest-agent"
+            "daemon"
+                | "shell"
+                | "setup storage"
+                | "setup storage-config"
+                | "completions"
+                | "guest-agent"
         ) {
             object.insert("output_kind".into(), serde_json::json!("opaque"));
             object.insert("media_type".into(), serde_json::json!("text/plain"));

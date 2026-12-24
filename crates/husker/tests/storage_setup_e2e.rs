@@ -23,9 +23,7 @@ fn generated_script_migrates_and_data_survives() {
     std::fs::write(data_dir.join("husker.db"), b"fake-sqlite").unwrap();
     std::fs::write(data_dir.join("images/base.ext4"), vec![7u8; 1024 * 1024]).unwrap();
 
-    // A config WITH a [table] section: proves the config-write inserts the
-    // top-level keys BEFORE the section (a naive append would land them inside
-    // [profiles.demo] and break the daemon's config parse).
+    // A config with a table, which top-level keys have to precede.
     let config_file = root.path().join("config.toml");
     std::fs::write(
         &config_file,
@@ -44,6 +42,8 @@ fn generated_script_migrates_and_data_survives() {
         thin: false,
         config_file: config_file.clone(),
         api_addr: "127.0.0.1:59999".into(), // nothing listening
+        husker_bin: env!("CARGO_BIN_EXE_husker").into(),
+        state_dir_configured: false,
     };
     let script = husker::storage_setup::render_migration_script(&plan);
     let script_path = root.path().join("migrate.sh");
@@ -78,23 +78,16 @@ fn generated_script_migrates_and_data_survives() {
     let backup = format!("{}.pre-reflink.bak", data_dir.display());
     assert!(Path::new(&backup).exists(), "original backup missing");
 
-    // Config-write must have inserted the top-level keys BEFORE the [table],
-    // leaving the file valid TOML with the existing section intact.
-    let cfg = std::fs::read_to_string(&config_file).expect("config readable");
-    assert!(
-        cfg.contains("storage_volume = true"),
-        "storage_volume not written"
-    );
-    assert!(
-        cfg.contains("[profiles.demo]"),
-        "existing section not preserved"
-    );
-    let sd = cfg.find("state_dir").expect("state_dir written to config");
-    let sec = cfg.find("[profiles.demo]").expect("section present");
-    assert!(
-        sd < sec,
-        "state_dir must be a top-level key before the [table]"
-    );
+    // The two settings are top-level keys and the rest of the config is as it was.
+    let cfg: toml::Table = std::fs::read_to_string(&config_file)
+        .expect("config readable")
+        .parse()
+        .expect("config is valid TOML");
+    let state_dir = root.path().join("state");
+    assert_eq!(cfg["state_dir"].as_str(), state_dir.to_str());
+    assert_eq!(cfg["storage_volume"].as_bool(), Some(true));
+    assert_eq!(cfg["dns_servers"][0].as_str(), Some("192.0.2.1"));
+    assert_eq!(cfg["profiles"]["demo"]["rootfs"].as_str(), Some("x"));
 
     // Cleanup: unmount + remove (best-effort; warn on failure so loop mounts do
     // not silently linger on the test host).

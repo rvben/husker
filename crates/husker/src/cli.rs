@@ -1007,6 +1007,13 @@ pub(crate) enum SetupAction {
         #[arg(long)]
         yes: bool,
     },
+    /// Record the storage volume in this machine's config file (run by the
+    /// migration script)
+    StorageConfig {
+        /// Where the DB + runtime live; refused if the config names another
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -2068,6 +2075,7 @@ pub(crate) const COMMAND_CONTRACTS: &[CommandContract] = &[
     CommandContract::self_describing("schema", Effects::ReadOnly),
     CommandContract::object("capabilities", Effects::ReadOnly, CAPABILITIES_OUTPUT),
     CommandContract::unsupported("setup storage", Effects::Idempotent),
+    CommandContract::unsupported("setup storage-config", Effects::Idempotent),
     CommandContract::object("doctor", Effects::ReadOnly, DOCTOR_OUTPUT),
     CommandContract::object("bundle freeze", Effects::Idempotent, BUNDLE_OUTPUT),
     CommandContract::object("bundle verify", Effects::ReadOnly, BUNDLE_OUTPUT),
