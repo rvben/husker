@@ -775,6 +775,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             // `none` passes no `ip=`, so the guest configures nothing.
             let base = direct_kernel_base_args(guest_ip, gateway, netmask, initrd_path.is_some());
             let mut args = apply_boot_init(&base, boot_init.as_deref());
+            append_guest_exit_arg(&mut args, backend_selection.backend());
             append_host_share_args(&mut args, &host_shares);
             Some(args)
         };
@@ -1225,6 +1226,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         let kernel_str = kernel.to_string_lossy().into_owned();
         let rootfs_str = rootfs.to_string_lossy().into_owned();
         let mut kernel_args = String::from(husker_vmm::VZ_DIRECT_KERNEL_ARGS);
+        append_guest_exit_arg(&mut kernel_args, backend_selection.backend());
         append_host_share_args(&mut kernel_args, &host_shares);
         let volume_path = volume_attachment.as_ref().map(|(_, p)| p.clone());
         let vm_config = husker_vmm::VmConfig {

@@ -133,6 +133,49 @@ pub enum GuestPowerAction {
     PowerOff,
 }
 
+/// Kernel command-line key through which the host names the power action that
+/// ends this guest's VM: `husker.exit=reboot` or `husker.exit=poweroff`. A
+/// guest that must end its own boot reads it there, because no `Shutdown`
+/// request carries the action on that path.
+pub const GUEST_EXIT_CMDLINE_KEY: &str = "husker.exit";
+
+impl GuestPowerAction {
+    /// The kernel command-line argument naming this action, or `None` for
+    /// `Flush`, which does not end the guest.
+    pub fn exit_cmdline_arg(self) -> Option<String> {
+        let value = match self {
+            GuestPowerAction::Flush => return None,
+            GuestPowerAction::Reboot => "reboot",
+            GuestPowerAction::PowerOff => "poweroff",
+        };
+        Some(format!("{GUEST_EXIT_CMDLINE_KEY}={value}"))
+    }
+
+    /// The action the last `husker.exit=` argument in `cmdline` names, or
+    /// `None` when there is none (a daemon that predates the key wrote the
+    /// cmdline) or its value is unknown.
+    pub fn named_in_exit_cmdline(cmdline: &str) -> Option<Self> {
+        let prefix = format!("{GUEST_EXIT_CMDLINE_KEY}=");
+        match cmdline
+            .split_whitespace()
+            .filter_map(|token| token.strip_prefix(prefix.as_str()))
+            .next_back()?
+        {
+            "reboot" => Some(GuestPowerAction::Reboot),
+            "poweroff" => Some(GuestPowerAction::PowerOff),
+            _ => None,
+        }
+    }
+
+    /// The action a `husker.exit=` argument in `cmdline` names
+    /// ([`Self::named_in_exit_cmdline`]), or else `Reboot`, which ends a VM on
+    /// Firecracker, the backend daemons that predate the key boot direct
+    /// kernels on by default.
+    pub fn from_exit_cmdline(cmdline: &str) -> Self {
+        Self::named_in_exit_cmdline(cmdline).unwrap_or(GuestPowerAction::Reboot)
+    }
+}
+
 /// Messages sent from the guest agent back to the host.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -559,6 +602,13 @@ pub const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 
 /// Default vsock port the guest agent listens on.
 pub const AGENT_VSOCK_PORT: u32 = 52;
+
+/// Text the guest agent writes to the serial console when it was started as
+/// PID 1 without the `husker.init=1` kernel marker, just before it ends the
+/// guest. The host matches it in the console tail of the failed boot to
+/// explain the failure.
+pub const UNPREPARED_INIT_CONSOLE_MARKER: &str =
+    "husker-agent started as PID 1 without husker.init=1";
 
 /// Wire-protocol version implemented by this build of the agent and host.
 ///
@@ -1332,6 +1382,50 @@ mod tests {
             }
         ));
         assert_eq!(GuestPowerAction::default(), GuestPowerAction::Flush);
+    }
+
+    #[test]
+    fn guest_exit_action_round_trips_through_the_kernel_cmdline() {
+        for action in [GuestPowerAction::Reboot, GuestPowerAction::PowerOff] {
+            let arg = action.exit_cmdline_arg().unwrap();
+            let cmdline = format!("console=ttyS0 reboot=k panic=1 {arg} root=/dev/vda rw");
+            assert_eq!(GuestPowerAction::from_exit_cmdline(&cmdline), action);
+        }
+        assert_eq!(
+            GuestPowerAction::PowerOff.exit_cmdline_arg().as_deref(),
+            Some("husker.exit=poweroff")
+        );
+        assert_eq!(GuestPowerAction::Flush.exit_cmdline_arg(), None);
+    }
+
+    #[test]
+    fn guest_exit_action_defaults_to_reboot() {
+        for cmdline in [
+            "",
+            "console=ttyS0 reboot=k panic=1",
+            "husker.exit=halt",
+            "husker.exit=",
+            "xhusker.exit=poweroff",
+        ] {
+            assert_eq!(
+                GuestPowerAction::from_exit_cmdline(cmdline),
+                GuestPowerAction::Reboot,
+                "{cmdline:?}"
+            );
+            assert_eq!(
+                GuestPowerAction::named_in_exit_cmdline(cmdline),
+                None,
+                "{cmdline:?} names no action"
+            );
+        }
+        assert_eq!(
+            GuestPowerAction::named_in_exit_cmdline("console=ttyS0 husker.exit=reboot"),
+            Some(GuestPowerAction::Reboot)
+        );
+        assert_eq!(
+            GuestPowerAction::from_exit_cmdline("husker.exit=reboot husker.exit=poweroff"),
+            GuestPowerAction::PowerOff
+        );
     }
 
     #[test]

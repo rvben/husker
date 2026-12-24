@@ -4732,7 +4732,7 @@ mod kernel_args_composition {
         assert_eq!(
             cfg.kernel_args.as_deref(),
             Some(
-                "console=hvc0 root=/dev/vda rw init=/sbin/init init_on_free=1 husker.share=fs0=/src:ro husker.share=fs1=/out"
+                "console=hvc0 root=/dev/vda rw init=/sbin/init init_on_free=1 husker.exit=poweroff husker.share=fs0=/src:ro husker.share=fs1=/out"
             )
         );
         assert_eq!(cfg.host_shares.len(), 2);

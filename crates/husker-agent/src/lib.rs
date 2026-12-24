@@ -856,6 +856,147 @@ pub fn is_supervisor_mode(is_pid1: bool, kernel_cmdline: &str, nested_pid_namesp
             .any(|t| t == "husker.init=1")
 }
 
+/// What the agent process does at startup, from its [`StartupEvidence`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupRole {
+    /// PID 1 with `husker.init=1`: set up the guest, then supervise the agent.
+    Supervisor,
+    /// Started by an init system that already set up the guest, PID 1 behind
+    /// an init, init wrapper or initramfs that set the guest up and then
+    /// exec'd the agent, or PID 1 without `husker.init=1` somewhere that is
+    /// not a husker VM's init (a container or other nested PID namespace, a
+    /// host-side Unix socket): serve requests.
+    Server,
+    /// PID 1 of the VM without `husker.init=1` that nothing set up: the
+    /// kernel ran the agent itself as init (an OCI rootfs links `/sbin/init`
+    /// to it), or whatever ran before it left no `/dev/null` (husker's own
+    /// initramfs unmounts `/dev` before it hands over to `/sbin/init`).
+    /// Serving here would answer readiness while every exec fails, so the
+    /// agent ends the guest instead.
+    UnpreparedInit,
+}
+
+/// What the agent knows about how it was started. Evidence it could not read
+/// is recorded as absent (an empty cmdline, `false`), and absent evidence
+/// never makes it end a guest.
+#[derive(Debug, Clone, Copy)]
+pub struct StartupEvidence<'a> {
+    pub is_pid1: bool,
+    /// `/proc/cmdline`.
+    pub kernel_cmdline: &'a str,
+    /// The target of `/proc/self/ns/pid`. A container inside the VM sees the
+    /// VM's cmdline, but its link proves a nested PID namespace
+    /// ([`is_nested_pid_namespace`]); only the VM's own init has the link of
+    /// the initial one ([`is_initial_pid_namespace`]).
+    pub pid_namespace_link: Option<&'a str>,
+    /// The file the kernel log says it ran as init ([`kernel_log_init`])
+    /// resolves to this executable, and `/` is still the root filesystem it
+    /// ran from ([`root_is_device`]), so no init, init wrapper or initramfs
+    /// ran before the agent.
+    pub kernel_ran_agent: bool,
+    /// `/dev/null` is proven not to exist, so no command can be spawned.
+    pub dev_null_missing: bool,
+    /// `HUSKER_AGENT_SOCKET` names a Unix socket to serve on (a host).
+    pub unix_socket: bool,
+}
+
+/// Whether the process runs in the kernel's initial PID namespace, from the
+/// target of `/proc/self/ns/pid`. Only that link proves it: a link that could
+/// not be read (`None`) leaves the namespace unknown, which never counts.
+pub fn is_initial_pid_namespace(pid_namespace_link: Option<&str>) -> bool {
+    pid_namespace_link == Some(INITIAL_PID_NAMESPACE_LINK)
+}
+
+/// The init the kernel ran from the root filesystem it mounted itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelInit<'a> {
+    /// The path the kernel ran, in that root filesystem.
+    pub path: &'a str,
+    /// The device of that root filesystem, as `major:minor`.
+    pub root_device: &'a str,
+}
+
+/// The [`KernelInit`] a kernel log (as `syslog(2)` `SYSLOG_ACTION_READ_ALL`
+/// returns it) records. The kernel logs `Run <path> as init process` before
+/// each attempt (`run_init_process` in `init/main.c`) and stops at the first
+/// that succeeds, so the last such line names the init that runs. `None`
+/// without such a line, or when the kernel had not mounted a root filesystem
+/// before it (`VFS: Mounted root (...) on device <major>:<minor>.`, logged by
+/// `mount_root`): an initramfs's `/init` lives in the initramfs, and after it
+/// hands over, the same path may name another file.
+pub fn kernel_log_init(kernel_log: &str) -> Option<KernelInit<'_>> {
+    let mut lines = kernel_log.lines().rev();
+    let path = lines.find_map(|line| {
+        let head = line.trim_end().strip_suffix(" as init process")?;
+        let (before, path) = head.rsplit_once(' ')?;
+        // `<6>[    0.512345] Run /sbin/init`, or `<6>Run /sbin/init`
+        // without printk timestamps.
+        (before.ends_with("] Run") || before.ends_with(">Run") || before == "Run").then_some(path)
+    })?;
+    let root_device = lines.find_map(|line| {
+        let (_, mounted) = line.split_once("VFS: Mounted root (")?;
+        let (_, device) = mounted.trim_end().rsplit_once(" on device ")?;
+        device.strip_suffix('.')
+    })?;
+    Some(KernelInit { path, root_device })
+}
+
+/// Whether `/` is the whole filesystem on `device` (`major:minor`), according
+/// to `/proc/self/mountinfo`. An init that moved the process to another root
+/// (`pivot_root`, `chroot`) leaves a `/` on another device, one that shows a
+/// subdirectory, or none that is a mount point.
+pub fn root_is_device(mountinfo: &str, device: &str) -> bool {
+    // `<id> <parent> <major:minor> <root> <mount point> ...`; of mounts
+    // stacked on one mount point, the last is the visible one.
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ').skip(2);
+            Some((fields.next()?, fields.next()?, fields.next()?))
+        })
+        .rfind(|(_, _, mount_point)| *mount_point == "/")
+        .is_some_and(|(mounted, root, _)| mounted == device && root == "/")
+}
+
+/// The agent's [`StartupRole`]. PID 1 without `husker.init=1` counts as an
+/// unprepared husker VM init only when it is PID 1 of the kernel's initial
+/// PID namespace, no Unix socket was given, the host named the power action
+/// that ends its VM (`husker.exit=`; a daemon that predates it could restart
+/// a QEMU guest ended with the default action, booting it again and again),
+/// and either the kernel ran the agent directly or `/dev/null` is missing.
+/// Anything less, the agent serves.
+pub fn startup_role(evidence: &StartupEvidence<'_>) -> StartupRole {
+    let nested = is_nested_pid_namespace(evidence.pid_namespace_link);
+    if is_supervisor_mode(evidence.is_pid1, evidence.kernel_cmdline, nested) {
+        StartupRole::Supervisor
+    } else if evidence.is_pid1
+        && is_initial_pid_namespace(evidence.pid_namespace_link)
+        && !evidence.unix_socket
+        && husker_agent_proto::GuestPowerAction::named_in_exit_cmdline(evidence.kernel_cmdline)
+            .is_some()
+        && (evidence.kernel_ran_agent || evidence.dev_null_missing)
+    {
+        StartupRole::UnpreparedInit
+    } else {
+        StartupRole::Server
+    }
+}
+
+/// The console message for [`StartupRole::UnpreparedInit`]: what happened and
+/// how to boot such an image so the supervisor runs.
+pub fn unprepared_init_message() -> String {
+    format!(
+        "{}: nothing set up this guest, so it cannot run commands; ending the \
+         guest. On a Linux daemon, boot this rootfs through the image that \
+         carries its boot_init (`husker image import-oci`, or \
+         `POST /v1/vms/{{vm}}/commit-image` from a VM booted off that image) \
+         instead of a copied or plainly imported file. Apple VZ boots apply no \
+         boot_init, so there use a rootfs with its own init. A rootfs whose \
+         own init starts the agent must mount /dev first",
+        husker_agent_proto::UNPREPARED_INIT_CONSOLE_MARKER
+    )
+}
+
 /// Places the calling process in a dedicated cgroup v2 leaf with a memory
 /// throttle, so the agent can never starve the workload of guest memory.
 /// `cgroup_root` is the mounted cgroup2 filesystem (normally /sys/fs/cgroup).
@@ -1873,6 +2014,209 @@ mod tests {
         assert!(role(Some("pid:[4026531836]")));
         assert!(role(None));
         assert!(role(Some("")));
+    }
+
+    /// Evidence of the boot the fix targets: the kernel ran the agent
+    /// directly as PID 1 of a husker VM, without `husker.init=1`, and nothing
+    /// mounted `/dev`.
+    fn unprepared_evidence(cmdline: &str) -> StartupEvidence<'_> {
+        StartupEvidence {
+            is_pid1: true,
+            kernel_cmdline: cmdline,
+            pid_namespace_link: Some(INITIAL_PID_NAMESPACE_LINK),
+            kernel_ran_agent: true,
+            dev_null_missing: true,
+            unix_socket: false,
+        }
+    }
+
+    /// The cmdline husker writes for a Linux direct-kernel boot without a
+    /// `boot_init`: no `init=`, so the kernel runs `/sbin/init`.
+    const UNPREPARED: &str = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw \
+         husker.exit=reboot";
+
+    #[test]
+    fn startup_role_refuses_pid1_without_the_marker() {
+        let base = unprepared_evidence(UNPREPARED);
+        assert_eq!(startup_role(&base), StartupRole::UnpreparedInit);
+        assert_eq!(
+            startup_role(&StartupEvidence {
+                dev_null_missing: false,
+                ..base
+            }),
+            StartupRole::UnpreparedInit,
+            "the kernel ran the agent itself on a kernel that mounts devtmpfs"
+        );
+        assert_eq!(
+            startup_role(&StartupEvidence {
+                kernel_ran_agent: false,
+                ..base
+            }),
+            StartupRole::UnpreparedInit,
+            "husker's initramfs handed over to /sbin/init with /dev unmounted"
+        );
+        assert_eq!(
+            startup_role(&unprepared_evidence(
+                "init=/sbin/init husker.init=10 husker.exit=poweroff"
+            )),
+            StartupRole::UnpreparedInit
+        );
+        let marked = "ro init=/usr/local/bin/husker-agent husker.init=1 husker.exit=reboot";
+        assert_eq!(
+            startup_role(&unprepared_evidence(marked)),
+            StartupRole::Supervisor
+        );
+    }
+
+    #[test]
+    fn startup_role_serves_unless_the_evidence_proves_an_unprepared_init() {
+        let serves = |evidence: StartupEvidence<'_>, case: &str| {
+            assert_eq!(startup_role(&evidence), StartupRole::Server, "{case}");
+        };
+        let base = unprepared_evidence(UNPREPARED);
+        serves(
+            StartupEvidence {
+                is_pid1: false,
+                ..base
+            },
+            "started by an init system (busybox inittab, systemd)",
+        );
+        let marked = "init=/usr/local/bin/husker-agent husker.init=1 husker.exit=reboot";
+        for cmdline in [UNPREPARED, marked] {
+            serves(
+                StartupEvidence {
+                    pid_namespace_link: Some("pid:[4026532308]"),
+                    ..unprepared_evidence(cmdline)
+                },
+                "PID 1 of a container inside a husker VM",
+            );
+        }
+        serves(
+            StartupEvidence {
+                pid_namespace_link: None,
+                ..base
+            },
+            "an unknown PID namespace",
+        );
+        assert_eq!(
+            startup_role(&StartupEvidence {
+                pid_namespace_link: None,
+                ..unprepared_evidence(marked)
+            }),
+            StartupRole::Supervisor,
+            "an unreadable namespace link does not cost a VM its supervisor"
+        );
+        serves(
+            StartupEvidence {
+                unix_socket: true,
+                ..base
+            },
+            "a host-side Unix socket",
+        );
+        serves(
+            StartupEvidence {
+                kernel_ran_agent: false,
+                dev_null_missing: false,
+                ..base
+            },
+            "an init wrapper or initramfs set the guest up, then exec'd the agent",
+        );
+        serves(
+            unprepared_evidence("console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw"),
+            "a daemon that predates husker.exit, which could not stop the VM",
+        );
+        serves(
+            unprepared_evidence("console=ttyS0 root=/dev/vda rw husker.exit=halt"),
+            "an unknown power action",
+        );
+    }
+
+    #[test]
+    fn kernel_log_init_is_the_init_the_kernel_ran_from_its_own_root() {
+        let ran = |path| {
+            Some(KernelInit {
+                path,
+                root_device: "254:0",
+            })
+        };
+        let direct = "<6>[    0.48] VFS: Mounted root (ext4 filesystem) on device 254:0.\n\
+                      <6>[    0.50] Freeing unused kernel image memory: 2048K\n\
+                      <6>[    0.51] Run /sbin/init as init process\n\
+                      <6>[    0.53] random: crng init done\n";
+        assert_eq!(kernel_log_init(direct), ran("/sbin/init"));
+        let initramfs = "<6>[    0.40] Unpacking initramfs...\n\
+                         <6>[    0.51] Run /init as init process\n";
+        assert_eq!(
+            kernel_log_init(initramfs),
+            None,
+            "an initramfs's /init names no file of the root it hands over to"
+        );
+        let fallback = "<6>[    0.51] Run /init as init process\n\
+                        <3>[    0.51] Failed to execute /init (error -2)\n\
+                        <6>[    0.55] VFS: Mounted root (ext4 filesystem) on device 254:0.\n\
+                        <6>[    0.60] Run /sbin/init as init process\n";
+        assert_eq!(kernel_log_init(fallback), ran("/sbin/init"));
+        assert_eq!(
+            kernel_log_init(
+                "<6>VFS: Mounted root (ext4 filesystem) readonly on device 254:0.\n\
+                 <6>Run /usr/local/bin/husker-agent as init process"
+            ),
+            ran("/usr/local/bin/husker-agent"),
+            "printk.time=0 drops the timestamp"
+        );
+        assert_eq!(
+            kernel_log_init(
+                "<6>[ 0.5] Run /sbin/init as init process\n\
+                 <6>[ 0.6] VFS: Mounted root (ext4 filesystem) on device 254:0.\n"
+            ),
+            None,
+            "a root mounted after the init ran is not the one it ran from"
+        );
+        assert_eq!(kernel_log_init(""), None);
+        assert_eq!(
+            kernel_log_init(
+                "<6>[ 0.4] VFS: Mounted root (ext4 filesystem) on device 254:0.\n\
+                 <6>[ 1.0] app: Rerun /x as init process\n"
+            ),
+            None,
+            "only the kernel's own line counts"
+        );
+    }
+
+    #[test]
+    fn root_is_device_only_for_the_whole_filesystem_the_kernel_mounted() {
+        let direct = "21 1 254:0 / / rw,relatime - ext4 /dev/root rw\n\
+                      22 21 0:5 / /dev rw - devtmpfs devtmpfs rw\n\
+                      23 21 0:21 / /proc rw - proc proc rw\n";
+        assert!(root_is_device(direct, "254:0"));
+        assert!(!root_is_device(direct, "254:16"));
+        assert!(!root_is_device(direct, "0:5"), "only / counts");
+        let pivoted = "30 1 0:25 / / rw - tmpfs tmpfs rw\n\
+                       21 30 254:0 / /old rw - ext4 /dev/root rw\n";
+        assert!(!root_is_device(pivoted, "254:0"), "pivot_root");
+        let subdirectory = "30 1 254:0 /new / rw - ext4 /dev/root rw\n";
+        assert!(!root_is_device(subdirectory, "254:0"), "a bind mount");
+        let covered = "21 1 254:0 / / rw - ext4 /dev/root rw\n\
+                       30 21 0:25 / / rw - tmpfs tmpfs rw\n";
+        assert!(!root_is_device(covered, "254:0"), "mounted over");
+        let chrooted = "23 21 0:21 / /proc rw - proc proc rw\n";
+        assert!(!root_is_device(chrooted, "254:0"), "chroot");
+        assert!(!root_is_device("", "254:0"), "unreadable");
+    }
+
+    #[test]
+    fn only_the_initial_pid_namespace_link_proves_it() {
+        assert!(is_initial_pid_namespace(Some("pid:[4026531836]")));
+        assert!(!is_initial_pid_namespace(Some("pid:[4026532308]")));
+        assert!(!is_initial_pid_namespace(None));
+    }
+
+    #[test]
+    fn unprepared_init_message_carries_the_console_marker() {
+        assert!(
+            unprepared_init_message()
+                .starts_with(husker_agent_proto::UNPREPARED_INIT_CONSOLE_MARKER)
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -1343,6 +1343,19 @@ fn apply_boot_init(base: &str, boot_init: Option<&str>) -> String {
     }
 }
 
+/// Append the `husker.exit=` argument naming the power action that makes
+/// `backend`'s VM process exit. A guest that ends its own boot (an agent
+/// started as PID 1 without `husker.init=1`, or a supervisor whose init
+/// failed) has no `Shutdown` request to carry that action, and the wrong one
+/// restarts a QEMU or Apple VZ guest in place, or leaves a Firecracker one
+/// halted.
+fn append_guest_exit_arg(args: &mut String, backend: husker_vmm::BackendKind) {
+    if let Some(arg) = husker_vmm::guest_power_action(backend).exit_cmdline_arg() {
+        args.push(' ');
+        args.push_str(&arg);
+    }
+}
+
 impl<B: VmmBackend> HuskerCore<B> {
     /// Run `work` on its own task so it finishes even when the caller stops
     /// waiting for it.
@@ -2294,7 +2307,21 @@ async fn inject_resolv_conf(rootfs: &std::path::Path, servers: &[String]) -> Res
 /// return a targeted remediation hint. This failure otherwise surfaces only as a
 /// generic "agent not ready" timeout (the guest never brings up vsock), which is
 /// opaque without reading the serial log.
-pub fn kernel_module_mismatch_hint(tail: &str) -> Option<&'static str> {
+///
+/// It also recognises a guest whose agent ended the boot because the kernel
+/// started it as PID 1 without `husker.init=1`: a rootfs booted without the
+/// boot_init its catalog image carries.
+pub fn boot_console_hint(tail: &str) -> Option<&'static str> {
+    if tail.contains(husker_agent_proto::UNPREPARED_INIT_CONSOLE_MARKER) {
+        return Some(
+            "a rootfs from an OCI image needs that image's boot_init, and a \
+             copied or plainly imported file has none; on a Linux daemon boot \
+             the image itself, or derive one with \
+             `POST /v1/vms/{vm}/commit-image`, which keeps it; Apple VZ boots \
+             apply no boot_init, so there use a rootfs with its own init; \
+             a rootfs whose own init starts the agent must mount /dev first",
+        );
+    }
     let mismatched = tail.contains("disagrees about version of symbol")
         || tail.contains("module_layout")
         || tail.contains("Invalid module format");
@@ -5188,6 +5215,30 @@ mod tests {
         assert!(full.contains("husker.init=1"));
     }
 
+    /// Each backend's cmdline names the action its VM process exits on, so a
+    /// guest that ends its own boot stops the VM on QEMU and Apple VZ too.
+    #[test]
+    fn guest_exit_arg_names_the_action_each_backend_exits_on() {
+        use husker_agent_proto::GuestPowerAction;
+        use husker_vmm::BackendKind;
+        for (backend, expected) in [
+            (BackendKind::Firecracker, GuestPowerAction::Reboot),
+            (BackendKind::Qemu, GuestPowerAction::PowerOff),
+            (BackendKind::AppleVz, GuestPowerAction::PowerOff),
+        ] {
+            let mut args = String::from("console=ttyS0 reboot=k panic=1");
+            append_guest_exit_arg(&mut args, backend);
+            assert_eq!(
+                GuestPowerAction::from_exit_cmdline(&args),
+                expected,
+                "{backend:?}: {args}"
+            );
+        }
+        let mut qemu = String::from("console=ttyS0");
+        append_guest_exit_arg(&mut qemu, BackendKind::Qemu);
+        assert_eq!(qemu, "console=ttyS0 husker.exit=poweroff");
+    }
+
     #[cfg(feature = "linux-net")]
     #[test]
     fn apply_boot_init_appends_supervisor_tokens_when_set() {
@@ -5488,17 +5539,30 @@ mod tests {
     }
 
     #[test]
-    fn kernel_module_mismatch_hint_detects_abi_failures() {
+    fn boot_console_hint_detects_abi_failures() {
         // The classic stale-baked-module signatures.
-        assert!(
-            kernel_module_mismatch_hint("vsock: disagrees about version of symbol module_layout")
-                .is_some()
+        let module = boot_console_hint("vsock: disagrees about version of symbol module_layout")
+            .expect("module hint");
+        assert!(module.contains("kernel modules"), "{module}");
+        assert!(boot_console_hint("insmod: ERROR: Invalid module format").is_some());
+        // A normal boot tail produces no hint.
+        assert!(boot_console_hint("husker-init: skipped virtio_blk (built-in)").is_none());
+    }
+
+    #[test]
+    fn boot_console_hint_explains_an_agent_started_as_init_without_the_marker() {
+        // The console tail of a guest whose agent refused to serve: the line the
+        // agent writes, followed by the kernel's reboot.
+        let tail = format!(
+            "husker-agent starting\nERROR husker_agent: {}\nreboot: Restarting system",
+            husker_agent::unprepared_init_message()
         );
-        assert!(kernel_module_mismatch_hint("insmod: ERROR: Invalid module format").is_some());
-        // A normal boot tail produces no module hint.
-        assert!(
-            kernel_module_mismatch_hint("husker-init: skipped virtio_blk (built-in)").is_none()
-        );
+        let hint = boot_console_hint(&tail).expect("unprepared-init hint");
+        assert!(hint.contains("boot_init"), "{hint}");
+        assert!(hint.contains("commit-image"), "{hint}");
+        // VZ boots ignore boot_init, so the catalog remedy is Linux-only.
+        assert!(hint.contains("Apple VZ"), "{hint}");
+        assert!(!hint.contains("kernel modules"), "{hint}");
     }
 
     #[test]

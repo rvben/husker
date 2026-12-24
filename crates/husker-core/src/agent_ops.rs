@@ -315,12 +315,12 @@ impl<B: VmmBackend> HuskerCore<B> {
         };
         match tail_last_lines(&path, BOOT_FAILURE_SERIAL_TAIL_LINES) {
             Some(tail) => {
-                let module_hint = kernel_module_mismatch_hint(&tail)
+                let console_hint = boot_console_hint(&tail)
                     .map(|h| format!("\nhint: {h}"))
                     .unwrap_or_default();
                 format!(
                     "\n--- guest serial console (last {BOOT_FAILURE_SERIAL_TAIL_LINES} lines) ---\n{tail}\n\
-                     hint: run `husker logs --source serial {name}` for the full guest console{module_hint}",
+                     hint: run `husker logs --source serial {name}` for the full guest console{console_hint}",
                 )
             }
             None => format!(

@@ -1928,7 +1928,7 @@ mod tests {
             diagnosis.hint,
             format!(
                 "run `husker logs --source serial job-x` for the full guest console; {}",
-                husker_core::kernel_module_mismatch_hint(console).unwrap()
+                husker_core::boot_console_hint(console).unwrap()
             )
         );
         assert!(
@@ -1936,6 +1936,122 @@ mod tests {
             "the console belongs in the message, not the hint: {}",
             diagnosis.hint
         );
+        server.abort();
+    }
+
+    /// A guest that ends its own boot leaves the VM stopped. The readiness
+    /// wait reports the refusal with the console that says why, instead of
+    /// the bare state conflict.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_vm_that_stopped_during_boot_reports_its_console_from_the_wait() {
+        let console = "husker-agent started as PID 1 without husker.init=1: ending the guest\n\
+                       reboot: Restarting system\n";
+        assert!(console.contains(husker_agent_proto::UNPREPARED_INIT_CONSOLE_MARKER));
+        let app = serial_console_route(console).route(
+            "/v1/vms/{name}/ready",
+            get(|| async {
+                (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "kind": "invalid_state",
+                        "message": "VM 'job-x' is stopped, expected running",
+                        "details": {"vm": "job-x", "actual": "stopped", "expected": "running"}
+                    })),
+                )
+            }),
+        );
+        let (api_url, server) = serve_stub(app).await;
+        let client = DaemonClient::new(&api_url, None);
+
+        let error = wait_for_vm_ready(&client, "job-x", std::time::Duration::from_secs(5))
+            .await
+            .expect_err("a stopped VM never becomes ready");
+        let failure = ApiFailure::from_error(&error);
+
+        assert_eq!(failure.refused_vm_state(), Some("stopped"));
+        assert!(
+            failure
+                .message
+                .starts_with("VM 'job-x' is stopped, expected running"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("reboot: Restarting system"),
+            "{}",
+            failure.message
+        );
+        let hint = failure.hint.expect("the wait names the remedy");
+        assert!(hint.contains("commit-image"), "{hint}");
+        server.abort();
+    }
+
+    /// A refusal that is not about the VM's state passes through unchanged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_missing_vm_fails_the_wait_without_a_console_block() {
+        let app = serial_console_route("unrelated console\n").route(
+            "/v1/vms/{name}/ready",
+            get(|| async {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(
+                        serde_json::json!({"kind": "not_found", "message": "VM 'job-x' not found"}),
+                    ),
+                )
+            }),
+        );
+        let (api_url, server) = serve_stub(app).await;
+        let client = DaemonClient::new(&api_url, None);
+
+        let error = wait_for_vm_ready(&client, "job-x", std::time::Duration::from_secs(5))
+            .await
+            .expect_err("a missing VM never becomes ready");
+        let failure = ApiFailure::from_error(&error);
+
+        assert!(failure.refused_as("not_found"), "{failure:?}");
+        assert!(
+            !failure.message.contains("guest serial console"),
+            "{}",
+            failure.message
+        );
+        server.abort();
+    }
+
+    /// A VM refused in a state other than stopped (suspended, with
+    /// auto-resume off) did not fail its boot: its earlier console is not
+    /// the reason, so the refusal passes through without it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_suspended_vm_fails_the_wait_without_a_console_block() {
+        let app = serial_console_route(
+            "husker-agent started as PID 1 without husker.init=1: ending the guest\n",
+        )
+        .route(
+            "/v1/vms/{name}/ready",
+            get(|| async {
+                (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "kind": "invalid_state",
+                        "message": "VM 'job-x' is suspended, expected running",
+                        "details": {"vm": "job-x", "actual": "suspended", "expected": "running"}
+                    })),
+                )
+            }),
+        );
+        let (api_url, server) = serve_stub(app).await;
+        let client = DaemonClient::new(&api_url, None);
+
+        let error = wait_for_vm_ready(&client, "job-x", std::time::Duration::from_secs(5))
+            .await
+            .expect_err("a suspended VM is refused");
+        let failure = ApiFailure::from_error(&error);
+
+        assert_eq!(failure.refused_vm_state(), Some("suspended"));
+        assert_eq!(
+            failure.message, "VM 'job-x' is suspended, expected running",
+            "the refusal passes through unchanged"
+        );
+        assert_eq!(failure.hint, None, "{:?}", failure.hint);
         server.abort();
     }
 

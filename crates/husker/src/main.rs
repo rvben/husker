@@ -353,9 +353,9 @@ pub(crate) async fn boot_diagnosis(daemon: &DaemonClient, name: &str) -> BootDia
         };
     }
     let mut hint = format!("run `husker logs --source serial {name}` for the full guest console");
-    if let Some(module_hint) = husker_core::kernel_module_mismatch_hint(tail) {
+    if let Some(console_hint) = husker_core::boot_console_hint(tail) {
         hint.push_str("; ");
-        hint.push_str(module_hint);
+        hint.push_str(console_hint);
     }
     BootDiagnosis {
         console_tail: Some(tail.to_string()),
@@ -503,7 +503,23 @@ pub(crate) async fn wait_for_vm_ready(
     let deadline = std::time::Instant::now() + timeout;
     let mut backoff = std::time::Duration::from_millis(25);
     loop {
-        if daemon.ready(name).await?.ready {
+        let response = match daemon.ready(name).await {
+            Ok(response) => response,
+            Err(error) => {
+                // A guest that ended its own boot leaves the VM stopped, and
+                // the reason is on its console: attach it to the refusal.
+                // Other refusals (a suspended VM, say) did not fail a boot.
+                let mut failure = ApiFailure::from_error(&error);
+                if failure.refused_vm_state() != Some("stopped") {
+                    return Err(error);
+                }
+                let diagnosis = boot_diagnosis(daemon, name).await;
+                failure.message.push_str(&diagnosis.console_block());
+                failure.add_hint(diagnosis.hint);
+                return Err(failure.into());
+            }
+        };
+        if response.ready {
             return Ok(true);
         }
         let now = std::time::Instant::now();
