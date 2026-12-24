@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.13](https://github.com/rvben/husker/compare/v0.5.12...v0.5.13) - 2026-12-24
+
+### Fixed
+
+- **cli**: stop pointing at the log of a VM that was already destroyed ([5af2d4b](https://github.com/rvben/husker/commit/5af2d4b23f9ae220b4bae17beeb423144763549c))
+
 ## [0.5.12](https://github.com/rvben/husker/compare/v0.5.11...v0.5.12) - 2026-12-24
 
 ### Fixed
