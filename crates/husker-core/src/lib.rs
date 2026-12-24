@@ -873,6 +873,9 @@ fn validate_host_path(kind: &str, path: &Path) -> Result<(), CoreError> {
 /// - A 2-part spec whose second part is exactly `ro` is treated as `host + read-only`
 ///   with the default guest path. A caller who wants both a custom guest path and
 ///   read-only access must supply all three parts: `host:guest:ro`.
+/// - The guest path, given or default, has no whitespace or control characters:
+///   it travels on the kernel command line, where whatever follows a space
+///   would become an argument of its own.
 /// - `tag` is derived as `format!("fs{index}")`.
 pub fn parse_mount_spec(spec: &str, index: usize) -> Result<husker_vmm::HostShare, String> {
     let parts: Vec<&str> = spec.splitn(3, ':').collect();
@@ -898,7 +901,7 @@ pub fn parse_mount_spec(spec: &str, index: usize) -> Result<husker_vmm::HostShar
             .unwrap_or("share");
         format!("/mnt/{basename}")
     };
-    match parts.as_slice() {
+    let share = match parts.as_slice() {
         [_host] => Ok(husker_vmm::HostShare {
             host: host_str.into(),
             guest: default_guest(),
@@ -949,7 +952,18 @@ pub fn parse_mount_spec(spec: &str, index: usize) -> Result<husker_vmm::HostShar
             })
         }
         _ => Err(format!("mount spec '{spec}': invalid format")),
+    }?;
+    if share
+        .guest
+        .contains(|c: char| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "mount spec {spec:?}: guest mount point {:?} must not contain whitespace \
+             or control characters; name another one as host:guest",
+            share.guest
+        ));
     }
+    Ok(share)
 }
 
 /// Tracks resources allocated during VM creation for rollback on failure.
@@ -8839,6 +8853,22 @@ exit "${HUSKER_FAKE_UMOUNT_EXIT:-0}"
                 "daemon defaults should have filled the service kernel/rootfs; got: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn parse_mount_spec_refuses_whitespace_in_the_guest_path() {
+        for spec in [
+            "/src:/dst husker.init=1",
+            "/src:/dst\tx:ro",
+            "/src:/dst\nx",
+            "/home/me/my files",
+        ] {
+            let error = parse_mount_spec(spec, 0).unwrap_err();
+            assert!(error.contains("whitespace"), "{spec:?}: {error}");
+        }
+        // The host path never reaches the kernel command line.
+        let share = parse_mount_spec("/home/me/my files:/files:ro", 0).unwrap();
+        assert_eq!(share.guest, "/files");
     }
 
     #[test]
