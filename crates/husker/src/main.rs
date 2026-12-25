@@ -19,6 +19,7 @@ mod config;
 mod daemon;
 mod daemon_client;
 mod daemon_target;
+mod desktop;
 mod dev;
 mod guest_file;
 mod job;
@@ -120,7 +121,7 @@ fn json_output_refusal(command: &Commands) -> Option<&'static str> {
             "an interactive shell is a byte stream; use `exec --output json` for a structured result"
         }
         Commands::Setup {
-            action: SetupAction::Storage { .. },
+            action: SetupAction::Storage { .. } | SetupAction::StorageConfig { .. },
         } => "storage setup reports its progress as text",
         Commands::Completions { .. } => "completions emit a shell script",
         Commands::GuestAgent => "the guest agent serves the host over vsock and prints nothing",
@@ -159,6 +160,13 @@ fn host_local_refusal(command: &Commands) -> Option<String> {
         Commands::Setup {
             action: SetupAction::Storage { .. },
         } => Some("setup storage runs on the daemon host; ssh to it and run there".to_string()),
+        Commands::Setup {
+            action: SetupAction::StorageConfig { .. },
+        } => Some(
+            "setup storage-config edits THIS machine's config file and cannot target a remote \
+             daemon; run it on the daemon host"
+                .to_string(),
+        ),
         Commands::Macos { .. } => Some(
             "macos commands manage images in THIS machine's husker data dir and cannot target a \
              remote context; run them on the Mac that runs the daemon"
@@ -310,16 +318,20 @@ fn merge_env(env_files: &[PathBuf], env_flags: Vec<String>) -> anyhow::Result<Ve
     Ok(merged)
 }
 
+/// Where to look next for a failure of a VM the job has destroyed since.
+pub(crate) const JOB_DESTROYED_VM_HINT: &str = "the job destroyed its VM and the full console \
+     with it; re-run with --keep to inspect them";
+
 /// What the guest serial console says about a VM that never became ready, so
 /// a `job` or `run` that times out waiting for boot is diagnosable without
 /// the user knowing to reach for `husker logs`. The console tail is evidence
-/// and belongs in the failure message; the remedy is a hint.
+/// and belongs in the failure message; the remedy is a hint, worded for
+/// whether the VM still exists when the user reads it.
+#[derive(Debug, Clone)]
 pub(crate) struct BootDiagnosis {
+    name: String,
     /// The last lines of the guest serial console, when it has any.
     pub(crate) console_tail: Option<String>,
-    /// Where to look next, naming a kernel module mismatch when the console
-    /// shows one.
-    pub(crate) hint: String,
 }
 
 impl BootDiagnosis {
@@ -330,6 +342,49 @@ impl BootDiagnosis {
             .as_deref()
             .map(|tail| format!("\n--- guest serial console (tail) ---\n{tail}"))
             .unwrap_or_default()
+    }
+
+    /// Where to look next while the VM exists.
+    pub(crate) fn hint(&self) -> String {
+        let name = &self.name;
+        self.with_remedy(match self.console_tail {
+            Some(_) => {
+                format!("run `husker logs --source serial {name}` for the full guest console")
+            }
+            None => format!(
+                "the guest serial console has no output yet; \
+                 run `husker logs --source serial {name}` to inspect it"
+            ),
+        })
+    }
+
+    /// Where to look next once a job has destroyed the VM, whose log went
+    /// with it.
+    pub(crate) fn hint_after_job_destroyed_vm(&self) -> String {
+        self.with_remedy(
+            match self.console_tail {
+                Some(_) => JOB_DESTROYED_VM_HINT,
+                None => {
+                    "the guest serial console had no output, and the job destroyed its VM; \
+                     re-run with --keep to inspect it"
+                }
+            }
+            .into(),
+        )
+    }
+
+    /// Append the remedy the console itself names, such as for a kernel
+    /// module mismatch.
+    fn with_remedy(&self, mut hint: String) -> String {
+        if let Some(remedy) = self
+            .console_tail
+            .as_deref()
+            .and_then(husker_core::boot_console_hint)
+        {
+            hint.push_str("; ");
+            hint.push_str(remedy);
+        }
+        hint
     }
 }
 
@@ -342,23 +397,9 @@ pub(crate) async fn boot_diagnosis(daemon: &DaemonClient, name: &str) -> BootDia
         _ => String::new(),
     };
     let tail = body.trim_end();
-    if tail.is_empty() {
-        return BootDiagnosis {
-            console_tail: None,
-            hint: format!(
-                "the guest serial console has no output yet; \
-                 run `husker logs --source serial {name}` to inspect it"
-            ),
-        };
-    }
-    let mut hint = format!("run `husker logs --source serial {name}` for the full guest console");
-    if let Some(module_hint) = husker_core::kernel_module_mismatch_hint(tail) {
-        hint.push_str("; ");
-        hint.push_str(module_hint);
-    }
     BootDiagnosis {
-        console_tail: Some(tail.to_string()),
-        hint,
+        name: name.to_string(),
+        console_tail: (!tail.is_empty()).then(|| tail.to_string()),
     }
 }
 
@@ -502,7 +543,21 @@ pub(crate) async fn wait_for_vm_ready(
     let deadline = std::time::Instant::now() + timeout;
     let mut backoff = std::time::Duration::from_millis(25);
     loop {
-        if daemon.ready(name).await?.ready {
+        let response = match daemon.ready(name).await {
+            Ok(response) => response,
+            Err(error) => {
+                // A guest that ended its own boot leaves the VM stopped, and
+                // the reason is on its console: attach it to the refusal.
+                // Other refusals (a suspended VM, say) did not fail a boot.
+                let mut failure = ApiFailure::from_error(&error);
+                if failure.refused_vm_state() != Some("stopped") {
+                    return Err(error);
+                }
+                failure.attach_boot(boot_diagnosis(daemon, name).await);
+                return Err(failure.into());
+            }
+        };
+        if response.ready {
             return Ok(true);
         }
         let now = std::time::Instant::now();
@@ -522,7 +577,7 @@ async fn write_guest_file(
     data: &[u8],
 ) -> anyhow::Result<()> {
     daemon
-        .write_file_bytes(name, path, data, None, None)
+        .write_file_bytes(name, path, bytes::Bytes::copy_from_slice(data), None, None)
         .await
         .with_context(|| format!("writing {path}"))?;
     Ok(())
@@ -709,24 +764,6 @@ fn which_on_path(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The managed config file the migration script edits: the first existing of
-/// the discovery order, else the system default.
-fn config_path_or_default() -> PathBuf {
-    let user = dirs_config_husker();
-    if user.exists() {
-        return user;
-    }
-    PathBuf::from("/etc/husker/config.toml")
-}
-
-/// `~/.config/husker/config.toml`.
-fn dirs_config_husker() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join(".config/husker/config.toml")
-}
-
 /// Derive a default catalog image name from an OCI reference: the last path
 /// component with its tag, sanitized (e.g. `alpine:3.20` -> `alpine-3.20`,
 /// `ghcr.io/o/img:v1` -> `img-v1`).
@@ -909,6 +946,31 @@ async fn run(cli: Cli) -> Result<()> {
             ConfigAction::Check => check_config(config_path.as_deref(), output),
         };
     }
+    if let Commands::Setup {
+        action: SetupAction::StorageConfig { state_dir },
+    } = &command
+    {
+        // A saved default context says nothing about this file, but a daemon
+        // named on the command line does.
+        if (api_url.is_some() || context.is_some())
+            && !ResolvedDaemonTarget::resolve(
+                api_url.as_deref(),
+                context.as_deref(),
+                &load_contexts(),
+            )?
+            .is_local()
+            && let Some(msg) = host_local_refusal(&command)
+        {
+            exit_with_error(output, msg);
+        }
+        let config_file = resolve_config_path(config_path.as_deref());
+        husker::storage_setup::record_storage_config(&config_file, state_dir)?;
+        println!(
+            "recorded state_dir and storage_volume in {}",
+            config_file.display()
+        );
+        return Ok(());
+    }
     if matches!(command, Commands::Schema) {
         let schema = structured_output("schema", &build_cli_schema())?;
         println!(
@@ -996,6 +1058,9 @@ async fn run(cli: Cli) -> Result<()> {
     match command {
         Commands::Dev { action } => {
             dev::development(&target, config_path.as_deref(), output, action).await
+        }
+        Commands::Desktop { action } => {
+            desktop::desktop(&target, config_path.as_deref(), output, action).await
         }
         Commands::Prompt {
             name,
@@ -1185,16 +1250,13 @@ async fn run(cli: Cli) -> Result<()> {
                 )
                 .await?;
                 if !ready {
-                    let diagnosis = boot_diagnosis(&client, &name).await;
-                    return Err(ApiFailure::with_kind(
+                    let mut failure = ApiFailure::with_kind(
                         CliErrorKind::Timeout,
-                        format!(
-                            "VM '{name}' did not become ready to apply --dns/--add-host{}",
-                            diagnosis.console_block()
-                        ),
-                        Some(diagnosis.hint),
-                    )
-                    .into());
+                        format!("VM '{name}' did not become ready to apply --dns/--add-host"),
+                        None,
+                    );
+                    failure.attach_boot(boot_diagnosis(&client, &name).await);
+                    return Err(failure.into());
                 }
                 apply_dns_hosts(&client, &name, &dns, &add_host).await?;
                 if output == OutputFormat::Text {
@@ -1759,7 +1821,7 @@ async fn run(cli: Cli) -> Result<()> {
                     let client = target.daemon().clone();
 
                     let bytes = client
-                        .write_file_bytes(&name, &path, &data, mode, connect_timeout)
+                        .write_file_bytes(&name, &path, data.into(), mode, connect_timeout)
                         .await?;
                     print_output(
                         output,
@@ -2058,7 +2120,9 @@ async fn run(cli: Cli) -> Result<()> {
                 yes,
             } => {
                 use husker::storage_setup as ss;
-                let config = load_config(config_path.as_deref());
+                // The daemon refuses a config it cannot use, so planning a
+                // migration of the default data dir from one would be wrong.
+                let config = load_config_strict(config_path.as_deref())?;
                 let data_dir = config.data_dir.clone();
                 let images_dir = data_dir.join("images");
                 let vms_dir = data_dir.join("vms");
@@ -2078,6 +2142,8 @@ async fn run(cli: Cli) -> Result<()> {
                     }),
                     rsync_available: which_on_path("rsync"),
                     is_local_context: target.is_local(),
+                    configured_state_dir: config.state_dir.clone(),
+                    husker_bin: std::env::current_exe().context("locating the husker binary")?,
                 };
                 let opts = ss::StorageSetupOptions {
                     state_dir,
@@ -2090,7 +2156,9 @@ async fn run(cli: Cli) -> Result<()> {
                     },
                     thin,
                 };
-                let config_file = config_path_or_default();
+                // Absolute, because the script runs from any directory.
+                let config_file = std::path::absolute(resolve_config_path(config_path.as_deref()))
+                    .context("resolving the config path")?;
                 let api_addr = target
                     .api_url()
                     .strip_prefix("http://")
@@ -2153,6 +2221,9 @@ async fn run(cli: Cli) -> Result<()> {
                     }
                 }
                 Ok(())
+            }
+            SetupAction::StorageConfig { .. } => {
+                unreachable!("setup storage-config handled before target resolution")
             }
         },
         Commands::Doctor => {
@@ -4367,10 +4438,31 @@ fn program_check(configured: &Path) -> (CheckStatus, String) {
             CheckStatus::Ok,
             format!("{} -> {}", configured.display(), resolved.display()),
         ),
+        None if configured.is_file() => (
+            CheckStatus::Fail,
+            format!("{}: not executable", configured.display()),
+        ),
         None => (
             CheckStatus::Fail,
             format!("{}: not found", configured.display()),
         ),
+    }
+}
+
+/// The Firecracker the daemon would run. Its version is not read: that takes
+/// running it, and this command only reads. The daemon reports it at startup.
+#[cfg(all(feature = "linux-net", target_os = "linux"))]
+fn firecracker_check(config: &Config) -> (CheckStatus, String) {
+    let configured = &config.firecracker_bin;
+    match daemon::resolve_firecracker(config) {
+        Some(resolved) if resolved == *configured => {
+            (CheckStatus::Ok, resolved.display().to_string())
+        }
+        Some(resolved) => (
+            CheckStatus::Ok,
+            format!("{} -> {}", configured.display(), resolved.display()),
+        ),
+        None => program_check(configured),
     }
 }
 
@@ -4643,7 +4735,7 @@ fn check_host_backend(config: &Config, report: &mut ConfigCheckReport) {
         ),
     }
 
-    let (status, message) = program_check(&config.firecracker_bin);
+    let (status, message) = firecracker_check(config);
     report.push(
         "firecracker_bin",
         status,
@@ -5417,6 +5509,7 @@ mod tests {
             daemon_kind: kind.map(str::to_string),
             details,
             hint: Some("from the daemon".into()),
+            boot: None,
         };
         let details = |actual: &str| {
             Some(serde_json::json!({
@@ -6458,6 +6551,7 @@ mod tests {
             vec!["husker", "shell", "vm"],
             vec!["husker", "logs", "vm", "--follow"],
             vec!["husker", "setup", "storage"],
+            vec!["husker", "setup", "storage-config", "--state-dir", "/s"],
             vec!["husker", "completions", "bash"],
             vec!["husker", "guest-agent"],
         ] {
@@ -6497,6 +6591,7 @@ mod tests {
             vec!["husker", "daemon"],
             vec!["husker", "shell", "vm"],
             vec!["husker", "setup", "storage"],
+            vec!["husker", "setup", "storage-config", "--state-dir", "/s"],
             vec!["husker", "completions", "bash"],
             vec!["husker", "guest-agent"],
             vec!["husker", "logs", "vm", "--follow"],

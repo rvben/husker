@@ -923,6 +923,13 @@ fn vz_has_ended(state: VZVirtualMachineState) -> bool {
     )
 }
 
+/// Whether a VZ state observed on a VM that was running means its guest has
+/// ended or is ending. The other transitions (Starting, Pausing, Resuming,
+/// Saving, Restoring) are transient and say nothing about the guest.
+fn vz_reports_guest_end(state: VZVirtualMachineState) -> bool {
+    vz_has_ended(state) || state == VZVirtualMachineState::Stopping
+}
+
 /// Dispatch a VZ completion-handler operation on a queue and await the result.
 ///
 /// The closure calling the VZ method executes synchronously on the dispatch queue.
@@ -1176,13 +1183,9 @@ impl VmmBackend for AppleVzBackend {
         .await;
         if let Err(error) = requested {
             // VZ refuses the request for a VM that is not running. When the
-            // guest has already ended itself, that refusal is the outcome the
-            // stop wanted; the wait below then observes the stopped state at
-            // once.
-            if !matches!(
-                live_vz_state(&queue, &vm).await?,
-                VZVirtualMachineState::Stopped | VZVirtualMachineState::Stopping
-            ) {
+            // guest has already ended, that refusal is the outcome the stop
+            // wanted; the wait below then observes the end at once.
+            if !vz_reports_guest_end(live_vz_state(&queue, &vm).await?) {
                 return Err(error);
             }
         }
@@ -1209,13 +1212,9 @@ impl VmmBackend for AppleVzBackend {
             tracing::warn!(%id, "guest did not stop within the grace period; force-stopped the virtual machine");
         }
 
-        // A VM that hit an internal VZ error while stopping is failed, not
-        // stopped; everything else that ended is stopped.
-        let settled = match live_vz_state(&queue, &vm).await? {
-            VZVirtualMachineState::Error => VmState::Failed,
-            _ => VmState::Stopped,
-        };
-        owner.lock().await.info.state = settled;
+        // The wait ends only once the guest no longer executes, which is what
+        // `Stopped` means, also when VZ abandoned the VM on an internal error.
+        owner.lock().await.info.state = VmState::Stopped;
         Ok(())
     }
 
@@ -1303,30 +1302,21 @@ impl VmmBackend for AppleVzBackend {
 
         let live_state = live_vz_state(&queue, &vm).await?;
 
-        // Map the live VZ state to our VmState. Only act when the live state
-        // indicates the guest has stopped; all other transitions (Starting,
-        // Pausing, Resuming, Saving, Restoring) are transient and the stored
-        // state is the right thing to return.
-        let updated_state = match live_state {
-            VZVirtualMachineState::Stopped | VZVirtualMachineState::Stopping => {
-                Some(VmState::Stopped)
-            }
-            VZVirtualMachineState::Error => Some(VmState::Failed),
-            _ => None,
-        };
-
-        let Some(new_state) = updated_state else {
+        if !vz_reports_guest_end(live_state) {
             return Ok(info);
-        };
+        }
+        if live_state == VZVirtualMachineState::Error {
+            tracing::warn!(%id, "Virtualization.framework hit an internal error and abandoned the VM");
+        }
 
-        // Guest has stopped or errored. Update the stored VmInfo so subsequent
-        // calls reflect the actual state without re-querying the dispatch queue.
+        // Update the stored VmInfo so subsequent calls reflect the actual state
+        // without re-querying the dispatch queue.
         let mut updated = info;
-        updated.state = new_state;
+        updated.state = VmState::Stopped;
         updated.pid = None;
         {
             let mut inst = owner.lock().await;
-            inst.info.state = new_state;
+            inst.info.state = VmState::Stopped;
             inst.info.pid = None;
         }
         Ok(updated)
@@ -1614,6 +1604,28 @@ fn balloon_target_bytes(mem_size_bytes: u64, amount_mib: u32) -> Result<u64, Vmm
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_internal_error_ends_the_guest_and_a_transition_does_not() {
+        for ended in [
+            VZVirtualMachineState::Stopped,
+            VZVirtualMachineState::Stopping,
+            VZVirtualMachineState::Error,
+        ] {
+            assert!(vz_reports_guest_end(ended), "{ended:?}");
+        }
+        for alive in [
+            VZVirtualMachineState::Running,
+            VZVirtualMachineState::Paused,
+            VZVirtualMachineState::Starting,
+            VZVirtualMachineState::Pausing,
+            VZVirtualMachineState::Resuming,
+            VZVirtualMachineState::Saving,
+            VZVirtualMachineState::Restoring,
+        ] {
+            assert!(!vz_reports_guest_end(alive), "{alive:?}");
+        }
+    }
 
     #[test]
     fn destroy_accepts_terminal_error_after_invalid_stop_transition() {

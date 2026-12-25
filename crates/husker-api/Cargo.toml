@@ -28,6 +28,7 @@ async-stream = "0.3"
 subtle = "2"
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 hex = { workspace = true }
 tar = { workspace = true }
 sha2 = { workspace = true }
@@ -37,6 +38,7 @@ husker-vmm = { workspace = true }
 husker-state = { workspace = true }
 husker-net = { workspace = true }
 husker-storage = { workspace = true }
+reqwest = { workspace = true }
 tower = { workspace = true }
 http-body-util = { workspace = true }
 uuid = { workspace = true }

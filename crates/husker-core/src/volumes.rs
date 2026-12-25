@@ -62,7 +62,27 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// under `{data_dir}/volumes/`, and inserts the catalog record. On insert
     /// failure the image file is removed (mirror of `import_image`'s
     /// compensation pattern).
-    pub async fn create_volume(&self, req: CreateVolumeRequest) -> Result<VolumeRecord, CoreError> {
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]).
+    pub async fn create_volume(
+        self: &Arc<Self>,
+        req: CreateVolumeRequest,
+    ) -> Result<VolumeRecord, CoreError>
+    where
+        B: 'static,
+    {
+        let core = Arc::clone(self);
+        let name = req.name.clone();
+        self.run_to_completion("create volume", &name, async move {
+            core.create_volume_inner(req).await
+        })
+        .await
+    }
+
+    async fn create_volume_inner(
+        &self,
+        req: CreateVolumeRequest,
+    ) -> Result<VolumeRecord, CoreError> {
         validate_resource_name("volume", &req.name)?;
         let _volume_guard = self.volume_lock(&req.name).lock_owned().await;
         match self.state.get_volume_by_name(&req.name) {
@@ -72,12 +92,13 @@ impl<B: VmmBackend> HuskerCore<B> {
         }
 
         let volumes_dir = self.storage.volumes_dir();
-        let image_path = volumes_dir.join(format!("{}.img", req.name));
+        let id = uuid::Uuid::new_v4();
+        let image_path = volumes_dir.join(record_file_name(&req.name, id, "img"));
 
         husker_storage::create_volume_image(&image_path, req.size_bytes).await?;
 
         let record = VolumeRecord {
-            id: uuid::Uuid::new_v4(),
+            id,
             name: req.name.clone(),
             file_path: image_path.to_string_lossy().into_owned(),
             size_bytes: req.size_bytes,
@@ -116,7 +137,21 @@ impl<B: VmmBackend> HuskerCore<B> {
     ///
     /// Refuses deletion while any VM record holds the volume. After the record
     /// is deleted the image file is removed on a best-effort basis.
-    pub async fn delete_volume(&self, name: &str) -> Result<(), CoreError> {
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]).
+    pub async fn delete_volume(self: &Arc<Self>, name: &str) -> Result<(), CoreError>
+    where
+        B: 'static,
+    {
+        let core = Arc::clone(self);
+        let owned_name = name.to_owned();
+        self.run_to_completion("delete volume", name, async move {
+            core.delete_volume_inner(&owned_name).await
+        })
+        .await
+    }
+
+    async fn delete_volume_inner(&self, name: &str) -> Result<(), CoreError> {
         let _volume_guard = self.volume_lock(name).lock_owned().await;
         let record =
             self.state

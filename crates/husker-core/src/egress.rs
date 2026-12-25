@@ -15,9 +15,14 @@ const MAX_REQUESTED_EGRESS_RULES: usize = 32;
 const MAX_RESOLVED_EGRESS_RULES: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(crate) struct ResolvedEgressRule {
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ResolvedEgressRule {
+    /// Time the daemon captured the pin. Legacy policies have no timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
     pub destination: Ipv4Addr,
     pub protocol: String,
     pub port: u16,
@@ -70,6 +75,61 @@ pub(crate) fn net_rules(rules: &[ResolvedEgressRule]) -> Vec<husker_net::EgressR
         .collect()
 }
 
+/// A live, generation-bound snapshot of the filtered network on one VM.
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct EgressReport {
+    pub vm_id: String,
+    pub enforcement: String,
+    pub rules: Vec<ResolvedEgressRule>,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<String>))]
+    pub dns_resolvers: Vec<Ipv4Addr>,
+    pub observed_at: String,
+    pub generation: String,
+    pub denied_packets: u64,
+}
+
+impl<B: husker_vmm::VmmBackend + 'static> crate::HuskerCore<B> {
+    pub async fn egress_report(&self, name: &str) -> Result<EgressReport, crate::CoreError> {
+        let _guard = self.vm_name_lock(name).lock_owned().await;
+        let vm = self.lookup_vm(name)?;
+        #[cfg(feature = "linux-net")]
+        if let (Some(tap), Some(policy)) = (vm.tap_device.as_deref(), vm.egress_policy.as_deref())
+            && vm.state == crate::VmLifecycleState::Running
+        {
+            let rules = parse_persisted_rules(policy)?;
+            let dns_resolvers = self.egress_resolvers();
+            let observed_at = crate::format_timestamp(jiff::Timestamp::now());
+            let observation = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                husker_net::observe_egress(
+                    tap,
+                    &self.bridge_name,
+                    self.ip_allocator.gateway(),
+                    &dns_resolvers,
+                    &net_rules(&rules),
+                ),
+            )
+            .await
+            .map_err(|_| CoreError::Io("egress observation timed out".into()))??;
+            return Ok(EgressReport {
+                vm_id: vm.id.to_string(),
+                enforcement: "pinned_ipv4".into(),
+                rules,
+                dns_resolvers,
+                observed_at,
+                generation: observation.generation,
+                denied_packets: observation.denied_packets,
+            });
+        }
+        Err(crate::CoreError::InvalidState {
+            name: name.to_owned(),
+            actual: format!("{} {}", vm.state, vm.network),
+            expected: "a running VM with filtered networking".into(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod persisted_tests {
     use super::*;
@@ -100,6 +160,7 @@ pub(crate) async fn resolve_egress_rules(
     }
 
     let mut resolved = BTreeSet::new();
+    let captured = crate::format_timestamp(jiff::Timestamp::now());
     for (index, rule) in requested.iter().enumerate() {
         let path = format!("egress[{index}]");
         let host = validate_host(&rule.host)
@@ -158,6 +219,7 @@ pub(crate) async fn resolve_egress_rules(
                 )));
             }
             resolved.insert(ResolvedEgressRule {
+                resolved_at: Some(captured.clone()),
                 host: hostname.clone(),
                 destination,
                 protocol: protocol.clone(),
@@ -229,6 +291,11 @@ mod tests {
         .unwrap();
 
         assert_eq!(resolved.len(), 1);
+        assert!(resolved[0].resolved_at.is_some());
+        assert_eq!(
+            parse_persisted_rules(&serde_json::to_string(&resolved).unwrap()).unwrap(),
+            resolved
+        );
         assert_eq!(
             resolved[0].destination,
             "203.0.113.8".parse::<Ipv4Addr>().unwrap()

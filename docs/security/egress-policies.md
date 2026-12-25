@@ -50,3 +50,30 @@ guest application's responsibility. DNS answers are intentionally pinned for
 the VM lifetime, so long-running guests may need recreation after an upstream
 address change. The feature requires Linux host networking; Apple VZ cannot
 enforce it and rejects the request.
+
+## Inspect a running filter
+
+Use `GET /v1/vms/{name}/egress` on a Linux worker. The existing VM
+`network` field describes the underlying attachment. A filtered VM uses
+NAT and carries a separate policy.
+
+A successful response binds `vm_id` and `enforcement: "pinned_ipv4"` to
+the saved `rules`, `dns_resolvers` and a host observation. The worker reads
+both bridge chains from one nftables snapshot, checks the TAP, gateway,
+resolver and destination rules in order, and requires a final counted drop
+in each chain. The response describes those managed chains only. Other
+routing and host firewall rules can still prevent a connection.
+
+Each rule includes its IPv4 destination, transport and port. A DNS pin also
+includes the original hostname. `resolved_at` records when resolution
+started and stays with inherited pins across restarts and forks. Older pins
+lack this field. `observed_at` records when the worker sampled the firewall.
+
+`denied_packets` sums both default-drop packet counters. Retries count
+separately. This excludes drops by other guards, including the bridge IPv6
+guard. Compare two samples only if `vm_id` and `generation` match and the
+counter has not decreased. Reinstalling a filter creates a new generation.
+
+The route returns 404 for a missing VM and 409 without a running filtered
+VM. A failed firewall read or an inconsistent rule set returns an error.
+Consumers must treat such a sample as unavailable.

@@ -167,6 +167,8 @@ type CachedFcVersion = ((u64, u64, u64, std::time::SystemTime), (u32, u32, u32))
 /// Communicates with each Firecracker process via its HTTP-over-Unix-socket API.
 pub struct FirecrackerBackend {
     firecracker_bin: PathBuf,
+    /// Where a Firecracker may still be installed while this backend runs.
+    fallback_bin: Option<PathBuf>,
     runtime_dir: PathBuf,
     creation_locks: crate::creation::CreationLocks,
     instances: Arc<Mutex<HashMap<Uuid, FcInstance>>>,
@@ -206,6 +208,110 @@ async fn wait_for_exit_or_kill(
         Some(&mut instance.process)
     })
     .await
+}
+
+/// First Firecracker whose x86_64 snapshots carry the `IA32_XSS` register. The
+/// guest kernel uses it to save CPU state it manages itself (CET); restored
+/// without it, the kernel faults on its first context switch and panics.
+const SAVES_IA32_XSS: (u32, u32, u32) = (1, 16, 1);
+
+/// First Firecracker without CVE-2026-122192, and the oldest without a known
+/// restore defect: before it, the root user of a restored guest that has a
+/// balloon device can under some host memory conditions reach the memory of
+/// the Firecracker process.
+const RESTORE_SAFE_FIRECRACKER: (u32, u32, u32) = (1, 16, 2);
+
+/// The version `firecracker --version` reports for the binary at `path`.
+pub async fn installed_version(path: &Path) -> Result<(u32, u32, u32), VmmError> {
+    let mut process = spawn_version_probe(path)?;
+    let version = read_version_probe(&mut process).await;
+    crate::termination::terminate_child(&mut process, "Firecracker version probe").await?;
+    version
+}
+
+/// What an operator should know about restoring VMs with this Firecracker, or
+/// `None` when nothing is known to be wrong with it.
+pub fn restore_warning(version: (u32, u32, u32)) -> Option<String> {
+    if version >= RESTORE_SAFE_FIRECRACKER {
+        return None;
+    }
+    let crash = if cfg!(target_arch = "x86_64") && version < SAVES_IA32_XSS {
+        "can crash a guest when it is resumed or forked from a suspended VM, on hosts with \
+         Linux 6.18 or newer and a CPU with CET, and "
+    } else {
+        ""
+    };
+    let (major, minor, patch) = version;
+    let (safe_major, safe_minor, safe_patch) = RESTORE_SAFE_FIRECRACKER;
+    Some(format!(
+        "Firecracker {major}.{minor}.{patch} {crash}lets the root user of a restored guest with \
+         a balloon device attack the host process (CVE-2026-122192); \
+         install Firecracker {safe_major}.{safe_minor}.{safe_patch}"
+    ))
+}
+
+fn require_fork_support(version: (u32, u32, u32)) -> Result<(), VmmError> {
+    if version >= FORK_MIN_FIRECRACKER {
+        return Ok(());
+    }
+    let (mi, mj, mp) = FORK_MIN_FIRECRACKER;
+    let (a, b, c) = version;
+    Err(VmmError::Unsupported(format!(
+        "husker fork requires Firecracker >= {mi}.{mj}.{mp} (it rebinds the host TAP and \
+         the vsock socket on snapshot restore via `network_overrides` + `vsock_override`); \
+         found {a}.{b}.{c}. Upgrade firecracker."
+    )))
+}
+
+fn spawn_version_probe(path: &Path) -> Result<tokio::process::Child, VmmError> {
+    tokio::process::Command::new(path)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| VmmError::ProcessError(format!("run `{} --version`: {e}", path.display())))
+}
+
+/// Read and parse a version probe's output, bounded in time and size. The
+/// caller still owns the child and must terminate it.
+async fn read_version_probe(
+    process: &mut tokio::process::Child,
+) -> Result<(u32, u32, u32), VmmError> {
+    use tokio::io::AsyncReadExt;
+    let stdout = process.stdout.take().expect("piped version stdout");
+    let output = tokio::time::timeout(VERSION_PROBE_TIMEOUT, async {
+        let mut output = Vec::new();
+        stdout
+            .take((VERSION_OUTPUT_LIMIT + 1) as u64)
+            .read_to_end(&mut output)
+            .await?;
+        if output.len() > VERSION_OUTPUT_LIMIT {
+            return Err(VmmError::ProcessError(
+                "Firecracker version output exceeds 4 KiB".into(),
+            ));
+        }
+        if !process.wait().await?.success() {
+            return Err(VmmError::ProcessError(
+                "Firecracker version command failed".into(),
+            ));
+        }
+        Ok(output)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(VmmError::ProcessError(
+            "Firecracker version probe exceeded 3s".into(),
+        ))
+    })?;
+    let text = String::from_utf8_lossy(&output);
+    parse_firecracker_version(&text).ok_or_else(|| {
+        VmmError::ProcessError(format!(
+            "could not parse Firecracker version from: {}",
+            text.trim()
+        ))
+    })
 }
 
 /// Parse Firecracker's `--version` output into `(major, minor, patch)`. The
@@ -382,6 +488,7 @@ impl FirecrackerBackend {
     ) -> Self {
         Self {
             firecracker_bin: firecracker_bin.into(),
+            fallback_bin: None,
             runtime_dir: runtime_dir.into(),
             instances: Arc::new(Mutex::new(HashMap::new())),
             version_probes: Mutex::new(HashMap::new()),
@@ -391,9 +498,25 @@ impl FirecrackerBackend {
         }
     }
 
+    /// Run the binary at `path` instead of the configured one from the moment
+    /// this process may run it. For a host that has no Firecracker yet: a client
+    /// can install one while the daemon runs.
+    pub fn with_fallback_binary(mut self, path: PathBuf) -> Self {
+        self.fallback_bin = Some(path);
+        self
+    }
+
+    /// The Firecracker binary to start now.
+    fn binary(&self) -> &Path {
+        self.fallback_bin
+            .as_deref()
+            .filter(|path| crate::is_executable_file(path))
+            .unwrap_or(&self.firecracker_bin)
+    }
+
     fn binary_identity(&self) -> Option<(u64, u64, u64, std::time::SystemTime)> {
         use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(&self.firecracker_bin).ok()?;
+        let meta = std::fs::metadata(self.binary()).ok()?;
         let mtime = meta.modified().ok()?;
         Some((meta.dev(), meta.ino(), meta.len(), mtime))
     }
@@ -404,7 +527,6 @@ impl FirecrackerBackend {
     /// caching the result by binary identity so concurrent forks never
     /// serialize on a subprocess spawn.
     async fn assert_firecracker_supports_fork(&self, id: Uuid) -> Result<(), VmmError> {
-        use tokio::io::AsyncReadExt;
         let identity = self.binary_identity();
         if let Some(identity) = identity
             && let Some((cached_id, version)) = *self
@@ -413,16 +535,7 @@ impl FirecrackerBackend {
                 .unwrap_or_else(|e| e.into_inner())
             && cached_id == identity
         {
-            if version < FORK_MIN_FIRECRACKER {
-                let (mi, mj, mp) = FORK_MIN_FIRECRACKER;
-                let (a, b, c) = version;
-                return Err(VmmError::Unsupported(format!(
-                    "husker fork requires Firecracker >= {mi}.{mj}.{mp} (it rebinds the host TAP and \
-                     the vsock socket on snapshot restore via `network_overrides` + `vsock_override`); \
-                     found {a}.{b}.{c}. Upgrade firecracker."
-                )));
-            }
-            return Ok(());
+            return require_fork_support(version);
         }
         let mut probes = self.version_probes.lock().await;
         if probes.contains_key(&id) {
@@ -430,73 +543,21 @@ impl FirecrackerBackend {
                 "version probe UUID is already allocated".into(),
             ));
         }
-        let mut process = tokio::process::Command::new(&self.firecracker_bin)
-            .arg("--version")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| {
-                VmmError::ProcessError(format!(
-                    "run `{} --version`: {e}",
-                    self.firecracker_bin.display()
-                ))
-            })?;
-        let stdout = process.stdout.take().expect("piped version stdout");
+        let process = spawn_version_probe(self.binary())?;
         probes.insert(id, process);
         let process = probes.get_mut(&id).unwrap();
-        let result = tokio::time::timeout(VERSION_PROBE_TIMEOUT, async {
-            let mut output = Vec::new();
-            stdout
-                .take((VERSION_OUTPUT_LIMIT + 1) as u64)
-                .read_to_end(&mut output)
-                .await?;
-            if output.len() > VERSION_OUTPUT_LIMIT {
-                return Err(VmmError::ProcessError(
-                    "Firecracker version output exceeds 4 KiB".into(),
-                ));
-            }
-            let status = process.wait().await?;
-            if !status.success() {
-                return Err(VmmError::ProcessError(
-                    "Firecracker version command failed".into(),
-                ));
-            }
-            Ok(output)
-        })
-        .await
-        .unwrap_or_else(|_| {
-            Err(VmmError::ProcessError(
-                "Firecracker version probe exceeded 3s".into(),
-            ))
-        });
+        let result = read_version_probe(process).await;
         // Keep ownership on cancellation or failed termination; the UUID cleanup
         // path can retry. Only a confirmed exit releases this pre-allocation child.
         crate::termination::terminate_child(process, "Firecracker version probe").await?;
-        let output = result?;
-        let text = String::from_utf8_lossy(&output);
-        let version = parse_firecracker_version(&text).ok_or_else(|| {
-            VmmError::ProcessError(format!(
-                "could not parse Firecracker version from: {}",
-                text.trim()
-            ))
-        })?;
+        let version = result?;
         if let Some(identity) = identity {
             *self
                 .cached_version
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some((identity, version));
         }
-        if version < FORK_MIN_FIRECRACKER {
-            let (mi, mj, mp) = FORK_MIN_FIRECRACKER;
-            let (a, b, c) = version;
-            return Err(VmmError::Unsupported(format!(
-                "husker fork requires Firecracker >= {mi}.{mj}.{mp} (it rebinds the host TAP and \
-                 the vsock socket on snapshot restore via `network_overrides` + `vsock_override`); \
-                 found {a}.{b}.{c}. Upgrade firecracker."
-            )));
-        }
+        require_fork_support(version)?;
         probes.remove(&id);
         Ok(())
     }
@@ -766,7 +827,7 @@ impl FirecrackerBackend {
         // may strand a live child before a retryable owner is published.
         let mut instances = self.instances.lock().await;
         // Spawn the Firecracker process
-        let process = match tokio::process::Command::new(&self.firecracker_bin)
+        let process = match tokio::process::Command::new(self.binary())
             .arg("--api-sock")
             .arg(socket_path)
             .arg("--log-path")
@@ -1265,8 +1326,11 @@ impl VmmBackend for FirecrackerBackend {
                     // still be alive), so do NOT reap the cgroup here. remove()
                     // SIGKILLs any pids in the cgroup, which could kill a live
                     // VMM. destroy_vm and the startup orphan sweep reclaim it.
-                    instance.info.state = VmState::Failed;
-                    instance.info.pid = None;
+                    // The answer is not stored, so the next call asks again.
+                    let mut unsure = instance.info.clone();
+                    unsure.state = VmState::Failed;
+                    unsure.pid = None;
+                    return Ok(unsure);
                 }
             }
         }
@@ -1482,7 +1546,7 @@ impl VmmBackend for FirecrackerBackend {
         // Publish the child before any readiness or API await. Destruction
         // serializes with this restore and confirms exit before deleting files.
         let mut instances = self.instances.lock().await;
-        let process = match tokio::process::Command::new(&self.firecracker_bin)
+        let process = match tokio::process::Command::new(self.binary())
             .arg("--api-sock")
             .arg(&socket_path)
             .arg("--log-path")
@@ -1990,6 +2054,90 @@ mod tests {
     }
 
     #[test]
+    fn restore_warning_names_what_each_version_gets_wrong() {
+        for (affected, crashes) in [((1, 15, 1), true), ((1, 16, 0), true), ((1, 16, 1), false)] {
+            let warning = restore_warning(affected).expect("affected version");
+            assert!(warning.contains("CVE-2026-122192"), "{warning}");
+            assert!(warning.contains("install Firecracker 1.16.2"), "{warning}");
+            assert_eq!(
+                warning.contains("can crash a guest"),
+                crashes && cfg!(target_arch = "x86_64"),
+                "{warning}"
+            );
+        }
+        for safe in [(1, 16, 2), (1, 19, 0), (2, 0, 0)] {
+            assert_eq!(restore_warning(safe), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_version_reports_the_binary_and_refuses_a_failing_one() {
+        let good = tempfile::tempdir().unwrap();
+        let script = version_fixture(good.path(), "echo 'Firecracker v1.15.1'");
+        assert_eq!(installed_version(&script).await.unwrap(), (1, 15, 1));
+
+        let failing = tempfile::tempdir().unwrap();
+        let script = version_fixture(failing.path(), "echo 'Firecracker v1.15.1'; exit 1");
+        assert!(installed_version(&script).await.is_err());
+        assert!(
+            installed_version(&good.path().join("absent"))
+                .await
+                .is_err()
+        );
+    }
+
+    /// A client can install Firecracker after the daemon started without one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_binary_installed_while_the_backend_runs_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("firecracker");
+        let backend = FirecrackerBackend::new(
+            "firecracker-husker-test-absent",
+            dir.path(),
+            std::sync::Arc::new(crate::cgroup::CgroupSupervisor::disabled()),
+        )
+        .with_fallback_binary(installed.clone());
+        backend
+            .assert_firecracker_supports_fork(Uuid::new_v4())
+            .await
+            .expect_err("no Firecracker is installed yet");
+
+        let script = version_fixture(dir.path(), "echo 'Firecracker v1.16.2'");
+        std::fs::rename(script, &installed).unwrap();
+
+        backend
+            .assert_firecracker_supports_fork(Uuid::new_v4())
+            .await
+            .unwrap();
+        assert_eq!(backend.binary(), installed);
+    }
+
+    /// A copy that cannot run, such as one on a `noexec` filesystem, must not
+    /// hide a working Firecracker on PATH.
+    #[cfg(unix)]
+    #[test]
+    fn an_installed_binary_that_cannot_run_is_not_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("firecracker");
+        std::fs::write(&installed, "").unwrap();
+        let backend = FirecrackerBackend::new(
+            "firecracker",
+            dir.path(),
+            std::sync::Arc::new(crate::cgroup::CgroupSupervisor::disabled()),
+        )
+        .with_fallback_binary(installed.clone());
+
+        std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(backend.binary(), Path::new("firecracker"));
+
+        std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(backend.binary(), installed);
+    }
+
+    #[test]
     fn parse_firecracker_version_extracts_semver() {
         assert_eq!(
             parse_firecracker_version("Firecracker v1.16.0\nSupported ..."),
@@ -2015,11 +2163,54 @@ mod tests {
 
     #[cfg(unix)]
     fn version_fixture(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("version-fixture");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // A child process writes the script, because a program that is open for
+        // writing cannot run ("Text file busy"). A writable descriptor in this
+        // process would leak into any child another test forks at that moment,
+        // and keep the script open until that child has started its program.
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$2" >"$1" && chmod 700 "$1""#, "sh"])
+            .arg(&path)
+            .arg(format!("#!/bin/sh\n{body}\n"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not write {}", path.display());
         path
+    }
+
+    /// Other tests start processes all the time; a fixture must run regardless.
+    #[cfg(unix)]
+    #[test]
+    fn version_fixture_can_run_while_other_threads_start_processes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let done = AtomicBool::new(false);
+        let failures = std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        // A pre_exec hook makes std fork, as tokio's and the
+                        // daemon's own process setup do.
+                        let mut child = std::process::Command::new("/bin/sh");
+                        unsafe {
+                            std::os::unix::process::CommandExt::pre_exec(&mut child, || Ok(()))
+                        };
+                        let _ = child.args(["-c", ":"]).status();
+                    }
+                });
+            }
+            let failures: Vec<_> = (0..100)
+                .filter_map(|_| {
+                    let script = version_fixture(dir.path(), "exit 0");
+                    let error = std::process::Command::new(&script).status().err();
+                    std::fs::remove_file(&script).unwrap();
+                    error
+                })
+                .collect();
+            done.store(true, Ordering::Relaxed);
+            failures
+        });
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     #[cfg(unix)]
@@ -2826,6 +3017,32 @@ mod tests {
         };
         backend.instances.lock().await.insert(id, instance);
         id
+    }
+
+    /// A child whose exit status another reader took, so asking for it fails.
+    fn exited_and_reaped_elsewhere() -> tokio::process::Child {
+        let process = tokio::process::Command::new("true").spawn().unwrap();
+        let pid = process.id().unwrap() as libc::pid_t;
+        // SAFETY: `pid` is a child of this process that nothing has reaped, and
+        // a null status pointer asks for no status.
+        assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
+        process
+    }
+
+    /// A failed look at the process is reported but not remembered: the next
+    /// call may well get an answer.
+    #[tokio::test]
+    async fn a_process_that_cannot_be_checked_is_not_remembered_as_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = test_backend("firecracker", dir.path());
+        let process = exited_and_reaped_elsewhere();
+        let id = register_running_process(&backend, dir.path(), process).await;
+
+        assert_eq!(backend.vm_info(id).await.unwrap().state, VmState::Failed);
+        assert_eq!(
+            backend.instances.lock().await[&id].info.state,
+            VmState::Running
+        );
     }
 
     async fn process_has_exited(backend: &FirecrackerBackend, id: Uuid) -> bool {

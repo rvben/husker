@@ -28,11 +28,12 @@ use std::sync::OnceLock;
 use anyhow::Result;
 use husker_agent_proto::{
     AgentErrorCode, AgentRequest, AgentResponse, ErrorResponse, ExecRequest, ExecResponse,
-    ExecStreamData, ExecStreamExit, FrameReader, GuestInfoResponse, GuestPowerAction,
-    MAX_EXEC_STREAM_BYTES, OCI_CONFIG_PATH, OciRuntimeConfig, ProtocolError, ReadFileResponse,
-    ReconfigureNetworkRequest, ReconfigureNetworkResponse, ShellDataResponse, ShellExitResponse,
-    ShellStartRequest, WriteFileResponse, base64_decode, base64_encode, read_message,
-    write_message,
+    ExecStreamData, ExecStreamExit, FILE_STREAM_CHUNK_BYTES, FrameReader, GuestInfoResponse,
+    GuestPowerAction, MAX_EXEC_STREAM_BYTES, OCI_CONFIG_PATH, OciRuntimeConfig, ProtocolError,
+    ReadFileResponse, ReadFileStreamMeta, ReadFileStreamRequest, ReconfigureNetworkRequest,
+    ReconfigureNetworkResponse, ShellDataResponse, ShellExitResponse, ShellStartRequest,
+    WriteFileResponse, WriteFileStreamRequest, base64_decode, base64_encode, default_read_timeout,
+    read_message, write_message,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::warn;
@@ -188,6 +189,12 @@ where
                 // Shell takes over the connection — no more request/response loop
                 return handle_shell(&mut stream, req).await;
             }
+            AgentRequest::WriteFileStream(req) => {
+                return handle_write_file_stream(&mut stream, req).await;
+            }
+            AgentRequest::ReadFileStream(req) => {
+                return handle_read_file_stream(&mut stream, req).await;
+            }
             AgentRequest::Shutdown { power: requested } => {
                 // `prepare` flushes dirty pages via `sync(2)`; offload it so
                 // the single-threaded agent runtime can keep serving other
@@ -217,6 +224,259 @@ where
             }
         }
     }
+}
+
+/// Stream raw length-prefixed binary chunks into a single open guest file.
+///
+/// Uses a bounded channel to a dedicated `spawn_blocking` writer so vsock
+/// receives overlap with disk writes without blocking the agent's
+/// `current_thread` runtime, while keeping peak memory at ~1 MiB.
+async fn handle_write_file_stream<S>(stream: &mut S, req: WriteFileStreamRequest) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let WriteFileStreamRequest { path, mode } = req;
+
+    let opened = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| format!("write failed: {e}"))?;
+        // Before any data, so a private file is never readable by others while
+        // a long transfer is under way.
+        if let Some(mode) = mode {
+            file.set_permissions(std::fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("set mode on {path} failed: {e}"))?;
+        }
+        Ok(file)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("write failed: {e}")));
+    let mut file = match opened {
+        Ok(file) => file,
+        Err(message) => {
+            write_message(stream, &AgentResponse::Error(ErrorResponse::new(message))).await?;
+            return Ok(());
+        }
+    };
+
+    write_message(stream, &AgentResponse::WriteFileStreamReady).await?;
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let writer = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+        use std::io::Write;
+        let mut total = 0u64;
+        while let Some(chunk) = rx.blocking_recv() {
+            file.write_all(&chunk)?;
+            total += chunk.len() as u64;
+        }
+        Ok(total)
+    });
+
+    let chunk_timeout = default_read_timeout();
+    let mut read_err: Option<String> = None;
+    loop {
+        let len = match tokio::time::timeout(chunk_timeout, stream.read_u32()).await {
+            Ok(Ok(len)) => len as usize,
+            Ok(Err(e)) => {
+                drop(tx);
+                let _ = writer.await;
+                return Err(e.into());
+            }
+            Err(_) => {
+                read_err = Some(format!(
+                    "write stream timed out waiting for chunk after {}s",
+                    chunk_timeout.as_secs()
+                ));
+                break;
+            }
+        };
+        if len == 0 {
+            break;
+        }
+        if len > FILE_STREAM_CHUNK_BYTES {
+            read_err = Some(format!(
+                "write stream chunk {len} exceeds max {FILE_STREAM_CHUNK_BYTES}"
+            ));
+            break;
+        }
+        let mut buf = Vec::with_capacity(len);
+        let fill = tokio::time::timeout(chunk_timeout, async {
+            let mut limited = stream.take(len as u64);
+            while buf.len() < len {
+                let n = limited.read_buf(&mut buf).await?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated write stream chunk",
+                    ));
+                }
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+        match fill {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                drop(tx);
+                let _ = writer.await;
+                return Err(e.into());
+            }
+            Err(_) => {
+                read_err = Some(format!(
+                    "write stream chunk read timed out after {}s",
+                    chunk_timeout.as_secs()
+                ));
+                break;
+            }
+        }
+        if tx.send(buf).await.is_err() {
+            // Writer exited early with an error; surface it below.
+            break;
+        }
+    }
+
+    drop(tx);
+    let written = writer.await.map_err(std::io::Error::other).flatten();
+    let response = match (read_err, written) {
+        (Some(message), _) => AgentResponse::Error(ErrorResponse::new(message)),
+        (None, Ok(bytes_written)) => AgentResponse::WriteFile(WriteFileResponse { bytes_written }),
+        (None, Err(e)) => AgentResponse::Error(ErrorResponse::new(format!("write failed: {e}"))),
+    };
+    write_message(stream, &response).await?;
+    Ok(())
+}
+
+/// When a file was last modified, in nanoseconds since the epoch. `None` when
+/// the filesystem does not record it.
+fn modified_nanos(meta: &std::fs::Metadata) -> Option<u64> {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// Read `file` from its current position up to `total_size` and hand each chunk
+/// to `send`, framed as `[u32 BE len][bytes]`. `send` returns false when the
+/// receiver is gone.
+///
+/// The file must still have the size and modification time in `opened` once it
+/// has been read, so a copy is never assembled from two versions of it.
+fn read_framed_chunks(
+    mut file: std::fs::File,
+    opened: &ReadFileStreamMeta,
+    offset: u64,
+    mut send: impl FnMut(Vec<u8>) -> bool,
+) -> Result<(), String> {
+    use std::io::Read;
+
+    let failed = |e: std::io::Error| format!("read failed: {e}");
+    let mut remaining = opened.total_size.saturating_sub(offset);
+    while remaining > 0 {
+        let want = remaining.min(FILE_STREAM_CHUNK_BYTES as u64) as usize;
+        // The length prefix shares the buffer, so a chunk is one write.
+        let mut framed = vec![0u8; 4 + want];
+        let n = match file.read(&mut framed[4..]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(failed(e)),
+        };
+        framed[..4].copy_from_slice(&(n as u32).to_be_bytes());
+        framed.truncate(4 + n);
+        remaining -= n as u64;
+        if !send(framed) {
+            return Ok(());
+        }
+    }
+
+    let after = file.metadata().map_err(failed)?;
+    if remaining > 0
+        || after.len() != opened.total_size
+        || modified_nanos(&after) != opened.modified_nanos
+    {
+        return Err("read failed: the file changed while it was being streamed".into());
+    }
+    // Files such as those in /proc report a size of zero whatever they hold.
+    if opened.total_size == 0 && file.read(&mut [0u8; 1]).map_err(failed)? > 0 {
+        return Err(
+            "read failed: the file does not report its size, so it cannot be streamed".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Stream a guest file as raw length-prefixed binary chunks.
+///
+/// After the last chunk come a zero length and a trailer: `ReadFileStreamDone`,
+/// or the error that makes the bytes already sent unusable.
+async fn handle_read_file_stream<S>(stream: &mut S, req: ReadFileStreamRequest) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let ReadFileStreamRequest { path, offset } = req;
+
+    let opened = tokio::task::spawn_blocking(
+        move || -> std::io::Result<(std::fs::File, ReadFileStreamMeta)> {
+            use std::io::Seek;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)?;
+            let meta = file.metadata()?;
+            if offset > 0 {
+                file.seek(std::io::SeekFrom::Start(offset))?;
+            }
+            Ok((
+                file,
+                ReadFileStreamMeta {
+                    total_size: meta.len(),
+                    modified_nanos: modified_nanos(&meta),
+                },
+            ))
+        },
+    )
+    .await
+    .map_err(std::io::Error::other)
+    .flatten();
+    let (file, meta) = match opened {
+        Ok(opened) => opened,
+        Err(e) => {
+            let refusal = ErrorResponse::new(format!("read failed: {e}"));
+            write_message(stream, &AgentResponse::Error(refusal)).await?;
+            return Ok(());
+        }
+    };
+    write_message(stream, &AgentResponse::ReadFileStreamMeta(meta.clone())).await?;
+
+    // A bounded channel lets file reads overlap with sends while holding only a
+    // few chunks in memory.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let reader = tokio::task::spawn_blocking(move || {
+        read_framed_chunks(file, &meta, offset, |chunk| tx.blocking_send(chunk).is_ok())
+    });
+    let mut bytes_sent = 0u64;
+    while let Some(framed) = rx.recv().await {
+        // A receiver that stops taking data must not hold on to the thread that
+        // reads the file: returning drops the channel, which ends the reader.
+        tokio::time::timeout(default_read_timeout(), stream.write_all(&framed))
+            .await
+            .map_err(|_| anyhow::anyhow!("file stream receiver stopped taking data"))??;
+        bytes_sent += (framed.len() - 4) as u64;
+    }
+    let trailer = match reader.await {
+        Ok(Ok(())) => AgentResponse::ReadFileStreamDone { bytes_sent },
+        Ok(Err(message)) => AgentResponse::Error(ErrorResponse::new(message)),
+        Err(e) => AgentResponse::Error(ErrorResponse::new(format!("read failed: {e}"))),
+    };
+    stream.write_all(&0u32.to_be_bytes()).await?;
+    write_message(stream, &trailer).await?;
+    Ok(())
 }
 
 /// Wait until the host closes the connection or the stream errors, bounded by
@@ -567,15 +827,174 @@ const DEFAULT_MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 /// runaway exec buffer degrades gracefully instead of taking the agent down.
 pub const AGENT_MEMORY_HIGH_BYTES: u64 = 128 * 1024 * 1024;
 
+/// `/proc/self/ns/pid` of a process in the kernel's initial PID namespace. The
+/// inode number is fixed (`PROC_PID_INIT_INO` in the kernel's `proc_ns.h`).
+const INITIAL_PID_NAMESPACE_LINK: &str = "pid:[4026531836]";
+
+/// Whether a `/proc/self/ns/pid` link proves that the process runs in a PID
+/// namespace nested inside the VM's own, as in a container. `None` or a link of
+/// another form proves nothing.
+pub fn is_nested_pid_namespace(pid_namespace_link: Option<&str>) -> bool {
+    pid_namespace_link.is_some_and(|link| {
+        link.starts_with("pid:[") && link.ends_with(']') && link != INITIAL_PID_NAMESPACE_LINK
+    })
+}
+
 /// Whether this process should run as the guest init/supervisor. It must be
 /// PID 1 *and* the kernel cmdline must carry the explicit `husker.init=1`
 /// marker, so the agent never assumes init duties merely because it happens to
-/// be PID 1 (e.g. in a container, PID namespace, or test harness).
-pub fn is_supervisor_mode(is_pid1: bool, kernel_cmdline: &str) -> bool {
+/// be PID 1 (e.g. in a test harness). A container inside the VM sees the VM's
+/// cmdline, marker included, so a PID namespace proven to be nested
+/// ([`is_nested_pid_namespace`]) rules the role out: guest setup there would
+/// remount and reconfigure a container. Without that proof the marker decides,
+/// so a VM whose namespace link cannot be read still gets its supervisor.
+pub fn is_supervisor_mode(is_pid1: bool, kernel_cmdline: &str, nested_pid_namespace: bool) -> bool {
     is_pid1
+        && !nested_pid_namespace
         && kernel_cmdline
             .split_whitespace()
             .any(|t| t == "husker.init=1")
+}
+
+/// What the agent process does at startup, from its [`StartupEvidence`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupRole {
+    /// PID 1 with `husker.init=1`: set up the guest, then supervise the agent.
+    Supervisor,
+    /// Started by an init system that already set up the guest, PID 1 behind
+    /// an init, init wrapper or initramfs that set the guest up and then
+    /// exec'd the agent, or PID 1 without `husker.init=1` somewhere that is
+    /// not a husker VM's init (a container or other nested PID namespace, a
+    /// host-side Unix socket): serve requests.
+    Server,
+    /// PID 1 of the VM without `husker.init=1` that nothing set up: the
+    /// kernel ran the agent itself as init (an OCI rootfs links `/sbin/init`
+    /// to it), or whatever ran before it left no `/dev/null` (husker's own
+    /// initramfs unmounts `/dev` before it hands over to `/sbin/init`).
+    /// Serving here would answer readiness while every exec fails, so the
+    /// agent ends the guest instead.
+    UnpreparedInit,
+}
+
+/// What the agent knows about how it was started. Evidence it could not read
+/// is recorded as absent (an empty cmdline, `false`), and absent evidence
+/// never makes it end a guest.
+#[derive(Debug, Clone, Copy)]
+pub struct StartupEvidence<'a> {
+    pub is_pid1: bool,
+    /// `/proc/cmdline`.
+    pub kernel_cmdline: &'a str,
+    /// The target of `/proc/self/ns/pid`. A container inside the VM sees the
+    /// VM's cmdline, but its link proves a nested PID namespace
+    /// ([`is_nested_pid_namespace`]); only the VM's own init has the link of
+    /// the initial one ([`is_initial_pid_namespace`]).
+    pub pid_namespace_link: Option<&'a str>,
+    /// The file the kernel log says it ran as init ([`kernel_log_init`])
+    /// resolves to this executable, and `/` is still the root filesystem it
+    /// ran from ([`root_is_device`]), so no init, init wrapper or initramfs
+    /// ran before the agent.
+    pub kernel_ran_agent: bool,
+    /// `/dev/null` is proven not to exist, so no command can be spawned.
+    pub dev_null_missing: bool,
+    /// `HUSKER_AGENT_SOCKET` names a Unix socket to serve on (a host).
+    pub unix_socket: bool,
+}
+
+/// Whether the process runs in the kernel's initial PID namespace, from the
+/// target of `/proc/self/ns/pid`. Only that link proves it: a link that could
+/// not be read (`None`) leaves the namespace unknown, which never counts.
+pub fn is_initial_pid_namespace(pid_namespace_link: Option<&str>) -> bool {
+    pid_namespace_link == Some(INITIAL_PID_NAMESPACE_LINK)
+}
+
+/// The init the kernel ran from the root filesystem it mounted itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelInit<'a> {
+    /// The path the kernel ran, in that root filesystem.
+    pub path: &'a str,
+    /// The device of that root filesystem, as `major:minor`.
+    pub root_device: &'a str,
+}
+
+/// The [`KernelInit`] a kernel log (as `syslog(2)` `SYSLOG_ACTION_READ_ALL`
+/// returns it) records. The kernel logs `Run <path> as init process` before
+/// each attempt (`run_init_process` in `init/main.c`) and stops at the first
+/// that succeeds, so the last such line names the init that runs. `None`
+/// without such a line, or when the kernel had not mounted a root filesystem
+/// before it (`VFS: Mounted root (...) on device <major>:<minor>.`, logged by
+/// `mount_root`): an initramfs's `/init` lives in the initramfs, and after it
+/// hands over, the same path may name another file.
+pub fn kernel_log_init(kernel_log: &str) -> Option<KernelInit<'_>> {
+    let mut lines = kernel_log.lines().rev();
+    let path = lines.find_map(|line| {
+        let head = line.trim_end().strip_suffix(" as init process")?;
+        let (before, path) = head.rsplit_once(' ')?;
+        // `<6>[    0.512345] Run /sbin/init`, or `<6>Run /sbin/init`
+        // without printk timestamps.
+        (before.ends_with("] Run") || before.ends_with(">Run") || before == "Run").then_some(path)
+    })?;
+    let root_device = lines.find_map(|line| {
+        let (_, mounted) = line.split_once("VFS: Mounted root (")?;
+        let (_, device) = mounted.trim_end().rsplit_once(" on device ")?;
+        device.strip_suffix('.')
+    })?;
+    Some(KernelInit { path, root_device })
+}
+
+/// Whether `/` is the whole filesystem on `device` (`major:minor`), according
+/// to `/proc/self/mountinfo`. An init that moved the process to another root
+/// (`pivot_root`, `chroot`) leaves a `/` on another device, one that shows a
+/// subdirectory, or none that is a mount point.
+pub fn root_is_device(mountinfo: &str, device: &str) -> bool {
+    // `<id> <parent> <major:minor> <root> <mount point> ...`; of mounts
+    // stacked on one mount point, the last is the visible one.
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ').skip(2);
+            Some((fields.next()?, fields.next()?, fields.next()?))
+        })
+        .rfind(|(_, _, mount_point)| *mount_point == "/")
+        .is_some_and(|(mounted, root, _)| mounted == device && root == "/")
+}
+
+/// The agent's [`StartupRole`]. PID 1 without `husker.init=1` counts as an
+/// unprepared husker VM init only when it is PID 1 of the kernel's initial
+/// PID namespace, no Unix socket was given, the host named the power action
+/// that ends its VM (`husker.exit=`; a daemon that predates it could restart
+/// a QEMU guest ended with the default action, booting it again and again),
+/// and either the kernel ran the agent directly or `/dev/null` is missing.
+/// Anything less, the agent serves.
+pub fn startup_role(evidence: &StartupEvidence<'_>) -> StartupRole {
+    let nested = is_nested_pid_namespace(evidence.pid_namespace_link);
+    if is_supervisor_mode(evidence.is_pid1, evidence.kernel_cmdline, nested) {
+        StartupRole::Supervisor
+    } else if evidence.is_pid1
+        && is_initial_pid_namespace(evidence.pid_namespace_link)
+        && !evidence.unix_socket
+        && husker_agent_proto::GuestPowerAction::named_in_exit_cmdline(evidence.kernel_cmdline)
+            .is_some()
+        && (evidence.kernel_ran_agent || evidence.dev_null_missing)
+    {
+        StartupRole::UnpreparedInit
+    } else {
+        StartupRole::Server
+    }
+}
+
+/// The console message for [`StartupRole::UnpreparedInit`]: what happened and
+/// how to boot such an image so the supervisor runs.
+pub fn unprepared_init_message() -> String {
+    format!(
+        "{}: nothing set up this guest, so it cannot run commands; ending the \
+         guest. On a Linux daemon, boot this rootfs through the image that \
+         carries its boot_init (`husker image import-oci`, or \
+         `POST /v1/vms/{{vm}}/commit-image` from a VM booted off that image) \
+         instead of a copied or plainly imported file. Apple VZ boots apply no \
+         boot_init, so there use a rootfs with its own init. A rootfs whose \
+         own init starts the agent must mount /dev first",
+        husker_agent_proto::UNPREPARED_INIT_CONSOLE_MARKER
+    )
 }
 
 /// Places the calling process in a dedicated cgroup v2 leaf with a memory
@@ -1081,11 +1500,7 @@ async fn handle_request_with_sessions(
                 // describe the same file the bytes come from.
                 let meta = file.metadata().map_err(|e| format!("read failed: {e}"))?;
                 let total_size = meta.len();
-                let modified_nanos = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+                let modified_nanos = modified_nanos(&meta);
                 if offset > 0 {
                     file.seek(std::io::SeekFrom::Start(offset))
                         .map_err(|e| format!("read failed: seeking to {offset}: {e}"))?;
@@ -1105,6 +1520,14 @@ async fn handle_request_with_sessions(
                     if !ranged {
                         return Err(format!(
                             "read failed: file exceeds max read size of {max} bytes"
+                        ));
+                    }
+                    // The host takes a short answer for the end of a file that
+                    // reports no size, so it must not get one here.
+                    if total_size == 0 && req.len.is_some_and(|len| len > want) {
+                        return Err(format!(
+                            "read failed: the file does not report its size and exceeds max \
+                             read size of {max} bytes"
                         ));
                     }
                     data.truncate(want as usize);
@@ -1199,6 +1622,8 @@ async fn handle_request_with_sessions(
         | AgentRequest::ShellStart(_)
         | AgentRequest::ShellData(_)
         | AgentRequest::ShellResize(_)
+        | AgentRequest::WriteFileStream(_)
+        | AgentRequest::ReadFileStream(_)
         | AgentRequest::Shutdown { .. } => AgentResponse::Error(ErrorResponse::new(
             "shell messages are not valid outside a shell session",
         )),
@@ -1568,14 +1993,230 @@ mod tests {
         // PID 1 with the explicit marker -> supervisor.
         assert!(is_supervisor_mode(
             true,
-            "ro init=/usr/local/bin/husker-agent husker.init=1"
+            "ro init=/usr/local/bin/husker-agent husker.init=1",
+            false,
         ));
         // PID 1 without the marker -> not supervisor (avoid accidental init).
-        assert!(!is_supervisor_mode(true, "ro console=ttyS0 quiet"));
+        assert!(!is_supervisor_mode(true, "ro console=ttyS0 quiet", false));
         // The marker without being PID 1 -> not supervisor.
-        assert!(!is_supervisor_mode(false, "husker.init=1"));
+        assert!(!is_supervisor_mode(false, "husker.init=1", false));
         // A substring must not match a whole token.
-        assert!(!is_supervisor_mode(true, "husker.init=10"));
+        assert!(!is_supervisor_mode(true, "husker.init=10", false));
+    }
+
+    #[test]
+    fn container_pid1_in_a_marked_vm_is_not_the_supervisor() {
+        let marked = "ro init=/usr/local/bin/husker-agent husker.init=1";
+        let role = |link| is_supervisor_mode(true, marked, is_nested_pid_namespace(link));
+        // A container shares the VM's cmdline but not its PID namespace.
+        assert!(!role(Some("pid:[4026532308]")));
+        // The VM's own init, and one whose namespace cannot be determined.
+        assert!(role(Some("pid:[4026531836]")));
+        assert!(role(None));
+        assert!(role(Some("")));
+    }
+
+    /// Evidence of the boot the fix targets: the kernel ran the agent
+    /// directly as PID 1 of a husker VM, without `husker.init=1`, and nothing
+    /// mounted `/dev`.
+    fn unprepared_evidence(cmdline: &str) -> StartupEvidence<'_> {
+        StartupEvidence {
+            is_pid1: true,
+            kernel_cmdline: cmdline,
+            pid_namespace_link: Some(INITIAL_PID_NAMESPACE_LINK),
+            kernel_ran_agent: true,
+            dev_null_missing: true,
+            unix_socket: false,
+        }
+    }
+
+    /// The cmdline husker writes for a Linux direct-kernel boot without a
+    /// `boot_init`: no `init=`, so the kernel runs `/sbin/init`.
+    const UNPREPARED: &str = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw \
+         husker.exit=reboot";
+
+    #[test]
+    fn startup_role_refuses_pid1_without_the_marker() {
+        let base = unprepared_evidence(UNPREPARED);
+        assert_eq!(startup_role(&base), StartupRole::UnpreparedInit);
+        assert_eq!(
+            startup_role(&StartupEvidence {
+                dev_null_missing: false,
+                ..base
+            }),
+            StartupRole::UnpreparedInit,
+            "the kernel ran the agent itself on a kernel that mounts devtmpfs"
+        );
+        assert_eq!(
+            startup_role(&StartupEvidence {
+                kernel_ran_agent: false,
+                ..base
+            }),
+            StartupRole::UnpreparedInit,
+            "husker's initramfs handed over to /sbin/init with /dev unmounted"
+        );
+        assert_eq!(
+            startup_role(&unprepared_evidence(
+                "init=/sbin/init husker.init=10 husker.exit=poweroff"
+            )),
+            StartupRole::UnpreparedInit
+        );
+        let marked = "ro init=/usr/local/bin/husker-agent husker.init=1 husker.exit=reboot";
+        assert_eq!(
+            startup_role(&unprepared_evidence(marked)),
+            StartupRole::Supervisor
+        );
+    }
+
+    #[test]
+    fn startup_role_serves_unless_the_evidence_proves_an_unprepared_init() {
+        let serves = |evidence: StartupEvidence<'_>, case: &str| {
+            assert_eq!(startup_role(&evidence), StartupRole::Server, "{case}");
+        };
+        let base = unprepared_evidence(UNPREPARED);
+        serves(
+            StartupEvidence {
+                is_pid1: false,
+                ..base
+            },
+            "started by an init system (busybox inittab, systemd)",
+        );
+        let marked = "init=/usr/local/bin/husker-agent husker.init=1 husker.exit=reboot";
+        for cmdline in [UNPREPARED, marked] {
+            serves(
+                StartupEvidence {
+                    pid_namespace_link: Some("pid:[4026532308]"),
+                    ..unprepared_evidence(cmdline)
+                },
+                "PID 1 of a container inside a husker VM",
+            );
+        }
+        serves(
+            StartupEvidence {
+                pid_namespace_link: None,
+                ..base
+            },
+            "an unknown PID namespace",
+        );
+        assert_eq!(
+            startup_role(&StartupEvidence {
+                pid_namespace_link: None,
+                ..unprepared_evidence(marked)
+            }),
+            StartupRole::Supervisor,
+            "an unreadable namespace link does not cost a VM its supervisor"
+        );
+        serves(
+            StartupEvidence {
+                unix_socket: true,
+                ..base
+            },
+            "a host-side Unix socket",
+        );
+        serves(
+            StartupEvidence {
+                kernel_ran_agent: false,
+                dev_null_missing: false,
+                ..base
+            },
+            "an init wrapper or initramfs set the guest up, then exec'd the agent",
+        );
+        serves(
+            unprepared_evidence("console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw"),
+            "a daemon that predates husker.exit, which could not stop the VM",
+        );
+        serves(
+            unprepared_evidence("console=ttyS0 root=/dev/vda rw husker.exit=halt"),
+            "an unknown power action",
+        );
+    }
+
+    #[test]
+    fn kernel_log_init_is_the_init_the_kernel_ran_from_its_own_root() {
+        let ran = |path| {
+            Some(KernelInit {
+                path,
+                root_device: "254:0",
+            })
+        };
+        let direct = "<6>[    0.48] VFS: Mounted root (ext4 filesystem) on device 254:0.\n\
+                      <6>[    0.50] Freeing unused kernel image memory: 2048K\n\
+                      <6>[    0.51] Run /sbin/init as init process\n\
+                      <6>[    0.53] random: crng init done\n";
+        assert_eq!(kernel_log_init(direct), ran("/sbin/init"));
+        let initramfs = "<6>[    0.40] Unpacking initramfs...\n\
+                         <6>[    0.51] Run /init as init process\n";
+        assert_eq!(
+            kernel_log_init(initramfs),
+            None,
+            "an initramfs's /init names no file of the root it hands over to"
+        );
+        let fallback = "<6>[    0.51] Run /init as init process\n\
+                        <3>[    0.51] Failed to execute /init (error -2)\n\
+                        <6>[    0.55] VFS: Mounted root (ext4 filesystem) on device 254:0.\n\
+                        <6>[    0.60] Run /sbin/init as init process\n";
+        assert_eq!(kernel_log_init(fallback), ran("/sbin/init"));
+        assert_eq!(
+            kernel_log_init(
+                "<6>VFS: Mounted root (ext4 filesystem) readonly on device 254:0.\n\
+                 <6>Run /usr/local/bin/husker-agent as init process"
+            ),
+            ran("/usr/local/bin/husker-agent"),
+            "printk.time=0 drops the timestamp"
+        );
+        assert_eq!(
+            kernel_log_init(
+                "<6>[ 0.5] Run /sbin/init as init process\n\
+                 <6>[ 0.6] VFS: Mounted root (ext4 filesystem) on device 254:0.\n"
+            ),
+            None,
+            "a root mounted after the init ran is not the one it ran from"
+        );
+        assert_eq!(kernel_log_init(""), None);
+        assert_eq!(
+            kernel_log_init(
+                "<6>[ 0.4] VFS: Mounted root (ext4 filesystem) on device 254:0.\n\
+                 <6>[ 1.0] app: Rerun /x as init process\n"
+            ),
+            None,
+            "only the kernel's own line counts"
+        );
+    }
+
+    #[test]
+    fn root_is_device_only_for_the_whole_filesystem_the_kernel_mounted() {
+        let direct = "21 1 254:0 / / rw,relatime - ext4 /dev/root rw\n\
+                      22 21 0:5 / /dev rw - devtmpfs devtmpfs rw\n\
+                      23 21 0:21 / /proc rw - proc proc rw\n";
+        assert!(root_is_device(direct, "254:0"));
+        assert!(!root_is_device(direct, "254:16"));
+        assert!(!root_is_device(direct, "0:5"), "only / counts");
+        let pivoted = "30 1 0:25 / / rw - tmpfs tmpfs rw\n\
+                       21 30 254:0 / /old rw - ext4 /dev/root rw\n";
+        assert!(!root_is_device(pivoted, "254:0"), "pivot_root");
+        let subdirectory = "30 1 254:0 /new / rw - ext4 /dev/root rw\n";
+        assert!(!root_is_device(subdirectory, "254:0"), "a bind mount");
+        let covered = "21 1 254:0 / / rw - ext4 /dev/root rw\n\
+                       30 21 0:25 / / rw - tmpfs tmpfs rw\n";
+        assert!(!root_is_device(covered, "254:0"), "mounted over");
+        let chrooted = "23 21 0:21 / /proc rw - proc proc rw\n";
+        assert!(!root_is_device(chrooted, "254:0"), "chroot");
+        assert!(!root_is_device("", "254:0"), "unreadable");
+    }
+
+    #[test]
+    fn only_the_initial_pid_namespace_link_proves_it() {
+        assert!(is_initial_pid_namespace(Some("pid:[4026531836]")));
+        assert!(!is_initial_pid_namespace(Some("pid:[4026532308]")));
+        assert!(!is_initial_pid_namespace(None));
+    }
+
+    #[test]
+    fn unprepared_init_message_carries_the_console_marker() {
+        assert!(
+            unprepared_init_message()
+                .starts_with(husker_agent_proto::UNPREPARED_INIT_CONSOLE_MARKER)
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1742,5 +2383,225 @@ mod tests {
         };
         assert_eq!(error.code, Some(AgentErrorCode::InvalidSessionId));
         assert_eq!(error.message, "invalid session id");
+    }
+
+    #[tokio::test]
+    async fn write_and_read_file_stream_round_trip_multi_chunk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let file_path = temp.path().join("streamed.bin");
+        // > 2 chunks (2 * 256 KiB + tail) to prove multi-chunk streaming.
+        let payload: Vec<u8> = (0..(FILE_STREAM_CHUNK_BYTES * 2 + 1337))
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+
+        // Stream write.
+        let (mut host, agent_io) = tokio::io::duplex(64 * 1024);
+        let agent = tokio::spawn(async move { handle_connection(agent_io).await });
+        write_message(
+            &mut host,
+            &AgentRequest::WriteFileStream(WriteFileStreamRequest {
+                path: file_path.to_string_lossy().into_owned(),
+                mode: Some(0o640),
+            }),
+        )
+        .await
+        .unwrap();
+        let ready: AgentResponse = read_message(&mut host).await.unwrap().unwrap();
+        assert!(matches!(ready, AgentResponse::WriteFileStreamReady));
+
+        for chunk in payload.chunks(FILE_STREAM_CHUNK_BYTES) {
+            host.write_all(&(chunk.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            host.write_all(chunk).await.unwrap();
+        }
+        host.write_all(&0u32.to_be_bytes()).await.unwrap();
+        host.flush().await.unwrap();
+
+        let ack: AgentResponse = read_message(&mut host).await.unwrap().unwrap();
+        match ack {
+            AgentResponse::WriteFile(r) => assert_eq!(r.bytes_written, payload.len() as u64),
+            other => panic!("expected WriteFile ack, got {other:?}"),
+        }
+        drop(host);
+        agent.await.unwrap().unwrap();
+
+        assert_eq!(std::fs::read(&file_path).unwrap(), payload);
+        let mode = std::fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+
+        // Stream read back from offset 500.
+        let offset = 500usize;
+        let (mut host, agent_io) = tokio::io::duplex(64 * 1024);
+        let agent = tokio::spawn(async move { handle_connection(agent_io).await });
+        write_message(
+            &mut host,
+            &AgentRequest::ReadFileStream(ReadFileStreamRequest {
+                path: file_path.to_string_lossy().into_owned(),
+                offset: offset as u64,
+            }),
+        )
+        .await
+        .unwrap();
+        let meta: AgentResponse = read_message(&mut host).await.unwrap().unwrap();
+        match meta {
+            AgentResponse::ReadFileStreamMeta(m) => {
+                assert_eq!(m.total_size, payload.len() as u64);
+                assert!(m.modified_nanos.is_some());
+            }
+            other => panic!("expected ReadFileStreamMeta, got {other:?}"),
+        }
+        let mut received = Vec::new();
+        loop {
+            let len = host.read_u32().await.unwrap() as usize;
+            if len == 0 {
+                break;
+            }
+            assert!(len <= FILE_STREAM_CHUNK_BYTES);
+            let mut chunk = vec![0u8; len];
+            host.read_exact(&mut chunk).await.unwrap();
+            received.extend_from_slice(&chunk);
+        }
+        let done: AgentResponse = read_message(&mut host).await.unwrap().unwrap();
+        match done {
+            AgentResponse::ReadFileStreamDone { bytes_sent } => {
+                assert_eq!(bytes_sent, (payload.len() - offset) as u64);
+            }
+            other => panic!("expected ReadFileStreamDone, got {other:?}"),
+        }
+        assert_eq!(received, payload[offset..]);
+        drop(host);
+        agent.await.unwrap().unwrap();
+    }
+
+    /// Stream `path` from a real agent connection and return its trailer.
+    async fn stream_trailer(path: &std::path::Path) -> (Vec<u8>, AgentResponse) {
+        let (mut host, agent_io) = tokio::io::duplex(4096);
+        let agent = tokio::spawn(async move { handle_connection(agent_io).await });
+        let request = AgentRequest::ReadFileStream(ReadFileStreamRequest {
+            path: path.to_string_lossy().into_owned(),
+            offset: 0,
+        });
+        write_message(&mut host, &request).await.unwrap();
+        let meta: AgentResponse = read_message(&mut host).await.unwrap().unwrap();
+        assert!(matches!(meta, AgentResponse::ReadFileStreamMeta(_)));
+        // The channel and pipe hold less than the file, so the agent is still
+        // reading while the first chunk is taken off the wire.
+        let mut received = Vec::new();
+        loop {
+            let len = host.read_u32().await.unwrap() as usize;
+            if len == 0 {
+                break;
+            }
+            if received.is_empty() {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .unwrap()
+                    .set_len(1)
+                    .unwrap();
+            }
+            let mut chunk = vec![0u8; len];
+            host.read_exact(&mut chunk).await.unwrap();
+            received.extend_from_slice(&chunk);
+        }
+        let trailer = read_message(&mut host).await.unwrap().unwrap();
+        drop(host);
+        agent.await.unwrap().unwrap();
+        (received, trailer)
+    }
+
+    #[tokio::test]
+    async fn a_private_upload_is_private_before_its_first_byte() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("secret");
+        let (mut host, agent_io) = tokio::io::duplex(4096);
+        let agent = tokio::spawn(async move { handle_connection(agent_io).await });
+        let request = AgentRequest::WriteFileStream(WriteFileStreamRequest {
+            path: path.to_string_lossy().into_owned(),
+            mode: Some(0o600),
+        });
+        write_message(&mut host, &request).await.unwrap();
+        let ready: AgentResponse = read_message(&mut host).await.unwrap().unwrap();
+        assert!(matches!(ready, AgentResponse::WriteFileStreamReady));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        drop(host);
+        assert!(
+            agent.await.unwrap().is_err(),
+            "a cut-off upload is not a success"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_that_changes_while_streamed_ends_in_an_error_not_a_clean_eof() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("shrinking.bin");
+        std::fs::write(&path, vec![7u8; FILE_STREAM_CHUNK_BYTES * 12]).unwrap();
+        let (received, trailer) = stream_trailer(&path).await;
+        assert!(received.len() < FILE_STREAM_CHUNK_BYTES * 12);
+        assert!(
+            matches!(&trailer, AgentResponse::Error(e) if e.message.contains("changed while")),
+            "{trailer:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_file_that_does_not_report_its_size_is_refused_not_streamed_as_empty() {
+        let (received, trailer) = stream_trailer(std::path::Path::new("/proc/cpuinfo")).await;
+        assert!(received.is_empty());
+        assert!(
+            matches!(&trailer, AgentResponse::Error(e) if e.message.contains("does not report")),
+            "{trailer:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_file_streams_as_a_clean_empty_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("empty");
+        std::fs::write(&path, b"").unwrap();
+        let (received, trailer) = stream_trailer(&path).await;
+        assert!(received.is_empty());
+        assert!(matches!(
+            trailer,
+            AgentResponse::ReadFileStreamDone { bytes_sent: 0 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_download_nobody_takes_ends() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("big.bin");
+        std::fs::write(&path, vec![7u8; FILE_STREAM_CHUNK_BYTES * 8]).unwrap();
+        let (mut host, agent_io) = tokio::io::duplex(1024);
+        let agent = tokio::spawn(async move { handle_connection(agent_io).await });
+        write_message(
+            &mut host,
+            &AgentRequest::ReadFileStream(ReadFileStreamRequest {
+                path: path.to_string_lossy().into_owned(),
+                offset: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let _meta: AgentResponse = read_message(&mut host).await.unwrap().unwrap();
+        // The clock is moved by hand because it does not run ahead by itself
+        // while a blocking thread, here the one reading the file, is busy.
+        tokio::time::pause();
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !agent.is_finished() {
+            assert!(
+                std::time::Instant::now() < give_up,
+                "the agent still waits for its receiver"
+            );
+            tokio::time::advance(default_read_timeout()).await;
+        }
+        let error = agent.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("stopped taking data"), "{error}");
     }
 }

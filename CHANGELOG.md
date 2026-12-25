@@ -2,6 +2,74 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.13](https://github.com/rvben/husker/compare/v0.5.12...v0.5.13) - 2026-12-24
+
+### Fixed
+
+- **cli**: stop pointing at the log of a VM that was already destroyed ([5af2d4b](https://github.com/rvben/husker/commit/5af2d4b23f9ae220b4bae17beeb423144763549c))
+
+## [0.5.12](https://github.com/rvben/husker/compare/v0.5.11...v0.5.12) - 2026-12-24
+
+### Fixed
+
+- **cli**: make the storage migration keep the config valid and the state intact ([5a29af0](https://github.com/rvben/husker/commit/5a29af0330c675a529745588b90989cac116e526))
+
+## [0.5.11](https://github.com/rvben/husker/compare/v0.5.10...v0.5.11) - 2026-12-24
+
+### Fixed
+
+- **core**: refuse a guest mount path with whitespace ([8c045be](https://github.com/rvben/husker/commit/8c045beaa14cb4b7677d0071dcfa761fd5b50799))
+- **agent**: end the boot of a rootfs started without husker.init=1 ([4467675](https://github.com/rvben/husker/commit/446767540149c13e54938711efb5ef846ccda2c7))
+- **agent**: keep an agent in a container inside a VM out of the supervisor role ([69cbda9](https://github.com/rvben/husker/commit/69cbda9572bd825c45d38b8a1d15d2b16507751c))
+- **agent-proto**: detect a rewrite within one timestamp tick while freezing files ([10610f8](https://github.com/rvben/husker/commit/10610f8e45867c6bb49dfa3997897da2d229217b))
+
+## [0.5.10](https://github.com/rvben/husker/compare/v0.5.9...v0.5.10) - 2026-12-23
+
+### Added
+
+- **cli**: add virtual desktops for agents ([638dd87](https://github.com/rvben/husker/commit/638dd878e9357a82f057831447ec77edeef646e1))
+
+### Fixed
+
+- **cli**: refuse overlong image names before preparing an image ([42a79d4](https://github.com/rvben/husker/commit/42a79d47cb512ee521396b09fd8c12d79dfd10ca))
+- **core**: run images pinned by digest ([d65c01e](https://github.com/rvben/husker/commit/d65c01e5fced0a002ec3e2ae00f8ee70e9917678))
+
+## [0.5.9](https://github.com/rvben/husker/compare/v0.5.8...v0.5.9) - 2026-12-23
+
+### Added
+
+- **net**: verify live VM egress rules and report packet drops ([0dbfa44](https://github.com/rvben/husker/commit/0dbfa44fb022b4eda951f465a1836bbfb14df13c))
+
+## [0.5.8](https://github.com/rvben/husker/compare/v0.5.7...v0.5.8) - 2026-12-22
+
+### Added
+
+- stream guest files in one connection ([aca92e2](https://github.com/rvben/husker/commit/aca92e2971ce627ec45e878a5e084f2f8b4efbd8))
+
+### Fixed
+
+- **cli**: copy guest files that report no size in full ([8f4efc1](https://github.com/rvben/husker/commit/8f4efc1f6774f5d01b1208131b676f660826be38))
+- **api**: count daemon uptime from startup ([860d0e7](https://github.com/rvben/husker/commit/860d0e79d00114d7c6742d755fdc50ef84481e68))
+
+## [0.5.7](https://github.com/rvben/husker/compare/v0.5.6...v0.5.7) - 2026-12-22
+
+### Upgrade notes
+
+- **Firecracker**: husker does not replace a Firecracker that is already installed. Install 1.16.2 yourself on existing Linux hosts; the daemon warns at startup when it finds an older one. Resume or stop suspended VMs first: 1.16.2 cannot load a snapshot written by an earlier release. New VMs use the new binary without a daemon restart.
+- **systemd**: a clean shutdown can now take up to 135 seconds. If you maintain your own unit, set `TimeoutStopSec=155`, as `contrib/husker.service` does; with a lower value systemd can kill the daemon while guests are still flushing.
+
+### Fixed
+
+- **husker**: install Firecracker 1.16.2 on hosts that have none. With 1.16.0, a resumed or forked guest could panic on x86_64 with Linux 6.18 or newer and a CPU with CET. Releases before 1.16.2 are also affected by CVE-2026-122192 ([c911262](https://github.com/rvben/husker/commit/c911262801ce1c80c261f5e43ef29c0c320edc64))
+- **husker**: the daemon, the client and `husker config check` now agree on which Firecracker runs. A configured path that cannot run is an error, and a daemon started without Firecracker picks up one installed later ([0fa063d](https://github.com/rvben/husker/commit/0fa063d51dc871d556b210a827fb20d79933dc61), [92f4e56](https://github.com/rvben/husker/commit/92f4e565db20f58d08815df83f4c8b9f69c28a9a))
+- **core**: a resume or fork whose guest dies right after the restore fails at once and records the VM as stopped, instead of reporting success or waiting for the deadline ([94fda95](https://github.com/rvben/husker/commit/94fda954e7a86ea997f31336c9ebd22d6e6cc176))
+- **core**: port forwards follow their VM. A connection never reaches another VM that took over the name or address, and forwards of a guest that ended are released ([94fda95](https://github.com/rvben/husker/commit/94fda954e7a86ea997f31336c9ebd22d6e6cc176))
+- **core**: destroying a VM frees its address only after its record is gone. Before, a crash at the wrong moment could leave two VMs with one address and a daemon that refused to start; startup now accepts such a database ([03ef4a4](https://github.com/rvben/husker/commit/03ef4a430956f0ebd29a32103691eea572766cb6))
+- **core**: destroy, stop, snapshot, volume, image, service and pool operations finish when their client disconnects. New guests are refused as soon as shutdown starts, and operations in flight get time to finish ([03ef4a4](https://github.com/rvben/husker/commit/03ef4a430956f0ebd29a32103691eea572766cb6))
+- **core**: forks between the same two VMs in opposite directions no longer deadlock, and a file left by a crash no longer blocks a snapshot, volume or image name ([03ef4a4](https://github.com/rvben/husker/commit/03ef4a430956f0ebd29a32103691eea572766cb6))
+- **vmm**: a guest that ended is reported as stopped. A process that could not be inspected once is asked again instead of staying failed ([c9a68c5](https://github.com/rvben/husker/commit/c9a68c5c1630fa57f3d055d864710f9d273c975b))
+- **storage**: a failed or abandoned clone never leaves a partial image behind or removes a file that was already there, and a source that is not a regular file is refused ([f739b5e](https://github.com/rvben/husker/commit/f739b5e5475a6f5ce061b7e14bc6c2b67ecfa74d))
+
 ## [0.5.6](https://github.com/rvben/husker/compare/v0.5.5...v0.5.6) - 2026-12-18
 
 ### Breaking Changes

@@ -53,6 +53,12 @@ pub(crate) fn is_rate_limited_route(method: &Method, path: &str) -> Option<&'sta
     if *method == Method::POST && path.ends_with("/files/write") {
         return Some("file_write");
     }
+    if *method == Method::GET && path.ends_with("/files/stream") {
+        return Some("file_read");
+    }
+    if *method == Method::PUT && path.ends_with("/files/stream") {
+        return Some("file_write");
+    }
     if *method == Method::GET && path.ends_with("/shell") {
         return Some("shell");
     }
@@ -134,6 +140,7 @@ pub fn router_with_auth<B: VmmBackend + 'static>(
     policy: ApiPolicy,
     auth_token: Option<BearerToken>,
 ) -> Router {
+    metrics();
     let max_request_bytes = policy.max_request_bytes;
     let rate_limit = Arc::new(SensitiveRateLimit::new(
         policy.sensitive_rate_limit_per_minute,
@@ -264,6 +271,7 @@ pub fn router_with_auth<B: VmmBackend + 'static>(
         )
         .route("/v1/snapshots/{name}/restore", post(restore_snapshot::<B>))
         .route("/v1/vms", get(list_vms::<B>).post(create_vm::<B>))
+        .route("/v1/vms/{name}/egress", get(get_egress::<B>))
         .route("/v1/vms/{name}", get(get_vm::<B>).delete(destroy_vm::<B>))
         .route(
             "/v1/vms/{name}/generation/{id}",
@@ -284,6 +292,12 @@ pub fn router_with_auth<B: VmmBackend + 'static>(
         .route("/v1/vms/{name}/exec/stream", get(exec_ws::<B>))
         .route("/v1/vms/{name}/files/read", post(read_file_handler::<B>))
         .route("/v1/vms/{name}/files/write", post(write_file_handler::<B>))
+        .route(
+            "/v1/vms/{name}/files/stream",
+            get(read_file_stream_handler::<B>)
+                .put(write_file_stream_handler::<B>)
+                .layer(DefaultBodyLimit::disable()),
+        )
         .route("/v1/vms/{name}/shell", get(shell_ws::<B>))
         .route("/v1/vms/{name}/logs", get(get_logs::<B>))
         .route("/v1/vms/{name}/ready", get(get_ready::<B>))
@@ -333,6 +347,7 @@ pub fn router_with_auth<B: VmmBackend + 'static>(
             rate_limit,
             rate_limit_middleware,
         ))
+        .layer(axum::middleware::from_fn(finish_refused_upload))
         .layer(axum::middleware::from_fn(trace_request))
         .with_state(AppState {
             core,
@@ -348,9 +363,20 @@ pub async fn serve_with_auth<B: VmmBackend + 'static>(
     addr: SocketAddr,
     auth_token: Option<BearerToken>,
 ) -> std::io::Result<()> {
-    let app = router_with_auth(Arc::clone(&core), policy, auth_token);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(%addr, "husker daemon listening");
+    serve_until(core, policy, listener, auth_token, shutdown_signal()).await
+}
+
+/// Serve on `listener` until `shutdown` resolves, then drain the connections.
+async fn serve_until<B: VmmBackend + 'static>(
+    core: Arc<HuskerCore<B>>,
+    policy: ApiPolicy,
+    listener: tokio::net::TcpListener,
+    auth_token: Option<BearerToken>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let app = router_with_auth(Arc::clone(&core), policy, auth_token);
 
     // Bound the graceful drain. Axum's `with_graceful_shutdown` waits for every
     // in-flight connection to close, and a long-lived shell/exec WebSocket would
@@ -365,8 +391,8 @@ pub async fn serve_with_auth<B: VmmBackend + 'static>(
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        core.close_factory_admission();
+        shutdown.await;
+        core.begin_shutdown();
         notify.notify_one();
     });
 
@@ -386,8 +412,8 @@ pub async fn serve_with_auth<B: VmmBackend + 'static>(
 }
 
 /// How long to wait for in-flight connections to drain after a shutdown signal
-/// before forcing the server to stop. This is the first of the daemon's three
-/// sequential stop phases (connection grace, worker grace, VM drain); the
+/// before forcing the server to stop. This is the first of the daemon's
+/// sequential stop phases, and the last is the VM drain; the
 /// shipped `contrib/husker.service` sets `TimeoutStopSec` above their sum, and
 /// a test in the daemon crate holds it there, so the service manager never
 /// kills the daemon while its guests are still draining.
@@ -403,6 +429,7 @@ pub fn metrics_router<B: VmmBackend + 'static>(
     core: Arc<HuskerCore<B>>,
     token: Option<BearerToken>,
 ) -> Router {
+    metrics();
     let router = Router::new()
         .route("/v1/metrics", get(metrics_handler::<B>))
         .fallback(crate::extract::route_not_found)
@@ -499,6 +526,42 @@ async fn trace_request(
         status = response.status().as_u16(),
         elapsed_ms = start.elapsed().as_millis() as u64,
     );
+    response
+}
+
+/// Keep taking the body of a streamed upload that was refused before its end.
+///
+/// Closing a connection with unread data on it resets it, and a client that is
+/// still sending may then never see the answer that says why. The rest is
+/// discarded while the answer is on its way, for a limited time.
+async fn finish_refused_upload(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use futures_util::StreamExt as _;
+
+    if req.method() != Method::PUT || !req.uri().path().ends_with("/files/stream") {
+        return next.run(req).await;
+    }
+    let (parts, body) = req.into_parts();
+    let body = Arc::new(tokio::sync::Mutex::new(body.into_data_stream()));
+    let shared = Arc::clone(&body);
+    let forwarded = axum::body::Body::from_stream(async_stream::stream! {
+        while let Some(chunk) = shared.lock().await.next().await {
+            yield chunk;
+        }
+    });
+    let response = next
+        .run(axum::extract::Request::from_parts(parts, forwarded))
+        .await;
+    if !response.status().is_success() {
+        tokio::spawn(async move {
+            let mut body = body.lock().await;
+            let limit = husker_agent_proto::default_read_timeout();
+            let rest = async { while let Some(Ok(_)) = body.next().await {} };
+            let _ = tokio::time::timeout(limit, rest).await;
+        });
+    }
     response
 }
 
@@ -600,4 +663,49 @@ async fn auth_middleware(
         ),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Connections get a grace period to finish, which must not be one in
+    /// which new guests still start.
+    #[tokio::test]
+    async fn shutdown_refuses_guests_while_connections_still_drain() {
+        use tokio::io::AsyncWriteExt;
+
+        let core = crate::tests::test_core();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let serve = tokio::spawn(serve_until(
+            Arc::clone(&core),
+            ApiPolicy::default(),
+            listener,
+            None,
+            async move { stopped.await.unwrap() },
+        ));
+        // Half a request keeps the connection, and so the server, alive.
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"POST /v1/vms HTTP/1.1\r\nhost: husker\r\ncontent-type: application/json\r\ncontent-length: 9\r\n\r\n{")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!serve.is_finished(), "the open connection must hold it");
+
+        let error = core
+            .create_vm(husker_core::CreateVmRequest {
+                name: "late".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("daemon is shutting down"), "{error}");
+        serve.abort();
+    }
 }

@@ -69,6 +69,10 @@ impl<B: VmmBackend> HuskerCore<B> {
             ));
         }
         config.requested_id = Some(id);
+        // Preparing the disk can outlast shutdown's wait for operations in
+        // flight. Until the drain starts, a creation admitted earlier goes on:
+        // it may have destroyed the stopped VM it replaces.
+        self.ensure_not_draining(&config.name)?;
         self.state.enter_host_resource_lease_backend(lease, id)?;
         resources.vm_id = Some(id);
         resources.backend_allocation_entered = true;
@@ -126,9 +130,12 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// OCI/Docker reference (auto-imported on first use, then cached). A bare
     /// unknown name is a clear error rather than a confusing missing-file one.
     pub(crate) async fn resolve_rootfs_arg(
-        &self,
+        self: &Arc<Self>,
         arg: &std::path::Path,
-    ) -> Result<std::path::PathBuf, CoreError> {
+    ) -> Result<std::path::PathBuf, CoreError>
+    where
+        B: 'static,
+    {
         // An existing file is a literal path.
         if arg.is_file() {
             return Ok(arg.to_path_buf());
@@ -179,7 +186,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             .await
     }
 
-    /// Run the creation on its own task (see [`crate::run_to_completion`]):
+    /// Run the creation on its own task (see [`Self::run_to_completion`]):
     /// every allocation step is followed by its commit or its rollback, even
     /// when the request that started it is gone.
     async fn create_to_completion(
@@ -194,7 +201,7 @@ impl<B: VmmBackend> HuskerCore<B> {
     {
         let core = Arc::clone(self);
         let name = req.name.clone();
-        crate::run_to_completion("creation", &name, async move {
+        self.run_to_completion("creation", &name, async move {
             core.create_vm_record_inner(req, tags, replace_existing_stopped, expiration, None)
                 .await
         })
@@ -202,14 +209,18 @@ impl<B: VmmBackend> HuskerCore<B> {
     }
 
     pub(crate) async fn create_vm_record_inner(
-        &self,
+        self: &Arc<Self>,
         mut req: CreateVmRequest,
         tags: Option<ServiceTag>,
         replace_existing_stopped: bool,
         expiration: Option<PendingVmExpiration>,
         prepared_boot: Option<&PreparedBoot>,
-    ) -> Result<VmRecord, CoreError> {
+    ) -> Result<VmRecord, CoreError>
+    where
+        B: 'static,
+    {
         validate_resource_name("vm", &req.name)?;
+        self.ensure_accepting_guests(&req.name)?;
         if req.trust_policy.is_some() && req.image_digest.is_none() {
             return Err(CoreError::InvalidArgument(
                 "trust_policy requires image_digest".into(),
@@ -287,6 +298,8 @@ impl<B: VmmBackend> HuskerCore<B> {
         } else {
             None
         };
+        // Before a stopped VM of this name is destroyed to make room.
+        self.ensure_accepting_guests(&req.name)?;
 
         // If a stopped VM with this name exists, replace it automatically when
         // the caller allows it. Running or paused VMs must be explicitly
@@ -762,6 +775,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             // `none` passes no `ip=`, so the guest configures nothing.
             let base = direct_kernel_base_args(guest_ip, gateway, netmask, initrd_path.is_some());
             let mut args = apply_boot_init(&base, boot_init.as_deref());
+            append_guest_exit_arg(&mut args, backend_selection.backend());
             append_host_share_args(&mut args, &host_shares);
             Some(args)
         };
@@ -1212,6 +1226,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         let kernel_str = kernel.to_string_lossy().into_owned();
         let rootfs_str = rootfs.to_string_lossy().into_owned();
         let mut kernel_args = String::from(husker_vmm::VZ_DIRECT_KERNEL_ARGS);
+        append_guest_exit_arg(&mut kernel_args, backend_selection.backend());
         append_host_share_args(&mut kernel_args, &host_shares);
         let volume_path = volume_attachment.as_ref().map(|(_, p)| p.clone());
         let vm_config = husker_vmm::VmConfig {
@@ -1378,27 +1393,37 @@ impl<B: VmmBackend> HuskerCore<B> {
             debug!(cid, "rolling back: releasing CID");
             self.state.release_cid(cid)?;
         }
-        // Release the durable owner before the in-memory address: once the IP
-        // is free another creation can persist it, and a lease still naming
-        // it would give the address two durable owners at the next startup.
-        if let Some(lease_id) = resources.host_resource_lease_id {
-            self.state.release_host_resource_lease(lease_id)?;
-        }
+        let release_lease = || match resources.host_resource_lease_id {
+            Some(lease_id) => self.state.release_host_resource_lease(lease_id),
+            None => Ok(()),
+        };
         #[cfg(feature = "linux-net")]
-        if let Some(guest_ip) = resources.guest_ip {
-            debug!(%guest_ip, "rolling back: releasing IP");
-            match self.ip_allocator.release(guest_ip) {
-                Ok(()) | Err(husker_net::NetError::NotAllocated(_)) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        self.retire_address_owner(resources.guest_ip, release_lease)?;
+        #[cfg(not(feature = "linux-net"))]
+        release_lease()?;
         Ok(())
     }
 
     /// Stop a running or paused VM.
     ///
     /// Idempotent: stopping an already stopped VM is a no-op.
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]): once the guest
+    /// is asked to shut down, or a stuck save or restore is interrupted, the
+    /// record has to follow even when the request is gone.
     pub async fn stop_vm(self: &Arc<Self>, name: &str) -> Result<(), CoreError>
+    where
+        B: 'static,
+    {
+        let core = Arc::clone(self);
+        let owned_name = name.to_owned();
+        self.run_to_completion("stop", name, async move {
+            core.stop_vm_inner(&owned_name).await
+        })
+        .await
+    }
+
+    async fn stop_vm_inner(self: &Arc<Self>, name: &str) -> Result<(), CoreError>
     where
         B: 'static,
     {
@@ -1433,17 +1458,21 @@ impl<B: VmmBackend> HuskerCore<B> {
         match record.state {
             VmLifecycleState::Running | VmLifecycleState::Paused => {}
             VmLifecycleState::Stopped => {
-                debug!(%name, "VM already stopped; stop is a no-op");
-                return Ok(());
+                // Usually a no-op. A save that was just taken over, or an earlier
+                // stop that failed halfway, still has its forwards to release.
+                debug!(%name, "VM already stopped");
+                return self.release_forwards_of_ended_vm(record.id);
             }
             VmLifecycleState::Suspended => {
-                // The process is already gone; discard the slot and mark stopped.
+                // The process is already gone. Record the stop before discarding
+                // the slot: if the write fails the VM is still suspended, and
+                // the slot is the only copy of its memory.
                 self.cancel_userdata_job(record.id).await;
-                let _ = tokio::fs::remove_dir_all(self.suspend_slot_dir(record.id)).await;
                 self.state.mark_vm_stopped(record.id)?;
+                let _ = tokio::fs::remove_dir_all(self.suspend_slot_dir(record.id)).await;
                 self.guest_protocol_versions.lock().remove(&record.id);
                 self.finish_userdata_interruption(record.id);
-                return Ok(());
+                return self.release_forwards_of_ended_vm(record.id);
             }
             _ => {
                 return Err(CoreError::InvalidState {
@@ -1466,20 +1495,28 @@ impl<B: VmmBackend> HuskerCore<B> {
         }
         self.guest_protocol_versions.lock().remove(&record.id);
         self.finish_userdata_interruption(record.id);
-        // macOS userspace forwards are bound to the running instance: tear them
-        // down on stop. The name lock acquired above is still held.
-        #[cfg(not(feature = "linux-net"))]
-        {
-            self.port_proxy.stop_all(record.id);
-            self.state.delete_port_forwards_for_vm(record.id)?;
-        }
-        Ok(())
+        self.release_forwards_of_ended_vm(record.id)
     }
 
     /// Pause a running VM.
     ///
     /// Idempotent: pausing an already paused VM is a no-op.
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]), so the record
+    /// always follows the guest.
     pub async fn pause_vm(self: &Arc<Self>, name: &str) -> Result<(), CoreError>
+    where
+        B: 'static,
+    {
+        let core = Arc::clone(self);
+        let owned_name = name.to_owned();
+        self.run_to_completion("pause", name, async move {
+            core.pause_vm_inner(&owned_name).await
+        })
+        .await
+    }
+
+    async fn pause_vm_inner(self: &Arc<Self>, name: &str) -> Result<(), CoreError>
     where
         B: 'static,
     {
@@ -1527,7 +1564,22 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// If the VM is already stopped or the VMM backend no longer tracks it
     /// (e.g. after a daemon restart), the VMM destroy step is skipped and
     /// only state/storage cleanup is performed.
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]): a teardown that
+    /// has begun retires the record even when the request is gone.
     pub async fn destroy_vm(self: &Arc<Self>, name: &str) -> Result<(), CoreError>
+    where
+        B: 'static,
+    {
+        let core = Arc::clone(self);
+        let owned_name = name.to_owned();
+        self.run_to_completion("destroy", name, async move {
+            core.destroy_vm_inner(&owned_name).await
+        })
+        .await
+    }
+
+    async fn destroy_vm_inner(self: &Arc<Self>, name: &str) -> Result<(), CoreError>
     where
         B: 'static,
     {
@@ -1559,12 +1611,17 @@ impl<B: VmmBackend> HuskerCore<B> {
     where
         B: 'static,
     {
-        let _name_guard = self.vm_name_lock(name).lock_owned().await;
-        let record = self.lookup_vm(name)?;
-        if record.id != id {
-            return Err(CoreError::VmNotFound(name.into()));
-        }
-        self.destroy_vm_recoverable_locked(&record).await
+        let core = Arc::clone(self);
+        let owned_name = name.to_owned();
+        self.run_to_completion("destroy", name, async move {
+            let _name_guard = core.vm_name_lock(&owned_name).lock_owned().await;
+            let record = core.lookup_vm(&owned_name)?;
+            if record.id != id {
+                return Err(CoreError::VmNotFound(owned_name));
+            }
+            core.destroy_vm_recoverable_locked(&record).await
+        })
+        .await
     }
 
     /// Destroy a VM without acquiring the name lock.
@@ -1623,8 +1680,11 @@ impl<B: VmmBackend> HuskerCore<B> {
     ) -> Result<(), CoreError> {
         let name = record.name.as_str();
 
-        match self.state.get_vm_by_name(name) {
-            Ok(current) if current.id == record.id => {}
+        // Act on the record as it is under the name lock. The caller may have
+        // read its copy before waiting for the lock, and by now the VM can have
+        // given up resources that belong to someone else.
+        let record = &match self.state.get_vm_by_name(name) {
+            Ok(current) if current.id == record.id => current,
             Ok(current) => {
                 if let Some(pool) = owning_pool {
                     return Err(CoreError::PoolTemplateUnavailable {
@@ -1661,7 +1721,7 @@ impl<B: VmmBackend> HuskerCore<B> {
                 return Ok(());
             }
             Err(e) => return Err(e.into()),
-        }
+        };
 
         self.require_reconciled_fork_source(record)?;
         match self.state.get_pool_by_template_vm_id(record.id)? {
@@ -1751,9 +1811,8 @@ impl<B: VmmBackend> HuskerCore<B> {
             Err(e) => return Err(e),
         }
 
-        // A failure here retains the record for retry, so it must precede the
-        // network release: a released address could be handed to another VM
-        // and then released again by the retry.
+        // A failure here retains the record for retry. Every step up to the
+        // record's retirement can be repeated.
         let vm_dir = self.storage.vm_dir(&record.name);
         if let Err(e) = tokio::fs::remove_dir_all(&vm_dir).await
             && e.kind() != std::io::ErrorKind::NotFound
@@ -1793,9 +1852,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             // the host port it holds is freed instead of staying bound, which
             // would otherwise surface as EADDRINUSE the next time the port is
             // reused.
-            if let Some(proxy) = self.resume_listeners.lock().remove(&record.id) {
-                proxy.drain_and_close(record.id);
-            }
+            self.close_resume_listeners(record.id, &[]);
 
             if let Err(error) = host_cleanup {
                 if owning_pool.is_none() {
@@ -1846,11 +1903,14 @@ impl<B: VmmBackend> HuskerCore<B> {
         self.active_sessions.lock().remove(&record.id);
         self.guest_protocol_versions.lock().remove(&record.id);
 
-        if let Some(pool) = owning_pool {
-            self.state.retire_pool_template(pool.id, record.id)?;
-        } else {
-            self.state.retire_vm(record.id)?;
-        }
+        let retire = || match owning_pool {
+            Some(pool) => self.state.retire_pool_template(pool.id, record.id),
+            None => self.state.retire_vm(record.id),
+        };
+        #[cfg(feature = "linux-net")]
+        self.retire_address_owner(crate::host_resources::guest_address(record), retire)?;
+        #[cfg(not(feature = "linux-net"))]
+        retire()?;
         info!(%name, "VM destroyed");
         Ok(())
     }
@@ -1892,7 +1952,8 @@ impl<B: VmmBackend> HuskerCore<B> {
     ///
     /// Each candidate is re-read under its name lock before destruction. A
     /// failed cleanup retains both the VM and expiration records so the next
-    /// daemon tick retries it.
+    /// daemon tick retries it. Each destruction runs on its own task (see
+    /// [`Self::run_to_completion`]), so shutdown does not cut it short.
     pub async fn expiration_tick(self: &Arc<Self>)
     where
         B: 'static,
@@ -1905,36 +1966,40 @@ impl<B: VmmBackend> HuskerCore<B> {
             }
         };
         for id in expired {
-            let record = match self.state.get_vm(id) {
-                Ok(record) => record,
-                Err(husker_state::StateError::VmNotFound(_)) => continue,
-                Err(error) => {
-                    warn!(%id, %error, "expiration tick: load VM failed");
-                    continue;
-                }
-            };
-            let _guard = self.vm_name_lock(&record.name).lock_owned().await;
-            let Ok(fresh) = self.state.get_vm(id) else {
-                continue;
-            };
-            let still_expired = match self.state.get_vm_expiration(id) {
-                Ok(Some(value)) => value.expires_at <= jiff::Timestamp::now(),
-                Ok(None) => false,
-                Err(error) => {
-                    warn!(vm = %fresh.name, %id, %error, "expiration tick: reload policy failed");
-                    continue;
-                }
-            };
-            if !still_expired {
-                continue;
-            }
-            match self.destroy_vm_recoverable_locked(&fresh).await {
-                Ok(()) => info!(vm = %fresh.name, %id, "expired VM reaped"),
-                Err(error) => {
-                    warn!(vm = %fresh.name, %id, %error, "expiration tick: reap failed")
-                }
+            let core = Arc::clone(self);
+            let reaped = self
+                .run_to_completion("expiration", &id.to_string(), async move {
+                    core.reap_expired_vm(id).await
+                })
+                .await;
+            if let Err(error) = reaped {
+                warn!(%id, %error, "expiration tick: reap failed");
             }
         }
+    }
+
+    async fn reap_expired_vm(self: &Arc<Self>, id: Uuid) -> Result<(), CoreError>
+    where
+        B: 'static,
+    {
+        let record = match self.state.get_vm(id) {
+            Err(husker_state::StateError::VmNotFound(_)) => return Ok(()),
+            other => other?,
+        };
+        let _guard = self.vm_name_lock(&record.name).lock_owned().await;
+        let fresh = match self.state.get_vm(id) {
+            Err(husker_state::StateError::VmNotFound(_)) => return Ok(()),
+            other => other?,
+        };
+        let expired = self
+            .state
+            .get_vm_expiration(id)?
+            .is_some_and(|policy| policy.expires_at <= jiff::Timestamp::now());
+        if expired {
+            self.destroy_vm_recoverable_locked(&fresh).await?;
+            info!(vm = %fresh.name, %id, "expired VM reaped");
+        }
+        Ok(())
     }
 
     /// The capability-defining backend kind of this daemon's VMM backend

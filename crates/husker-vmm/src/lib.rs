@@ -60,6 +60,27 @@ pub use husker_types::{BackendKind, BootKind, InvalidBackendKind, InvalidBootKin
 
 pub use guest_stop::GUEST_SHUTDOWN_GRACE;
 
+/// Whether `path` is a file this process may run. Running a bare name skips
+/// PATH entries it has no execute permission for, so a lookup must too. The
+/// system decides, so a file on a `noexec` filesystem does not count.
+#[cfg(unix)]
+pub fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
+    let allowed = unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            libc::X_OK,
+            libc::AT_EACCESS,
+        )
+    } == 0;
+    allowed && path.is_file()
+}
+
 /// Kernel parameters that suppress probes for legacy hardware no direct-kernel
 /// guest can have.
 ///
@@ -521,7 +542,9 @@ pub enum VmState {
     Creating,
     Running,
     Paused,
+    /// The guest has ended.
     Stopped,
+    /// The backend cannot vouch for the VM, whose process may still exist.
     Failed,
 }
 

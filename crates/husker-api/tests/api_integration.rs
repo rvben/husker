@@ -281,6 +281,38 @@ async fn health_includes_subsystem_checks_and_uptime() {
     assert!(json["uptime_seconds"].is_u64());
 }
 
+/// The counters are process-wide, so these two tests only catch a late start
+/// when each runs in its own process, as it does under nextest.
+#[tokio::test]
+async fn health_uptime_counts_from_startup_not_the_first_request() {
+    let app = router(test_core());
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let response = app
+        .oneshot(Request::get("/v1/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let json = response_json(response).await;
+    assert!(json["uptime_seconds"].as_u64().unwrap() >= 1, "{json}");
+}
+
+#[tokio::test]
+async fn metrics_uptime_counts_from_startup_not_the_first_scrape() {
+    let app = metrics_router(test_core(), None);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let response = app
+        .oneshot(Request::get("/v1/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let body = response_text(response).await;
+    let uptime: u64 = body
+        .lines()
+        .find_map(|line| line.strip_prefix("husker_api_uptime_seconds "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(uptime >= 1, "{uptime}");
+}
+
 #[tokio::test]
 async fn metrics_endpoint_returns_prometheus_text() {
     let app = router(test_core());

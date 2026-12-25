@@ -8,6 +8,11 @@ use super::*;
 /// daemon past its own deadline.
 pub const DRAIN_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the shutdown drain waits for operations that may still bring up a
+/// VM. The wait runs beside the stop of the VMs that are already live, so a
+/// drain takes at most this plus [`DRAIN_STOP_TIMEOUT`].
+pub const LATE_START_GRACE: Duration = Duration::from_secs(10);
+
 /// Outcome of a shutdown drain across all live VMs.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DrainReport {
@@ -27,6 +32,7 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// could resume a suspended VM after the shutdown drain took its snapshot.
     pub fn quiesce_shutdown_ingress(&self) {
         self.quiesce_suspends();
+        self.operations.close();
         #[cfg(feature = "linux-net")]
         {
             let mut listeners = self.resume_listeners.lock();
@@ -37,6 +43,27 @@ impl<B: VmmBackend> HuskerCore<B> {
                 info!(count, "closed auto-resume listeners for daemon shutdown");
             }
         }
+    }
+
+    /// Refuse to start a guest once the daemon is shutting down: the VM drain
+    /// would miss it.
+    pub(crate) fn ensure_accepting_guests(&self, name: &str) -> Result<(), CoreError> {
+        if self.operations.is_closed() {
+            return Err(CoreError::Io(format!(
+                "daemon is shutting down; '{name}' was not started"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Refuse to start a guest once the shutdown drain is stopping them.
+    pub(crate) fn ensure_not_draining(&self, name: &str) -> Result<(), CoreError> {
+        if self.draining.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(CoreError::Io(format!(
+                "daemon is shutting down; '{name}' was not started"
+            )));
+        }
+        Ok(())
     }
 
     /// Path to a VM's serial console log file.
@@ -67,23 +94,43 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// slowest guest instead of the sum of all guests. A stop that fails or
     /// times out is logged and counted as unclean; the VM is still marked
     /// stopped so the persisted state matches a daemon that no longer owns it.
+    ///
+    /// A start that already reached the backend cannot be refused any more, so
+    /// the drain also gives operations still in flight [`LATE_START_GRACE`] and
+    /// then stops the guests they brought up.
     pub async fn drain_vms(&self) -> DrainReport {
+        self.draining
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         // Close the job registry before taking the VM snapshot: this prevents
         // a late create/reconcile from registering new guest work while the
         // shutdown drain is already stopping VMMs.
         self.shutdown_userdata_jobs().await;
 
-        let vms = match self.list_vms() {
-            Ok(vms) => vms,
-            Err(e) => {
-                warn!(error = %e, "failed to list VMs for drain");
-                return DrainReport::default();
-            }
-        };
+        let live = self.live_vms();
+        let (first, late) = tokio::join!(self.drain_all(&live), async {
+            self.wait_for_operations(LATE_START_GRACE).await;
+            let mut late = self.live_vms();
+            late.retain(|vm| live.iter().all(|known| known.id != vm.id));
+            self.drain_all(&late).await
+        });
+        DrainReport {
+            stopped: first.stopped + late.stopped,
+            unclean: first.unclean + late.unclean,
+        }
+    }
 
-        let live: Vec<VmRecord> = vms.into_iter().filter(|vm| vm.state.is_live()).collect();
+    fn live_vms(&self) -> Vec<VmRecord> {
+        let mut vms = self.list_vms().unwrap_or_else(|e| {
+            warn!(error = %e, "failed to list VMs for drain");
+            Vec::new()
+        });
+        vms.retain(|vm| vm.state.is_live());
+        vms
+    }
+
+    async fn drain_all(&self, vms: &[VmRecord]) -> DrainReport {
         let outcomes =
-            futures_util::future::join_all(live.iter().map(|vm| self.drain_one(vm))).await;
+            futures_util::future::join_all(vms.iter().map(|vm| self.drain_one(vm))).await;
 
         let stopped = outcomes.len();
         let unclean = outcomes.iter().filter(|clean| !**clean).count();

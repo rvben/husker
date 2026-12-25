@@ -9,6 +9,18 @@ description: >-
 runs:
   using: composite
   steps:
+    # Whether a guest survives a snapshot restore depends on the host's kernel
+    # and CPU, and hosted runners vary in both. `user_shstk` and `ibt` are the
+    # CPU's CET features.
+    - name: Describe the host
+      shell: bash
+      run: |
+        set -euo pipefail
+        uname -r
+        grep -m1 '^model name' /proc/cpuinfo
+        cet=$(grep -m1 '^flags' /proc/cpuinfo | grep -owE 'user_shstk|ibt' | paste -sd' ' - || true)
+        echo "CET: ${cet:-none}"
+
     # `udevadm trigger` only queues the event; settle waits until the rule has
     # applied the new mode before the access check reads it.
     - name: Enable KVM
@@ -41,14 +53,26 @@ runs:
         sudo modprobe tun
         test -c /dev/vhost-vsock
 
-    # The gates need Firecracker >= 1.16.0 (vsock_override for concurrent forks
-    # of one snapshot). The tarball is verified against the digest GitHub
-    # publishes for the release asset before anything in it runs.
+    # The runner image starts Docker, which sets the policy of the iptables
+    # FORWARD chain to DROP. An accept in husker's own nftables table cannot
+    # override a drop in another table, so guests would have no route out.
+    - name: Let the host forward guest traffic
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "before: $(sudo iptables -S FORWARD | sed -n 1p)"
+        sudo iptables -P FORWARD ACCEPT
+        echo "after: $(sudo iptables -S FORWARD | sed -n 1p)"
+
+    # The version husker installs (FIRECRACKER_VERSION in
+    # crates/husker/src/firecracker.rs), so the gates test what users run. The
+    # tarball is verified against the digest GitHub publishes for the release
+    # asset before anything in it runs.
     - name: Install Firecracker
       shell: bash
       env:
-        FIRECRACKER_VERSION: v1.16.0
-        FIRECRACKER_SHA256: bd04e26952d4e158085778c6230a0b383d2619c319182e27eaa9d61a212e92d6
+        FIRECRACKER_VERSION: v1.16.2
+        FIRECRACKER_SHA256: 32e3cdcd4081f91fe2b024a266f57dcb3b4e5fec5033e0cb22467ad7f7820bda
       run: |
         set -euo pipefail
         work="$(mktemp -d)"

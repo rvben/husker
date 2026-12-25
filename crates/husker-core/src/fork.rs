@@ -53,7 +53,7 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// must reconnect after restore; guest processes and disk state survive.
     ///
     /// The fork finishes (or rolls back) even when the caller stops waiting
-    /// for it (see [`crate::run_to_completion`]).
+    /// for it (see [`Self::run_to_completion`]).
     #[cfg(feature = "linux-net")]
     pub async fn fork_vm(
         self: &Arc<Self>,
@@ -81,10 +81,38 @@ impl<B: VmmBackend> HuskerCore<B> {
         let core = Arc::clone(self);
         let source = source_name.to_string();
         let fork = fork_name.to_string();
-        crate::run_to_completion("fork", fork_name, async move {
+        self.run_to_completion("fork", fork_name, async move {
             core.fork_vm_inner(&source, &fork, None, &options).await
         })
         .await
+    }
+
+    /// Lock two VM names without holding either one while waiting for the other.
+    ///
+    /// Forks of `a` into `b` and of `b` into `a` would each hold what the other
+    /// waits for. Lock order alone does not prevent that: the backend keeps a
+    /// source's lock after a fork it could not clean up, until an operation
+    /// that needs the fork's lock retries the cleanup.
+    #[cfg(feature = "linux-net")]
+    async fn lock_vm_name_pair(
+        &self,
+        first: &str,
+        second: &str,
+    ) -> (
+        tokio::sync::OwnedMutexGuard<()>,
+        tokio::sync::OwnedMutexGuard<()>,
+    ) {
+        loop {
+            let held = self.vm_name_lock(first).lock_owned().await;
+            if let Ok(other) = self.vm_name_lock(second).try_lock_owned() {
+                return (held, other);
+            }
+            drop(held);
+            let held = self.vm_name_lock(second).lock_owned().await;
+            if let Ok(other) = self.vm_name_lock(first).try_lock_owned() {
+                return (other, held);
+            }
+        }
     }
 
     #[cfg(feature = "linux-net")]
@@ -102,6 +130,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         // the data dir. Every other resource-creation path validates its name; fork
         // must too.
         validate_resource_name("vm", fork_name)?;
+        self.ensure_accepting_guests(fork_name)?;
         let expiration = options.pending_expiration()?;
         crate::validate_egress_network_contract(
             options.network.as_deref(),
@@ -116,8 +145,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         // disk aside during load) and guard the new name against a racing create.
         // `src_guard` transfers to the backend before load; it survives a cancelled
         // observer until alias restoration. `_fork_guard` covers this operation.
-        let src_guard = self.vm_name_lock(source_name).lock_owned().await;
-        let _fork_guard = self.vm_name_lock(fork_name).lock_owned().await;
+        let (src_guard, _fork_guard) = self.lock_vm_name_pair(source_name, fork_name).await;
 
         let source = self.lookup_vm(source_name)?;
         if let Some(pool) = pool
@@ -355,6 +383,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         // its own vsock UDS path (via FC `vsock_override`), so the source can be
         // forked many times concurrently without a host-socket collision.
         let src_snapshot = SnapshotPaths::in_dir(self.suspend_slot_dir(source.id));
+        self.ensure_accepting_guests(fork_name)?;
         self.state
             .enter_host_resource_lease_backend(lease.id, fork_id)?;
         resources.vm_id = Some(fork_id);
@@ -494,9 +523,7 @@ impl<B: VmmBackend> HuskerCore<B> {
 
     /// Connect to a just-restored fork's agent and apply its new network identity.
     /// A failure logs what is known about the fork first: rollback deletes it,
-    /// and with it the only record of what happened after restore. The serial
-    /// tail shows the guest's side; the VMM state and its own log show whether
-    /// the VMM process was still there to accept a vsock connection at all.
+    /// and with it the only record of what happened after restore.
     #[cfg(feature = "linux-net")]
     async fn reconfigure_fork_network(
         &self,
@@ -509,17 +536,12 @@ impl<B: VmmBackend> HuskerCore<B> {
             .rehome_fork_guest(source, fork_id, fork_name, identity)
             .await;
         if let Err(error) = &result {
-            let serial = self.runtime_dir.join(self.vmm.serial_log_file(fork_id));
-            let vmm_log = self.runtime_dir.join(format!("{fork_id}.boot.log"));
-            let vmm_state = describe_vmm_state(self.vmm.vm_info(fork_id).await);
-            warn!(
-                fork = %fork_name,
-                %error,
-                vmm_state,
-                serial_tail = crate::tail_last_lines(&serial, 40).as_deref().unwrap_or("(empty)"),
-                vmm_log_tail = crate::tail_last_lines(&vmm_log, 40).as_deref().unwrap_or("(empty)"),
-                "fork guest re-home failed"
-            );
+            self.log_guest_failure(
+                fork_id,
+                fork_name,
+                &format!("fork guest re-home failed: {error}"),
+            )
+            .await;
         }
         result
     }
@@ -528,7 +550,7 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// returns with the snapshot. Restore resets the guest's vsock transport,
     /// so the first connections can be refused or closed while the guest
     /// settles; both are transport failures and are retried until the
-    /// deadline.
+    /// deadline, or until the backend reports that the guest has ended.
     #[cfg(feature = "linux-net")]
     async fn rehome_fork_guest(
         &self,
@@ -572,6 +594,7 @@ impl<B: VmmBackend> HuskerCore<B> {
                 CoreError::Agent(AgentError::NotReady {
                     timeout: BUDGET,
                     detail,
+                    next_step: None,
                 })
             };
             let Ok(attempt) = attempt else {
@@ -612,6 +635,13 @@ impl<B: VmmBackend> HuskerCore<B> {
                     )));
                 }
                 Err(e) => {
+                    if self.guest_has_stopped(fork_id).await {
+                        return Err(CoreError::Io(format!(
+                            "the guest of fork '{fork_name}' stopped right after its saved state \
+                             was restored (last attempt: {e}); the daemon log has the end of its \
+                             console"
+                        )));
+                    }
                     let now = tokio::time::Instant::now();
                     if now >= deadline {
                         return Err(timed_out(Some(e)));
@@ -745,11 +775,10 @@ fn explain_fork_refusal(message: &str, vm_name: &str, kernel_path: &str) -> Stri
     )
 }
 
-/// Name a fork's VMM state for a failure log. A VMM process that has exited
+/// Name a restored VM's VMM state for a failure log. A VMM process that has exited
 /// cannot accept a vsock connection, which is a different fault from a guest
 /// agent that is not listening yet, and both surface as a refused connect.
-#[cfg(any(feature = "linux-net", test))]
-fn describe_vmm_state(info: Result<husker_vmm::VmInfo, husker_vmm::VmmError>) -> String {
+pub(crate) fn describe_vmm_state(info: Result<husker_vmm::VmInfo, husker_vmm::VmmError>) -> String {
     match info {
         Ok(info) => match info.pid {
             Some(pid) => format!("{} (pid {pid})", info.state),

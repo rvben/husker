@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use husker_core::{CoreError, CreateServiceRequest, CreateVmRequest, HuskerCore, ServiceTag};
+use husker_core::{
+    CoreError, CreateServiceRequest, CreateVmRequest, HuskerCore, ReconcileOutcome, ServiceTag,
+};
 use husker_state::{ServiceRecord, StateStore};
 use husker_storage::StorageConfig;
 use husker_vmm::{
@@ -218,11 +220,28 @@ fn make_core_with_fixtures(
     let (kernel, rootfs) = write_fixtures(tmp.path());
     let core = build_core(
         MockVmm::new(),
-        StateStore::open_memory().unwrap(),
+        StateStore::open(&tmp.path().join("state.db")).unwrap(),
         &data_dir,
         &runtime_dir,
     );
     (core, kernel, rootfs)
+}
+
+/// Make `svc` the stored row, as creating or scaling it would, and reconcile.
+async fn reconcile_as(
+    tmp: &tempfile::TempDir,
+    core: &Arc<HuskerCore<MockVmm>>,
+    svc: &ServiceRecord,
+) -> ReconcileOutcome {
+    let state = StateStore::open(&tmp.path().join("state.db")).unwrap();
+    if state.get_service(svc.id).is_ok() {
+        state
+            .update_service_desired_instances(svc.id, svc.desired_instances)
+            .unwrap();
+    } else {
+        state.insert_service(svc).unwrap();
+    }
+    core.reconcile_service(svc.id).await
 }
 
 fn sorted_names(names: &[String]) -> Vec<String> {
@@ -267,7 +286,7 @@ async fn reconcile_scales_up_from_zero() {
     let id = Uuid::new_v4();
     let svc = make_service_record(id, "web", 3, &kernel, &rootfs);
 
-    let outcome = core.reconcile_service(&svc).await;
+    let outcome = reconcile_as(&tmp, &core, &svc).await;
 
     assert!(outcome.failed.is_empty(), "failed: {:?}", outcome.failed);
     assert!(outcome.destroyed.is_empty());
@@ -292,9 +311,9 @@ async fn reconcile_idempotent_noop() {
     let id = Uuid::new_v4();
     let svc = make_service_record(id, "web", 3, &kernel, &rootfs);
 
-    core.reconcile_service(&svc).await;
+    reconcile_as(&tmp, &core, &svc).await;
 
-    let outcome = core.reconcile_service(&svc).await;
+    let outcome = reconcile_as(&tmp, &core, &svc).await;
     assert!(outcome.created.is_empty(), "created: {:?}", outcome.created);
     assert!(outcome.destroyed.is_empty());
     assert!(outcome.failed.is_empty());
@@ -308,13 +327,13 @@ async fn reconcile_self_heals_stopped() {
     let id = Uuid::new_v4();
     let svc = make_service_record(id, "web", 2, &kernel, &rootfs);
 
-    core.reconcile_service(&svc).await;
+    reconcile_as(&tmp, &core, &svc).await;
 
     let old_id = core.get_vm("web-1").unwrap().id;
     core.stop_vm("web-1").await.unwrap();
     assert_eq!(core.get_vm("web-1").unwrap().state, "stopped");
 
-    let outcome = core.reconcile_service(&svc).await;
+    let outcome = reconcile_as(&tmp, &core, &svc).await;
 
     assert!(outcome.failed.is_empty(), "failed: {:?}", outcome.failed);
     assert!(
@@ -342,10 +361,10 @@ async fn reconcile_scales_down_destroys_highest() {
     let (core, kernel, rootfs) = make_core_with_fixtures(&tmp);
     let id = Uuid::new_v4();
     let svc3 = make_service_record(id, "web", 3, &kernel, &rootfs);
-    core.reconcile_service(&svc3).await;
+    reconcile_as(&tmp, &core, &svc3).await;
 
     let svc1 = make_service_record(id, "web", 1, &kernel, &rootfs);
-    let outcome = core.reconcile_service(&svc1).await;
+    let outcome = reconcile_as(&tmp, &core, &svc1).await;
 
     assert!(outcome.failed.is_empty(), "failed: {:?}", outcome.failed);
     let mut destroyed = outcome.destroyed.clone();
@@ -398,7 +417,7 @@ async fn reconcile_foreign_running_collision() {
 
     let id = Uuid::new_v4();
     let svc = make_service_record(id, "web", 3, &kernel, &rootfs);
-    let outcome = core.reconcile_service(&svc).await;
+    let outcome = reconcile_as(&tmp, &core, &svc).await;
 
     // web-1 should be in failed
     let failed_names: Vec<&str> = outcome.failed.iter().map(|(n, _)| n.as_str()).collect();
@@ -452,7 +471,7 @@ async fn reconcile_foreign_stopped_collision() {
 
     let id = Uuid::new_v4();
     let svc = make_service_record(id, "web", 3, &kernel, &rootfs);
-    let outcome = core.reconcile_service(&svc).await;
+    let outcome = reconcile_as(&tmp, &core, &svc).await;
 
     // web-1 should be in failed (not destroyed or created)
     let failed_names: Vec<&str> = outcome.failed.iter().map(|(n, _)| n.as_str()).collect();
@@ -552,7 +571,7 @@ async fn reconcile_dedupes_duplicate_ordinal() {
     let pre_count = core.list_vms_for_service(id).unwrap().len();
     assert_eq!(pre_count, 2, "should have 2 VMs before reconcile");
 
-    let outcome = core.reconcile_service(&svc).await;
+    let outcome = reconcile_as(&tmp, &core, &svc).await;
 
     assert!(outcome.failed.is_empty(), "failed: {:?}", outcome.failed);
     // One should be destroyed (the duplicate)
@@ -580,13 +599,13 @@ async fn reconcile_replaces_paused() {
     let id = Uuid::new_v4();
     let svc = make_service_record(id, "web", 1, &kernel, &rootfs);
 
-    core.reconcile_service(&svc).await;
+    reconcile_as(&tmp, &core, &svc).await;
     assert_eq!(core.get_vm("web-0").unwrap().state, "running");
 
     core.pause_vm("web-0").await.unwrap();
     assert_eq!(core.get_vm("web-0").unwrap().state, "paused");
 
-    let outcome = core.reconcile_service(&svc).await;
+    let outcome = reconcile_as(&tmp, &core, &svc).await;
 
     assert!(outcome.failed.is_empty(), "failed: {:?}", outcome.failed);
     assert!(outcome.destroyed.contains(&"web-0".to_string()));
@@ -607,7 +626,7 @@ async fn reconcile_empty_rootfs_returns_failed() {
 
     let core = build_core(
         MockVmm::new(),
-        StateStore::open_memory().unwrap(),
+        StateStore::open(&tmp.path().join("state.db")).unwrap(),
         &data_dir,
         &runtime_dir,
     );
@@ -634,7 +653,7 @@ async fn reconcile_empty_rootfs_returns_failed() {
         volume: None,
     };
 
-    let outcome = core.reconcile_service(&svc).await;
+    let outcome = reconcile_as(&tmp, &core, &svc).await;
     assert!(
         !outcome.failed.is_empty(),
         "should have a failure for empty rootfs"
@@ -741,7 +760,7 @@ async fn restart_recreates_all_instances_at_same_ordinals() {
     core.stop_vm("web-1").await.unwrap();
 
     // First reconcile after the restart (the daemon does this on startup).
-    let outcome = core.reconcile_service(&svc).await;
+    let outcome = core.reconcile_service(svc.id).await;
 
     let after: Vec<_> = core.list_vms_for_service(svc.id).unwrap();
     assert_eq!(after.len(), 2, "workload restored to 2 instances");
@@ -825,7 +844,7 @@ async fn guest_initiated_shutdown_is_replaced_on_reconcile() {
         info.pid = None;
     }
 
-    let outcome = core.reconcile_service(&svc).await;
+    let outcome = core.reconcile_service(svc.id).await;
     assert_eq!(
         outcome.destroyed.len(),
         1,
@@ -845,7 +864,7 @@ async fn backend_unknown_instance_is_replaced_on_reconcile() {
     // Simulate a VM the backend no longer tracks at all (process long gone).
     mock.inner.vms.lock().await.clear();
 
-    let outcome = core.reconcile_service(&svc).await;
+    let outcome = core.reconcile_service(svc.id).await;
     assert_eq!(outcome.destroyed.len(), 1);
     assert_eq!(outcome.created.len(), 1);
     let vms = core.list_vms().unwrap();
@@ -868,13 +887,13 @@ async fn concurrent_reconcile_same_service_no_double_create() {
     // produced 3 instances. Each pass should be a no-op under the lock.
     let a = {
         let c = std::sync::Arc::clone(&core);
-        let s = svc.clone();
-        tokio::spawn(async move { c.reconcile_service(&s).await })
+        let s = svc.id;
+        tokio::spawn(async move { c.reconcile_service(s).await })
     };
     let b = {
         let c = std::sync::Arc::clone(&core);
-        let s = svc.clone();
-        tokio::spawn(async move { c.reconcile_service(&s).await })
+        let s = svc.id;
+        tokio::spawn(async move { c.reconcile_service(s).await })
     };
     let _ = tokio::join!(a, b);
 
@@ -1031,4 +1050,161 @@ fn create_service_request_new_fields_default() {
     assert!(req.cloud_image.is_none());
     assert!(req.disk_size.is_none());
     assert!(!req.balloon, "balloon must default to false");
+}
+
+// ---------------------------------------------------------------------------
+// Deleting a service while something else reconciles it
+// ---------------------------------------------------------------------------
+
+/// The periodic loop lists services, then reconciles each in turn, so a
+/// service can be deleted in between.
+#[tokio::test]
+async fn reconciling_a_deleted_service_recreates_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (core, kernel, rootfs) = make_core_with_fixtures(&tmp);
+    core.create_service(req_with_desired(2, &kernel, &rootfs))
+        .await
+        .unwrap();
+    let listed = core.list_services().unwrap().remove(0);
+    core.delete_service("web").await.unwrap();
+
+    let outcome = core.reconcile_service(listed.id).await;
+
+    assert!(outcome.created.is_empty(), "created: {:?}", outcome.created);
+    assert!(outcome.failed.is_empty(), "failed: {:?}", outcome.failed);
+    assert!(core.list_vms().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_delete_does_not_bring_instances_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (core, kernel, rootfs) = make_core_with_fixtures(&tmp);
+    let (svc, _) = core
+        .create_service(req_with_desired(2, &kernel, &rootfs))
+        .await
+        .unwrap();
+    let sql = |statement: &str| {
+        rusqlite::Connection::open(tmp.path().join("state.db"))
+            .unwrap()
+            .execute_batch(statement)
+            .unwrap();
+    };
+    sql(
+        "CREATE TRIGGER keep_one BEFORE DELETE ON vms WHEN OLD.name = 'web-1' \
+         BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    );
+
+    core.delete_service("web").await.unwrap_err();
+    let outcome = core.reconcile_service(svc.id).await;
+    assert!(outcome.created.is_empty(), "created: {:?}", outcome.created);
+    assert!(matches!(
+        core.get_vm("web-0"),
+        Err(CoreError::VmNotFound(_))
+    ));
+
+    sql("DROP TRIGGER keep_one;");
+    core.delete_service("web").await.unwrap();
+    assert!(core.list_vms().unwrap().is_empty());
+    assert!(core.list_services().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_delete_whose_caller_disconnects_still_finishes() {
+    let (core, mock, _svc, _tmp) = service_with_one_running_instance().await;
+    // Hold the backend, so the delete is waiting when its caller goes away.
+    let held = mock.inner.vms.lock().await;
+    tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        core.delete_service("web"),
+    )
+    .await
+    .expect_err("the backend must still be busy");
+    drop(held);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !core.list_services().unwrap().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the abandoned delete never finished"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(core.list_vms().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_service_without_a_rootfs_template_can_be_deleted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (core, kernel, _) = make_core_with_fixtures(&tmp);
+    let mut svc = make_service_record(Uuid::new_v4(), "web", 1, &kernel, Path::new(""));
+    svc.rootfs_path.clear();
+    assert!(!reconcile_as(&tmp, &core, &svc).await.failed.is_empty());
+
+    core.delete_service("web").await.unwrap();
+    assert!(core.list_services().unwrap().is_empty());
+}
+
+/// Shutdown aborts a periodic reconcile that takes too long. Its instance
+/// creation still finishes, so a delete has to wait for that.
+#[tokio::test]
+async fn deleting_after_an_abandoned_reconcile_leaves_no_instance() {
+    let (core, mock, svc, _tmp) = service_with_one_running_instance().await;
+    // Leave the reconcile an instance to create.
+    core.destroy_vm("web-0").await.unwrap();
+    let held = mock.inner.vms.lock().await;
+    tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        core.reconcile_service(svc.id),
+    )
+    .await
+    .expect_err("the backend must still be busy");
+    let delete = tokio::spawn({
+        let core = std::sync::Arc::clone(&core);
+        async move { core.delete_service("web").await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    drop(held);
+    delete.await.unwrap().unwrap();
+
+    let grace = std::time::Duration::from_secs(5);
+    assert_eq!(core.wait_for_operations(grace).await, 0);
+    assert!(core.list_vms().unwrap().is_empty());
+}
+
+/// The VM drain follows the shutdown's wait for operations, so an operation
+/// that outlives its request must not start guests behind it.
+#[tokio::test]
+async fn a_scale_up_abandoned_before_shutdown_starts_no_instances() {
+    let (core, mock, svc, tmp) = service_with_one_running_instance().await;
+    let held = mock.inner.vms.lock().await;
+    tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        core.scale_service("web", 3),
+    )
+    .await
+    .expect_err("the backend must still be busy");
+
+    core.quiesce_shutdown_ingress();
+    let soon = std::time::Duration::from_millis(50);
+    assert_eq!(core.wait_for_operations(soon).await, 1);
+    drop(held);
+    let grace = std::time::Duration::from_secs(5);
+    assert_eq!(core.wait_for_operations(grace).await, 0);
+
+    assert_eq!(core.list_vms_for_service(svc.id).unwrap().len(), 1);
+    let stored = core.list_services().unwrap().remove(0);
+    assert_eq!(stored.desired_instances, 3, "the next start continues");
+
+    let (kernel, rootfs) = write_fixtures(tmp.path());
+    let error = core
+        .create_vm(CreateVmRequest {
+            name: "late".into(),
+            kernel_path: Some(kernel),
+            rootfs_path: Some(rootfs),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("daemon is shutting down"), "{error}");
 }

@@ -313,6 +313,7 @@ pub(crate) static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
         restore_snapshot,
         list_vms,
         create_vm,
+        get_egress,
         get_vm,
         stop_vm,
         pause_vm,
@@ -327,6 +328,8 @@ pub(crate) static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
         exec_ws,
         read_file_handler,
         write_file_handler,
+        read_file_stream_handler,
+        write_file_stream_handler,
         shell_ws,
         get_logs,
         get_ready,
@@ -440,6 +443,8 @@ pub(crate) struct ApiDoc;
 )]
 pub(crate) struct PortForwardApiDoc;
 
+/// The process-wide counters. Uptime counts from the first call, so every router
+/// constructor makes one before the router can serve a request.
 pub(crate) fn metrics() -> &'static ApiMetrics {
     API_METRICS.get_or_init(ApiMetrics::new)
 }
@@ -512,7 +517,7 @@ mod tests {
         assert!(rendered.contains("redacted"), "{rendered}");
     }
 
-    fn test_core() -> Arc<HuskerCore<husker_vmm::firecracker::FirecrackerBackend>> {
+    pub(crate) fn test_core() -> Arc<HuskerCore<husker_vmm::firecracker::FirecrackerBackend>> {
         let state = husker_state::StateStore::open_memory().unwrap();
         let storage = husker_storage::StorageConfig {
             data_dir: PathBuf::from("/tmp/husker-test"),
@@ -1353,6 +1358,21 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let json = response_json(response).await;
         assert_eq!(json["kind"], "snapshot_not_found");
+    }
+
+    #[tokio::test]
+    async fn filtered_egress_is_documented_and_scoped_to_a_vm() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        assert!(doc["paths"]["/v1/vms/{name}/egress"]["get"].is_object());
+        let response = router(test_core())
+            .oneshot(
+                Request::get("/v1/vms/nonexistent/egress")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -2644,6 +2664,14 @@ mod tests {
             Some("file_write")
         );
         assert_eq!(
+            is_rate_limited_route(&Method::GET, "/v1/vms/test/files/stream"),
+            Some("file_read")
+        );
+        assert_eq!(
+            is_rate_limited_route(&Method::PUT, "/v1/vms/test/files/stream"),
+            Some("file_write")
+        );
+        assert_eq!(
             is_rate_limited_route(&Method::GET, "/v1/vms/test/shell"),
             Some("shell")
         );
@@ -2697,6 +2725,91 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS,
             "spoofed x-forwarded-for must not evade the rate limiter"
         );
+    }
+
+    /// The guest connection keeps a VM from being suspended as idle, so a client
+    /// that stops reading must not hold on to it.
+    #[tokio::test]
+    async fn a_download_nobody_reads_lets_go_of_the_guest() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("big.bin");
+        std::fs::write(&path, vec![7u8; 4 * 1024 * 1024]).unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let start = |path: String| async move {
+            let (host, guest) = tokio::io::duplex(1024 * 1024);
+            tokio::spawn(async move { husker_agent::handle_connection(guest).await });
+            let reader = husker_core::agent_client::AgentConnection::new(host)
+                .read_file_stream_start(&path, 0)
+                .await
+                .unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (
+                file_stream_body(reader, |outcome| drop(tx.send(outcome))),
+                rx,
+            )
+        };
+        use futures_util::StreamExt as _;
+
+        let (body, ended) = start(path.clone()).await;
+        let chunks: Vec<_> = body.collect().await;
+        let received: usize = chunks.iter().map(|c| c.as_ref().unwrap().len()).sum();
+        assert_eq!(received, 4 * 1024 * 1024);
+        assert_eq!(ended.await.unwrap(), Ok(4 * 1024 * 1024));
+
+        let (body, mut ended) = start(path).await;
+        tokio::time::pause();
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let outcome = loop {
+            assert!(std::time::Instant::now() < give_up, "still waiting");
+            // Real time for the threads that read the file, then the clock.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            tokio::time::advance(std::time::Duration::from_millis(500)).await;
+            if let Ok(outcome) = ended.try_recv() {
+                break outcome;
+            }
+        };
+        assert!(outcome.unwrap_err().contains("took no data"));
+        let rest: Vec<_> = body.collect().await;
+        assert!(
+            rest.last().unwrap().is_err(),
+            "a cut body must not look complete"
+        );
+    }
+
+    /// A refusal decided without the body must still reach a client that is
+    /// busy sending one, whichever layer refuses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_upload_stream_gets_its_answer() {
+        let app = router_with_policy(
+            test_core(),
+            ApiPolicy {
+                sensitive_rate_limit_per_minute: 10,
+                ..ApiPolicy::default()
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/vms/none/files/stream?path=/f",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::new();
+        for attempt in 0..20 {
+            let response = client
+                .put(&url)
+                .body(vec![0u8; 16 * 1024 * 1024])
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("upload {attempt} got no answer: {e:?}"));
+            let expected = if attempt < 10 {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            };
+            assert_eq!(response.status().as_u16(), expected.as_u16());
+            assert!(response.text().await.unwrap().contains("\"kind\""));
+        }
+        server.abort();
     }
 
     /// A rate-limited client that is told nothing can only guess when to come
@@ -3000,11 +3113,17 @@ mod tests {
         let (status, _) = map_error(CoreError::InvalidArgument("bad value".into()));
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        let (status, _) = map_error(CoreError::Agent(AgentError::NotReady {
+        let (status, body) = map_error(CoreError::Agent(AgentError::NotReady {
             timeout: Duration::from_secs(5),
             detail: String::new(),
+            next_step: Some("start a VM from the same rootfs".into()),
         }));
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body.message, "agent error: agent not ready after 5s");
+        assert_eq!(
+            body.hint.as_deref(),
+            Some("start a VM from the same rootfs")
+        );
 
         let (status, _) = map_error(CoreError::Agent(AgentError::UnexpectedResponse));
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -3194,10 +3313,21 @@ mod tests {
         let (status, body) =
             map_agent_connect_error(CoreError::Agent(husker_core::AgentError::NotReady {
                 timeout: std::time::Duration::from_secs(30),
-                detail: String::new(),
+                detail: "\nguest panicked".into(),
+                next_step: Some("run `husker logs --source serial dev`".into()),
             }));
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body.0.kind, "agent_not_ready");
+        // The client may destroy the VM, so its log is named in the hint only.
+        assert!(body.0.message.contains("guest panicked"));
+        assert!(!body.0.message.contains("husker logs"));
+        assert_eq!(
+            body.0.hint.as_deref(),
+            Some(
+                "retry after the VM boot sequence has completed, or \
+                 run `husker logs --source serial dev`"
+            )
+        );
     }
 
     #[test]

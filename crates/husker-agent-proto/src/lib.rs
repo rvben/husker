@@ -56,6 +56,25 @@ pub enum AgentRequest {
     /// Write a file to the guest filesystem.
     WriteFile(WriteFileRequest),
 
+    /// Stream a file to the guest as raw length-prefixed binary chunks (v9+).
+    ///
+    /// After [`AgentResponse::WriteFileStreamReady`], the host writes a sequence
+    /// of `[u32 BE len][len raw bytes]` frames (each `<= FILE_STREAM_CHUNK_BYTES`),
+    /// terminated by a zero length (`0u32`). The agent then replies with
+    /// [`AgentResponse::WriteFile`] (or [`AgentResponse::Error`]) and closes
+    /// the stream.
+    WriteFileStream(WriteFileStreamRequest),
+
+    /// Stream a file from the guest as raw length-prefixed binary chunks (v9+).
+    ///
+    /// The agent replies with [`AgentResponse::ReadFileStreamMeta`] (or
+    /// [`AgentResponse::Error`]), then streams `[u32 BE len][len raw bytes]`
+    /// frames (each `<= FILE_STREAM_CHUNK_BYTES`), terminated by a zero length
+    /// (`0u32`) and then either [`AgentResponse::ReadFileStreamDone`] or, when
+    /// the read failed or the file changed, [`AgentResponse::Error`]. A
+    /// disconnect before that trailer is therefore never a clean EOF.
+    ReadFileStream(ReadFileStreamRequest),
+
     /// Check if the agent is alive.
     Ping,
 
@@ -114,6 +133,49 @@ pub enum GuestPowerAction {
     PowerOff,
 }
 
+/// Kernel command-line key through which the host names the power action that
+/// ends this guest's VM: `husker.exit=reboot` or `husker.exit=poweroff`. A
+/// guest that must end its own boot reads it there, because no `Shutdown`
+/// request carries the action on that path.
+pub const GUEST_EXIT_CMDLINE_KEY: &str = "husker.exit";
+
+impl GuestPowerAction {
+    /// The kernel command-line argument naming this action, or `None` for
+    /// `Flush`, which does not end the guest.
+    pub fn exit_cmdline_arg(self) -> Option<String> {
+        let value = match self {
+            GuestPowerAction::Flush => return None,
+            GuestPowerAction::Reboot => "reboot",
+            GuestPowerAction::PowerOff => "poweroff",
+        };
+        Some(format!("{GUEST_EXIT_CMDLINE_KEY}={value}"))
+    }
+
+    /// The action the last `husker.exit=` argument in `cmdline` names, or
+    /// `None` when there is none (a daemon that predates the key wrote the
+    /// cmdline) or its value is unknown.
+    pub fn named_in_exit_cmdline(cmdline: &str) -> Option<Self> {
+        let prefix = format!("{GUEST_EXIT_CMDLINE_KEY}=");
+        match cmdline
+            .split_whitespace()
+            .filter_map(|token| token.strip_prefix(prefix.as_str()))
+            .next_back()?
+        {
+            "reboot" => Some(GuestPowerAction::Reboot),
+            "poweroff" => Some(GuestPowerAction::PowerOff),
+            _ => None,
+        }
+    }
+
+    /// The action a `husker.exit=` argument in `cmdline` names
+    /// ([`Self::named_in_exit_cmdline`]), or else `Reboot`, which ends a VM on
+    /// Firecracker, the backend daemons that predate the key boot direct
+    /// kernels on by default.
+    pub fn from_exit_cmdline(cmdline: &str) -> Self {
+        Self::named_in_exit_cmdline(cmdline).unwrap_or(GuestPowerAction::Reboot)
+    }
+}
+
 /// Messages sent from the guest agent back to the host.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -148,6 +210,18 @@ pub enum AgentResponse {
 
     /// Acknowledgement of a file write.
     WriteFile(WriteFileResponse),
+
+    /// Ready to receive raw binary file chunks for [`AgentRequest::WriteFileStream`].
+    WriteFileStreamReady,
+
+    /// Metadata header sent before raw binary file chunks for [`AgentRequest::ReadFileStream`].
+    ReadFileStreamMeta(ReadFileStreamMeta),
+
+    /// Integrity trailer sent after the terminating zero-length chunk of
+    /// [`AgentRequest::ReadFileStream`].
+    ReadFileStreamDone {
+        bytes_sent: u64,
+    },
 
     /// Response to a ping.
     Pong,
@@ -333,6 +407,29 @@ pub struct WriteFileResponse {
     pub bytes_written: u64,
 }
 
+/// Request to stream a file to the guest as raw length-prefixed binary chunks (v9+).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WriteFileStreamRequest {
+    pub path: String,
+    pub mode: Option<u32>,
+}
+
+/// Request to stream a file from the guest as raw length-prefixed binary chunks (v9+).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadFileStreamRequest {
+    pub path: String,
+    #[serde(default)]
+    pub offset: u64,
+}
+
+/// File metadata sent before raw binary chunks in [`AgentRequest::ReadFileStream`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadFileStreamMeta {
+    pub total_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_nanos: Option<u64>,
+}
+
 /// Why the guest agent refused a request, when the refusal has a stable
 /// classification. It travels beside the human-readable message so the host
 /// can choose a status and an error kind without parsing prose. An agent
@@ -506,6 +603,13 @@ pub const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 /// Default vsock port the guest agent listens on.
 pub const AGENT_VSOCK_PORT: u32 = 52;
 
+/// Text the guest agent writes to the serial console when it was started as
+/// PID 1 without the `husker.init=1` kernel marker, just before it ends the
+/// guest. The host matches it in the console tail of the failed boot to
+/// explain the failure.
+pub const UNPREPARED_INIT_CONSOLE_MARKER: &str =
+    "husker-agent started as PID 1 without husker.init=1";
+
 /// Wire-protocol version implemented by this build of the agent and host.
 ///
 /// Bump this whenever the framed message contract changes in a way that a peer
@@ -515,7 +619,15 @@ pub const AGENT_VSOCK_PORT: u32 = 52;
 /// v6 added [`GuestPowerAction`] to `Shutdown` and `ShuttingDown`. A v5 agent
 /// ignores the requested action and answers without one, which decodes as
 /// `Flush`, so a host needs no version check to stay correct against it.
-pub const PROTOCOL_VERSION: u32 = 8;
+/// v9 added raw binary streaming file transfer (`WriteFileStream` and
+/// `ReadFileStream`), eliminating per-chunk base64/JSON encoding and
+/// per-chunk vsock round-trips.
+pub const PROTOCOL_VERSION: u32 = 9;
+/// Minimum protocol version supporting [`AgentRequest::WriteFileStream`] and
+/// [`AgentRequest::ReadFileStream`].
+pub const MIN_PROTOCOL_VERSION_FOR_FILE_STREAM: u32 = 9;
+/// Maximum payload bytes per raw binary chunk in file streaming (256 KiB).
+pub const FILE_STREAM_CHUNK_BYTES: usize = 256 * 1024;
 pub const MIN_PROTOCOL_VERSION_FOR_EXEC_STDIN: u32 = 8;
 pub const EXEC_STDIN_CHUNK_BYTES: usize = 16 * 1024;
 /// Per-stream limit for buffered command output.
@@ -850,6 +962,61 @@ mod tests {
     }
 
     #[test]
+    fn file_stream_messages_round_trip() {
+        let write_req = AgentRequest::WriteFileStream(WriteFileStreamRequest {
+            path: "/tmp/blob.bin".into(),
+            mode: Some(0o640),
+        });
+        let encoded = encode_message(&write_req).unwrap();
+        let (decoded, _): (AgentRequest, usize) = decode_message(&encoded).unwrap().unwrap();
+        match decoded {
+            AgentRequest::WriteFileStream(r) => {
+                assert_eq!(r.path, "/tmp/blob.bin");
+                assert_eq!(r.mode, Some(0o640));
+            }
+            other => panic!("expected WriteFileStream, got {other:?}"),
+        }
+
+        let read_req = AgentRequest::ReadFileStream(ReadFileStreamRequest {
+            path: "/tmp/blob.bin".into(),
+            offset: 1024,
+        });
+        let encoded = encode_message(&read_req).unwrap();
+        let (decoded, _): (AgentRequest, usize) = decode_message(&encoded).unwrap().unwrap();
+        match decoded {
+            AgentRequest::ReadFileStream(r) => {
+                assert_eq!(r.path, "/tmp/blob.bin");
+                assert_eq!(r.offset, 1024);
+            }
+            other => panic!("expected ReadFileStream, got {other:?}"),
+        }
+
+        for resp in [
+            AgentResponse::WriteFileStreamReady,
+            AgentResponse::ReadFileStreamMeta(ReadFileStreamMeta {
+                total_size: 8192,
+                modified_nanos: Some(123_456),
+            }),
+            AgentResponse::ReadFileStreamDone { bytes_sent: 8192 },
+        ] {
+            let encoded = encode_message(&resp).unwrap();
+            let (decoded, _): (AgentResponse, usize) = decode_message(&encoded).unwrap().unwrap();
+            match (resp, decoded) {
+                (AgentResponse::WriteFileStreamReady, AgentResponse::WriteFileStreamReady) => {}
+                (AgentResponse::ReadFileStreamMeta(a), AgentResponse::ReadFileStreamMeta(b)) => {
+                    assert_eq!(a.total_size, b.total_size);
+                    assert_eq!(a.modified_nanos, b.modified_nanos);
+                }
+                (
+                    AgentResponse::ReadFileStreamDone { bytes_sent: a },
+                    AgentResponse::ReadFileStreamDone { bytes_sent: b },
+                ) => assert_eq!(a, b),
+                _ => panic!("mismatched response round trip"),
+            }
+        }
+    }
+
+    #[test]
     fn guest_info_round_trip() {
         let req = AgentRequest::GuestInfo;
         let bytes = serde_json::to_vec(&req).unwrap();
@@ -884,7 +1051,9 @@ mod tests {
             }
             other => panic!("expected GuestInfo, got {other:?}"),
         }
-        assert_eq!(PROTOCOL_VERSION, 8);
+        assert_eq!(PROTOCOL_VERSION, 9);
+        assert_eq!(MIN_PROTOCOL_VERSION_FOR_FILE_STREAM, 9);
+        assert_eq!(FILE_STREAM_CHUNK_BYTES, 262_144);
         assert_eq!(MIN_PROTOCOL_VERSION_FOR_EXEC_STDIN, 8);
         assert_eq!(MIN_PROTOCOL_VERSION_FOR_EXEC_STREAM, 4);
     }
@@ -1213,6 +1382,50 @@ mod tests {
             }
         ));
         assert_eq!(GuestPowerAction::default(), GuestPowerAction::Flush);
+    }
+
+    #[test]
+    fn guest_exit_action_round_trips_through_the_kernel_cmdline() {
+        for action in [GuestPowerAction::Reboot, GuestPowerAction::PowerOff] {
+            let arg = action.exit_cmdline_arg().unwrap();
+            let cmdline = format!("console=ttyS0 reboot=k panic=1 {arg} root=/dev/vda rw");
+            assert_eq!(GuestPowerAction::from_exit_cmdline(&cmdline), action);
+        }
+        assert_eq!(
+            GuestPowerAction::PowerOff.exit_cmdline_arg().as_deref(),
+            Some("husker.exit=poweroff")
+        );
+        assert_eq!(GuestPowerAction::Flush.exit_cmdline_arg(), None);
+    }
+
+    #[test]
+    fn guest_exit_action_defaults_to_reboot() {
+        for cmdline in [
+            "",
+            "console=ttyS0 reboot=k panic=1",
+            "husker.exit=halt",
+            "husker.exit=",
+            "xhusker.exit=poweroff",
+        ] {
+            assert_eq!(
+                GuestPowerAction::from_exit_cmdline(cmdline),
+                GuestPowerAction::Reboot,
+                "{cmdline:?}"
+            );
+            assert_eq!(
+                GuestPowerAction::named_in_exit_cmdline(cmdline),
+                None,
+                "{cmdline:?} names no action"
+            );
+        }
+        assert_eq!(
+            GuestPowerAction::named_in_exit_cmdline("console=ttyS0 husker.exit=reboot"),
+            Some(GuestPowerAction::Reboot)
+        );
+        assert_eq!(
+            GuestPowerAction::from_exit_cmdline("husker.exit=reboot husker.exit=poweroff"),
+            GuestPowerAction::PowerOff
+        );
     }
 
     #[test]

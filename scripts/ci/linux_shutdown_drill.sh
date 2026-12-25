@@ -98,6 +98,16 @@ reset_owned_network() {
   ip link delete "${BRIDGE}" 2>/dev/null || true
 }
 
+# Whether VM_PID is alive and its command line names VM_ID. The command line is
+# read whole before it is matched: a `| grep -q` can end its writer with SIGPIPE,
+# and under pipefail that reads as "no match".
+vmm_names_vm() {
+  local cmdline
+  [[ -n "${VM_ID}" ]] || return 1
+  cmdline="$(tr '\0' ' ' 2>/dev/null <"/proc/${VM_PID}/cmdline")" || return 1
+  [[ "${cmdline}" == *"${VM_ID}"* ]]
+}
+
 cleanup() {
   if [[ -n "${DAEMON_PID}" ]] && kill -0 "${DAEMON_PID}" 2>/dev/null; then
     kill -TERM "${DAEMON_PID}" 2>/dev/null || true
@@ -110,8 +120,7 @@ cleanup() {
   # A daemon crash could orphan its Firecracker child. Kill only the exact PID
   # whose command line still names this drill's captured VM UUID; never sweep
   # unrelated VMMs on a shared host.
-  if [[ -n "${VM_PID}" && -n "${VM_ID}" && -r "/proc/${VM_PID}/cmdline" ]] \
-    && tr '\0' ' ' <"/proc/${VM_PID}/cmdline" | grep -Fq "${VM_ID}"; then
+  if [[ -n "${VM_PID}" ]] && vmm_names_vm; then
     kill -KILL "${VM_PID}" 2>/dev/null || true
   fi
   reset_owned_network
@@ -134,12 +143,12 @@ assert_network_absent() {
 }
 
 assert_vmm_absent() {
-  if [[ -n "${VM_PID}" && -r "/proc/${VM_PID}/cmdline" ]] \
-    && tr '\0' ' ' <"/proc/${VM_PID}/cmdline" | grep -Fq "${VM_ID}"; then
+  if [[ -n "${VM_PID}" ]] && vmm_names_vm; then
     fail "Firecracker process ${VM_PID} for ${VM_ID} survived daemon shutdown"
   fi
-  if [[ -n "${VM_ID}" ]] \
-    && pgrep -af '[f]irecracker' | grep -Fq "${VM_ID}"; then
+  local vmms
+  vmms="$(pgrep -af '[f]irecracker' || true)"
+  if [[ -n "${VM_ID}" && "${vmms}" == *"${VM_ID}"* ]]; then
     fail "a Firecracker process for ${VM_ID} survived daemon shutdown"
   fi
 }
@@ -320,7 +329,7 @@ VM_TAP="husker${vm_cid}"
   || fail "created VM was not running"
 [[ "${VM_PID}" =~ ^[0-9]+$ && -r "/proc/${VM_PID}/cmdline" ]] \
   || fail "created VM did not expose a live VMM pid"
-tr '\0' ' ' <"/proc/${VM_PID}/cmdline" | grep -Fq "${VM_ID}" \
+vmm_names_vm \
   || fail "recorded VMM pid did not belong to ${VM_ID}"
 ip link show "${VM_TAP}" >/dev/null 2>&1 \
   || fail "expected live VM TAP ${VM_TAP}"
@@ -339,7 +348,7 @@ assert_log_order "${LIVE_LOG}" \
   "shutting down, draining VMs" \
   "draining VM" \
   "drained VMs on shutdown" \
-  "released VM host resources during shutdown" \
+  "released the host resources of stopped VMs" \
   "removing nftables table" \
   "deleting bridge"
 

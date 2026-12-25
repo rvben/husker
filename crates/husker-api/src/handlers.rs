@@ -1288,16 +1288,17 @@ pub(crate) async fn create_vm<B: VmmBackend + 'static>(
     // pending forever because the request vanished between the two steps.
     let name = vm.name.clone();
     let worker = Arc::clone(&core);
-    let record = husker_core::run_to_completion("creation", &name, async move {
-        let record = match expires_after_secs {
-            Some(seconds) => worker.create_ephemeral_vm(vm, seconds, owner).await?,
-            None => worker.create_vm(vm).await?,
-        };
-        worker.spawn_userdata(&record).await;
-        Ok(record)
-    })
-    .await
-    .map_err(crate::image_store::map_vm_create_error)?;
+    let record = core
+        .run_to_completion("creation", &name, async move {
+            let record = match expires_after_secs {
+                Some(seconds) => worker.create_ephemeral_vm(vm, seconds, owner).await?,
+                None => worker.create_vm(vm).await?,
+            };
+            worker.spawn_userdata(&record).await;
+            Ok(record)
+        })
+        .await
+        .map_err(crate::image_store::map_vm_create_error)?;
 
     let expiration = core.get_vm_expiration(record.id).map_err(|e| {
         crate::image_store::VmCreateError::from_response(map_error(e).into_response())
@@ -1306,6 +1307,23 @@ pub(crate) async fn create_vm<B: VmmBackend + 'static>(
         StatusCode::CREATED,
         Json(record_to_response(record, expiration)),
     ))
+}
+
+#[utoipa::path(
+    get, path = "/v1/vms/{name}/egress", tag = "vms",
+    params(("name" = String, Path, description = "VM name")),
+    responses(
+        (status = 200, description = "Verified filtered network and host packet counters", body = husker_core::EgressReport),
+        (status = 404, description = "VM not found", body = ErrorResponse),
+        (status = 409, description = "VM has no active filtered network", body = ErrorResponse),
+        (status = 500, description = "Live policy verification unavailable", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn get_egress<B: VmmBackend + 'static>(
+    State(core): State<SharedCore<B>>,
+    Path(name): Path<String>,
+) -> Result<Json<husker_core::EgressReport>, (StatusCode, Json<ErrorResponse>)> {
+    core.egress_report(&name).await.map(Json).map_err(map_error)
 }
 
 #[utoipa::path(
@@ -2183,6 +2201,302 @@ pub(crate) async fn write_file_handler<B: VmmBackend + 'static>(
         audit = "write_file_result",
         vm = %name,
         path = %req.path,
+        bytes_written
+    );
+    Ok(Json(WriteFileResponse { bytes_written }))
+}
+
+#[derive(Debug, serde::Deserialize, utoipa::IntoParams)]
+pub(crate) struct ReadFileStreamQuery {
+    pub(crate) path: String,
+    #[serde(default)]
+    pub(crate) offset: u64,
+    #[serde(default)]
+    pub(crate) connect_timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, serde::Deserialize, utoipa::IntoParams)]
+pub(crate) struct WriteFileStreamQuery {
+    pub(crate) path: String,
+    #[serde(default)]
+    pub(crate) mode: Option<u32>,
+    #[serde(default)]
+    pub(crate) connect_timeout_secs: Option<u64>,
+}
+
+/// Turn a guest file stream into a response body, and tell `ended` how it went:
+/// the number of bytes, or why it stopped short.
+///
+/// The guest is read by a task of its own. Nothing polls a body whose client has
+/// stopped taking data, and the guest connection, which keeps the VM from being
+/// suspended as idle, must not wait for such a client forever.
+pub(crate) fn file_stream_body<S>(
+    mut reader: husker_core::agent_client::AgentFileReader<S>,
+    ended: impl FnOnce(Result<u64, String>) + Send + 'static,
+) -> impl futures_util::Stream<Item = std::io::Result<axum::body::Bytes>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    // `None` marks a complete file: a channel that closes without it does not.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Option<axum::body::Bytes>>(2);
+    tokio::spawn(async move {
+        let limit = husker_agent_proto::default_read_timeout();
+        let mut size_bytes = 0u64;
+        let outcome = loop {
+            let chunk = match reader.next_chunk().await {
+                Ok(chunk) => chunk,
+                Err(e) => break Err(e.to_string()),
+            };
+            let last = chunk.is_none();
+            size_bytes += chunk.as_ref().map_or(0, |chunk| chunk.len() as u64);
+            match tokio::time::timeout(limit, tx.send(chunk.map(Into::into))).await {
+                Ok(Ok(())) if last => break Ok(size_bytes),
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => break Err("the client disconnected".into()),
+                Err(_) => {
+                    break Err(format!("the client took no data for {}s", limit.as_secs()));
+                }
+            }
+        };
+        ended(outcome);
+    });
+    async_stream::stream! {
+        loop {
+            match rx.recv().await {
+                Some(Some(chunk)) => yield Ok(chunk),
+                Some(None) => break,
+                None => {
+                    yield Err(std::io::Error::other("guest file stream ended early"));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/vms/{name}/files/stream",
+    tag = "files",
+    params(
+        ("name" = String, Path, description = "VM name"),
+        ReadFileStreamQuery
+    ),
+    responses(
+        (
+            status = 200,
+            description = "File contents from the offset on. A body that ends early is incomplete",
+            body = Vec<u8>,
+            content_type = "application/octet-stream",
+            headers(
+                ("x-husker-total-size" = u64, description = "Size of the whole file"),
+                ("x-husker-modified-nanos" = Option<u64>, description = "Modification time in nanoseconds since the epoch, if known")
+            )
+        ),
+        (status = 403, description = "Path denied by daemon policy", body = ErrorResponse),
+        (status = 404, description = "VM not found", body = ErrorResponse),
+        (status = 413, description = "Reads disabled by daemon policy", body = ErrorResponse),
+        (status = 501, description = "Guest agent predates protocol v9 binary streaming", body = ErrorResponse),
+        (status = 503, description = "Agent not ready", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn read_file_stream_handler<B: VmmBackend + 'static>(
+    State(core): State<SharedCore<B>>,
+    State(policy): State<Arc<ApiPolicy>>,
+    Path(name): Path<String>,
+    Query(query): Query<ReadFileStreamQuery>,
+) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
+    if !is_allowed_guest_path(&query.path, &policy.allowed_read_paths) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            error_response_with_hint(
+                "policy_read_path_denied",
+                format!("guest path '{}' is not allowed for read", query.path),
+                "set allowed_read_paths in daemon config",
+            ),
+        ));
+    }
+    if policy.max_file_read_bytes == 0 {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            error_response_with_hint(
+                "read_file_too_large",
+                "daemon max_file_read_bytes policy is 0",
+                "raise max_file_read_bytes policy",
+            ),
+        ));
+    }
+    info!(audit = "read_file_stream_request", vm = %name, path = %query.path);
+    let mut conn = agent_connection(&core, &name, query.connect_timeout_secs).await?;
+    let guest_version = conn
+        .protocol_version()
+        .await
+        .map_err(|e| map_error(e.into()))?;
+    let required = husker_agent_proto::MIN_PROTOCOL_VERSION_FOR_FILE_STREAM;
+    if guest_version < required {
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            error_response_with_hint(
+                "file_stream_unsupported",
+                format!(
+                    "guest agent reports protocol v{guest_version}; binary file streaming requires v{required}"
+                ),
+                "fall back to POST /v1/vms/{name}/files/read or refresh the guest image",
+            ),
+        ));
+    }
+
+    let reader = conn
+        .read_file_stream_start(&query.path, query.offset)
+        .await
+        .map_err(|e| map_error(e.into()))?;
+
+    let total_size = reader.total_size();
+    let modified_nanos = reader.modified_nanos();
+
+    let stream = file_stream_body(reader, move |outcome| match outcome {
+        Ok(size_bytes) => {
+            metrics().file_reads_total.fetch_add(1, Ordering::Relaxed);
+            info!(
+                audit = "read_file_stream_result",
+                vm = %name,
+                path = %query.path,
+                size_bytes
+            );
+        }
+        // The status line is long gone: all the client sees is an aborted body,
+        // so the reason is recorded here.
+        Err(reason) => {
+            warn!(vm = %name, path = %query.path, error = %reason, "guest file stream failed");
+        }
+    });
+
+    let mut builder = axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/octet-stream")
+        .header("x-husker-total-size", total_size.to_string());
+    if let Some(nanos) = modified_nanos {
+        builder = builder.header("x-husker-modified-nanos", nanos.to_string());
+    }
+    Ok(builder
+        .body(axum::body::Body::from_stream(stream))
+        .expect("static response builder"))
+}
+
+#[utoipa::path(
+    put,
+    path = "/v1/vms/{name}/files/stream",
+    tag = "files",
+    params(
+        ("name" = String, Path, description = "VM name"),
+        WriteFileStreamQuery
+    ),
+    request_body(
+        content = Vec<u8>,
+        content_type = "application/octet-stream",
+        description = "Contents to write"
+    ),
+    responses(
+        (status = 200, description = "File streamed to guest", body = WriteFileResponse),
+        (status = 403, description = "Path denied by daemon policy", body = ErrorResponse),
+        (status = 404, description = "VM not found", body = ErrorResponse),
+        (status = 413, description = "Write disallowed by daemon policy", body = ErrorResponse),
+        (status = 501, description = "Guest agent predates protocol v9 binary streaming", body = ErrorResponse),
+        (status = 503, description = "Agent not ready", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn write_file_stream_handler<B: VmmBackend + 'static>(
+    State(core): State<SharedCore<B>>,
+    State(policy): State<Arc<ApiPolicy>>,
+    Path(name): Path<String>,
+    Query(query): Query<WriteFileStreamQuery>,
+    body: axum::body::Body,
+) -> Result<Json<WriteFileResponse>, (StatusCode, Json<ErrorResponse>)> {
+    if !is_allowed_guest_path(&query.path, &policy.allowed_write_paths) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            error_response_with_hint(
+                "policy_write_path_denied",
+                format!("guest path '{}' is not allowed for write", query.path),
+                "set allowed_write_paths in daemon config",
+            ),
+        ));
+    }
+    if policy.max_file_write_bytes == 0 {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            error_response_with_hint(
+                "write_file_too_large",
+                "daemon max_file_write_bytes policy is 0",
+                "raise api_max_file_write_bytes in daemon config",
+            ),
+        ));
+    }
+    info!(
+        audit = "write_file_stream_request",
+        vm = %name,
+        path = %query.path,
+        mode = query.mode
+    );
+    let mut conn = agent_connection(&core, &name, query.connect_timeout_secs).await?;
+    let guest_version = conn
+        .protocol_version()
+        .await
+        .map_err(|e| map_error(e.into()))?;
+    let required = husker_agent_proto::MIN_PROTOCOL_VERSION_FOR_FILE_STREAM;
+    if guest_version < required {
+        return Err((
+            StatusCode::NOT_IMPLEMENTED,
+            error_response_with_hint(
+                "file_stream_unsupported",
+                format!(
+                    "guest agent reports protocol v{guest_version}; binary file streaming requires v{required}"
+                ),
+                "fall back to POST /v1/vms/{name}/files/write or refresh the guest image",
+            ),
+        ));
+    }
+
+    let mut writer = conn
+        .write_file_stream_start(&query.path, query.mode)
+        .await
+        .map_err(|e| map_error(e.into()))?;
+
+    use futures_util::StreamExt as _;
+    let mut stream = body.into_data_stream();
+    let stall_limit = husker_agent_proto::default_read_timeout();
+    while let Some(chunk) = tokio::time::timeout(stall_limit, stream.next())
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                error_response(
+                    "upload_stalled",
+                    format!("no data arrived for {}s", stall_limit.as_secs()),
+                ),
+            )
+        })?
+    {
+        let chunk = chunk.map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                error_response("invalid_body", format!("failed to read request body: {e}")),
+            )
+        })?;
+        if !chunk.is_empty() {
+            writer
+                .write_chunk(&chunk)
+                .await
+                .map_err(|e| map_error(e.into()))?;
+        }
+    }
+
+    let bytes_written = writer.finish().await.map_err(|e| map_error(e.into()))?;
+    metrics().file_writes_total.fetch_add(1, Ordering::Relaxed);
+    info!(
+        audit = "write_file_stream_result",
+        vm = %name,
+        path = %query.path,
         bytes_written
     );
     Ok(Json(WriteFileResponse { bytes_written }))

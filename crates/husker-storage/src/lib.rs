@@ -436,6 +436,55 @@ pub async fn clone_rootfs(source: &Path, dest: &Path) -> Result<(), StorageError
     driver.clone_rootfs(source, dest).await
 }
 
+/// Clone `source` to the new file `dest`. Returns `None` when the reflink
+/// (copy-on-write) clone succeeded and `Some(bytes)` when it fell back to a
+/// full byte copy because the filesystem lacks reflink support (e.g. ext4).
+///
+/// A failed copy can leave a partial `dest` that a later operation would
+/// mistake for a valid rootfs, so it is removed here: the blocking copy keeps
+/// running when the async caller is dropped, and nobody else would clean up. A
+/// file that was there before is not ours to touch (`export_image` clones to
+/// paths the user chose), whatever makes the clone fail.
+fn clone_file(source: &Path, dest: &Path) -> std::io::Result<Option<u64>> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    // Checked before anything opens the source: a device such as `/dev/zero` has
+    // no end to copy to, opening a FIFO waits for a writer, and a reflink of a
+    // directory copies the whole tree on macOS.
+    let metadata = std::fs::metadata(source)?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", source.display()),
+        ));
+    }
+
+    // Both ways create `dest` exclusively, so two clones to one path cannot
+    // write to, or clean up, each other's file.
+    match reflink_copy::reflink(source, dest) {
+        Ok(()) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Err(error),
+        Err(_) => {}
+    }
+    let mut from = std::fs::File::open(source)?;
+    let permissions = metadata.permissions();
+    // Created with the source's mode, so a private image is never readable to
+    // others while it is being copied.
+    let mut to = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(permissions.mode())
+        .open(dest)?;
+    std::io::copy(&mut from, &mut to)
+        .and_then(|bytes| {
+            to.set_permissions(permissions)?;
+            Ok(Some(bytes))
+        })
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(dest);
+        })
+}
+
 async fn clone_rootfs_impl(source: &Path, dest: &Path) -> Result<(), StorageError> {
     if !source.exists() {
         return Err(StorageError::RootfsNotFound(source.to_owned()));
@@ -447,32 +496,9 @@ async fn clone_rootfs_impl(source: &Path, dest: &Path) -> Result<(), StorageErro
 
     let src = source.to_owned();
     let dst = dest.to_owned();
-    // `reflink_or_copy` returns `None` when the reflink (copy-on-write) clone
-    // succeeded and `Some(bytes)` when it had to fall back to a full byte copy
-    // because the filesystem lacks reflink support (e.g. ext4).
-    let result =
-        tokio::task::spawn_blocking(move || reflink_copy::reflink_or_copy(&src, &dst)).await;
-    let copied = match result {
-        Ok(Ok(copied)) => copied,
-        // A failed clone can leave a partial/zero-length dest behind that a
-        // later op would mistake for a valid rootfs; remove it before
-        // propagating so the crate never leaves a half-made image on disk.
-        // EXCEPT when reflink_or_copy refused to overwrite a pre-existing
-        // destination (AlreadyExists): that file is not ours and deleting it
-        // would be data loss (export_image clones to user-supplied paths).
-        Ok(Err(io_err)) => {
-            if io_err.kind() != std::io::ErrorKind::AlreadyExists {
-                let _ = tokio::fs::remove_file(dest).await;
-            }
-            return Err(StorageError::Io(io_err));
-        }
-        Err(join_err) => {
-            let _ = tokio::fs::remove_file(dest).await;
-            return Err(StorageError::CommandFailed(format!(
-                "spawn_blocking join: {join_err}"
-            )));
-        }
-    };
+    let copied = tokio::task::spawn_blocking(move || clone_file(&src, &dst))
+        .await
+        .map_err(|error| StorageError::CommandFailed(format!("spawn_blocking join: {error}")))??;
 
     if should_warn_reflink_fallback(copied, &REFLINK_FALLBACK_WARNED) {
         warn!(
@@ -1600,6 +1626,94 @@ pub fn validate_volume(path: &Path) -> Result<(), StorageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reading a process's memory from address zero fails after the
+    /// destination has been created, like a disk error halfway through.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_copy_removes_its_own_partial_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("export.ext4");
+        clone_file(Path::new("/proc/self/mem"), &dest).unwrap_err();
+        assert!(!dest.exists(), "partial copy left behind");
+    }
+
+    #[test]
+    fn only_a_regular_file_is_cloned() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let fifo = dir.path().join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        for source in [Path::new("/dev/null"), &tree, &fifo] {
+            let dest = dir.path().join("clone");
+            // On a thread of its own: opening the FIFO would never return.
+            let (send, receive) = std::sync::mpsc::channel();
+            std::thread::spawn({
+                let (source, dest) = (source.to_owned(), dest.clone());
+                move || send.send(clone_file(&source, &dest))
+            });
+            let error = receive
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("cloning {} hangs", source.display()))
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!dest.exists());
+        }
+    }
+
+    #[test]
+    fn concurrent_clones_to_one_path_leave_one_whole_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("export.ext4");
+        let images = [1u8, 2].map(|fill| {
+            let path = temp.path().join(format!("source-{fill}"));
+            std::fs::write(&path, vec![fill; 1 << 20]).unwrap();
+            path
+        });
+        for round in 0..200 {
+            let start = std::sync::Barrier::new(2);
+            let results = std::thread::scope(|threads| {
+                images
+                    .each_ref()
+                    .map(|source| {
+                        threads.spawn(|| {
+                            start.wait();
+                            clone_file(source, &dest)
+                        })
+                    })
+                    .map(|clone| clone.join().unwrap())
+            });
+            let winners: Vec<_> = (0..2).filter(|&i| results[i].is_ok()).collect();
+            assert_eq!(winners.len(), 1, "round {round}: {results:?}");
+            let expected = std::fs::read(&images[winners[0]]).unwrap();
+            assert!(std::fs::read(&dest).unwrap() == expected, "round {round}");
+            std::fs::remove_file(&dest).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_clone_leaves_a_file_that_was_already_there() {
+        let temp = tempfile::tempdir().unwrap();
+        // Unless the test runs as root, opening the source fails before the
+        // destination is looked at.
+        let source = temp.path().join("unreadable.ext4");
+        std::fs::write(&source, b"image").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let dest = temp.path().join("mine");
+        std::fs::write(&dest, b"keep me").unwrap();
+
+        clone_rootfs(&source, &dest).await.unwrap_err();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep me");
+    }
 
     #[cfg(unix)]
     #[test]

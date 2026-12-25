@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Opt-in proof of `husker desktop` against a test daemon that can fork VMs.
+
+A page in the guest browser mirrors every event it receives into its window
+title, so each input command is judged by what the application saw. Firefox cuts
+titles at about 255 characters, which bounds the text a check can use.
+Never installs or restarts a daemon; destroys only what it created.
+"""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from uuid import uuid4
+
+PAGE = r"""<!doctype html><meta charset="utf-8"><title>loading</title>
+<style>body{margin:0;height:5000px;background:#fff}
+textarea,#pad{position:absolute;left:20px;width:400px;height:100px;box-sizing:border-box}
+textarea{top:20px}#pad{top:140px;background:#9cf}</style>
+<textarea id="t"></textarea><div id="pad"></div><script>
+const s={calm:matchMedia("(prefers-reduced-motion: reduce)").matches,text:"",clicks:[],drag:null,scroll:0};let from=null;
+const show=()=>{s.left=Math.round(mozInnerScreenX);s.top=Math.round(mozInnerScreenY);
+  document.title="<<"+JSON.stringify(s)+">>"};
+const t=document.getElementById("t"),pad=document.getElementById("pad");
+t.oninput=()=>{s.text=t.value;show()};
+pad.onmousedown=e=>{from=[e.clientX,e.clientY];s.clicks.push([e.button,e.detail]);show()};
+onmouseup=e=>{if(from&&(e.clientX!=from[0]||e.clientY!=from[1]))s.drag=[...from,e.clientX,e.clientY];from=null;show()};
+oncontextmenu=e=>e.preventDefault();
+onscroll=()=>{s.scroll=Math.round(scrollY);show()};onresize=show;show();
+</script>"""
+TEXT = "it's $HOME; `id` \"q\" \\ caf\u00e9 \u20ac -- tab"
+# Accented capitals keep their case, and more distinct characters than the
+# keyboard has unused keys still arrive in order.
+WIDE = "\u00dcn\u00ef \u00c9\u017b \u65e5\u672c \U0001f600 " + "".join(map(chr, range(0x430, 0x450)))
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+class Husker:
+    def __init__(self):
+        self.binary = os.environ.get("HUSKER_DESKTOP_E2E_BIN", "target/debug/husker")
+        self.origin = os.environ["HUSKER_DESKTOP_E2E_URL"]
+        self.timings = {}
+
+    def command(self, *args):
+        return [self.binary, "--api-url", self.origin, "--output", "json", *args]
+
+    def raw(self, *args):
+        return subprocess.run(
+            self.command(*args), capture_output=True, text=True, timeout=300)
+
+    def __call__(self, *args):
+        started = time.monotonic()
+        result = self.raw(*args)
+        label = " ".join(args[:2] if args[0] in ("desktop", "pool") else args[:1])
+        self.timings.setdefault(label, []).append(round((time.monotonic() - started) * 1000))
+        require(result.returncode == 0, f"{args} failed: {result.stderr}")
+        return json.loads(result.stdout) if result.stdout.strip() else None
+
+    def refused(self, kind, *args):
+        result = self.raw(*args)
+        require(result.returncode != 0, f"{args} must fail")
+        error = json.loads(result.stderr.strip().splitlines()[-1])["error"]
+        require(error["kind"] == kind, f"{args}: expected {kind}, got {error}")
+        return error
+
+    def desktop(self, action, vm, *args):
+        return self("desktop", action, vm, *map(str, args))
+
+
+def page_state(husker, vm):
+    title = husker.desktop("status", vm)["active_window"] or ""
+    if "<<" not in title or ">>" not in title:
+        return None
+    return json.loads(title[title.index("<<") + 2:title.rindex(">>")])
+
+
+def wait_state(husker, vm, accept, what):
+    deadline = time.monotonic() + 15
+    while True:
+        state = page_state(husker, vm)
+        if state is not None and accept(state):
+            return state
+        require(time.monotonic() < deadline, f"{what}; page state: {state}")
+        time.sleep(.1)
+
+
+def check_screenshot(husker, vm, folder, name, *options):
+    path = Path(folder) / name
+    result = husker.desktop("screenshot", vm, path, *options)
+    data = path.read_bytes()
+    require(data[:8] == b"\x89PNG\r\n\x1a\n" and data[-8:-4] == b"IEND", "capture is not a whole PNG")
+    require(struct.unpack(">II", data[16:24]) == (result["width"], result["height"]), "wrong PNG size")
+    require(len(data) == result["bytes"], "wrong byte count")
+    return result, data
+
+
+def check_input(husker, vm, folder):
+    husker("cp", str(Path(folder) / "page.html"), f"{vm}:/srv/proof.html", "--mode", "0644")
+    husker.desktop("open", vm, "file:///srv/proof.html")
+    state = wait_state(husker, vm, lambda s: True, "the page did not open")
+    left, top = state["left"], state["top"]
+    pad = (left + 60, top + 180)
+
+    husker.desktop("click", vm, left + 100, top + 60)
+    settled, _ = check_screenshot(husker, vm, folder, "focused.png", "--settle", 10)
+    # A caret blinks for about 13 seconds after the last input.
+    require(settled["settled"] is True, "an idle page with a focused field must settle")
+    require(state["calm"] is True, "pages must be asked to reduce motion")
+    husker.desktop("type", vm, "--", TEXT)
+    wait_state(husker, vm, lambda s: s["text"] == TEXT, "typed text differs")
+    husker.desktop("key", vm, "ctrl+a", "BackSpace")
+    wait_state(husker, vm, lambda s: s["text"] == "", "keys did not clear the field")
+    husker.desktop("type", vm, WIDE)
+    wait_state(husker, vm, lambda s: s["text"] == WIDE, "typed non-ASCII text differs")
+    husker.desktop("key", vm, "ctrl+a", "BackSpace")
+    husker.desktop("type", vm, "one\ntwo")
+    wait_state(husker, vm, lambda s: s["text"] == "one\ntwo", "a newline was not typed")
+
+    husker.desktop("click", vm, *pad)
+    husker.desktop("click", vm, *pad, "--button", "right")
+    time.sleep(.6)
+    husker.desktop("click", vm, *pad, "--count", 2)
+    wait_state(husker, vm, lambda s: s["clicks"] == [[0, 1], [2, 1], [0, 1], [0, 2]], "wrong clicks")
+    husker.desktop("drag", vm, *pad, pad[0] + 200, pad[1] + 30)
+    wait_state(husker, vm, lambda s: s["drag"] == [60, 180, 260, 210], "wrong drag")
+    husker.desktop("scroll", vm, *pad, "down", "--amount", 5)
+    wait_state(husker, vm, lambda s: s["scroll"] > 100, "did not scroll down")
+    husker.desktop("scroll", vm, *pad, "up", "--amount", 50)
+    wait_state(husker, vm, lambda s: s["scroll"] == 0, "did not scroll back")
+
+    husker.desktop("move", vm, 0, 0)
+    status = husker.desktop("status", vm)
+    require((status["pointer_x"], status["pointer_y"]) == (0, 0), "pointer did not move")
+    husker.refused("invalid_usage", "desktop", "click", vm, str(status["width"]), "0")
+    husker.refused("invalid_usage", "desktop", "key", vm, "NoSuchKey")
+    husker.refused("invalid_usage", "desktop", "key", vm, "Greek_alpha")
+    husker.refused("invalid_usage", "desktop", "open", vm, "--", "--profile")
+    husker.refused("conflict", "desktop", "start", vm, "--size", "800x600")
+    husker.desktop("start", vm)
+    return left, top
+
+
+def check_order(husker, vm, left, top):
+    # A fresh page has no earlier events to report, which leaves room for text.
+    husker.desktop("open", vm, "file:///srv/proof.html")
+    wait_state(husker, vm, lambda s: s["clicks"] == [], "the page did not open again")
+    text = "0123456789" * 12
+    husker.desktop("click", vm, left + 100, top + 60)
+    typing = subprocess.Popen(husker.command("desktop", "type", vm, text), stdout=subprocess.DEVNULL)
+    time.sleep(.7)
+    require(typing.poll() is None, "typing ended before the click could interfere")
+    husker.desktop("click", vm, left + 60, top + 180)
+    require(typing.wait(60) == 0, "typing failed")
+    wait_state(husker, vm, lambda s: s["text"] == text, "a click interrupted the text")
+
+
+def check_secret(husker, vm, left, top):
+    name = "desktop-proof-" + uuid4().hex[:8]
+    value = uuid4().hex
+    husker("secret", "create", name, "--value", value)
+    try:
+        husker.desktop("click", vm, left + 100, top + 60)
+        husker.desktop("key", vm, "ctrl+a", "BackSpace")
+        husker.desktop("type", vm, "--secret", name)
+        wait_state(husker, vm, lambda s: s["text"] == value, "the secret was not typed")
+        husker.desktop("key", vm, "ctrl+a", "BackSpace")
+    finally:
+        husker("secret", "delete", name, "--yes")
+
+
+def check_forks(husker, source, created, left, top):
+    husker("suspend", source)
+    children = [f"{source}-{index}" for index in range(2)]
+    for child in children:
+        created.append(child)
+        husker("fork", source, child)
+        husker.desktop("click", child, left + 100, top + 60)
+        husker.desktop("key", child, "ctrl+a", "BackSpace")
+        husker.desktop("type", child, child)
+    for child in children:
+        wait_state(husker, child, lambda s: s["text"] == child, "forked desktops are not independent")
+
+
+def check_restart(husker, vm):
+    # SIGKILL leaves the display's lock file behind, as a power loss does.
+    husker("exec", vm, "--", "pkill", "-9", "-u", "desktop")
+    require(husker.desktop("status", vm)["running"] is False, "a killed desktop must not report running")
+    error = husker.refused("error", "desktop", "click", vm, "1", "1")
+    require("desktop start" in error["hint"], "the error must name the remedy")
+    husker.desktop("start", vm)
+    require(husker.desktop("status", vm)["running"] is True, "the desktop did not restart")
+
+
+def main():
+    if os.environ.get("HUSKER_RUN_DESKTOP_E2E") != "1":
+        print("SKIPPED: set HUSKER_RUN_DESKTOP_E2E=1, HUSKER_DESKTOP_E2E_URL and HUSKER_DESKTOP_E2E_IMAGE")
+        return
+    husker = Husker()
+    image = os.environ["HUSKER_DESKTOP_E2E_IMAGE"]
+    source = "desktop-proof-" + uuid4().hex[:8]
+    created = [source]
+    pool = None
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "page.html").write_text(PAGE, encoding="utf-8")
+            husker("desktop", "new", source, "--image", image, "--memory", "1536")
+            left, top = check_input(husker, source, folder)
+            check_order(husker, source, left, top)
+            check_secret(husker, source, left, top)
+            check_forks(husker, source, created, left, top)
+            check_restart(husker, created[1])
+            for name in reversed(created):
+                husker("destroy", name, "--yes")
+            created.clear()
+
+            pool = source + "-pool"
+            husker("pool", "create", pool, image, "--memory", "1536", "--ready-timeout", "60",
+                   "--ready-command", "husker-desktop", "start")
+            created.append(source + "-checkout")
+            husker("pool", "checkout", pool, "--name", created[0])
+            require(husker.desktop("status", created[0])["running"] is True, "a checkout must be warm")
+            check_screenshot(husker, created[0], folder, "checkout.png")
+    finally:
+        leftovers = []
+        for name in reversed(created):
+            result = husker.raw("destroy", name, "--yes")
+            if result.returncode != 0:
+                print(f"cleanup of {name}: {result.stderr}", file=sys.stderr)
+                leftovers.append(name)
+        if pool:
+            result = husker.raw("pool", "delete", pool, "--yes")
+            if result.returncode != 0:
+                print(f"cleanup of {pool}: {result.stderr}", file=sys.stderr)
+                leftovers.append(pool)
+    require(not leftovers, f"not removed: {leftovers}")
+    print(json.dumps({"status": "ok", "milliseconds": husker.timings}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

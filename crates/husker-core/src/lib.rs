@@ -19,6 +19,7 @@ mod port_proxy;
 mod agent_ops;
 mod diagnostics;
 mod egress;
+pub use egress::{EgressReport, ResolvedEgressRule};
 mod fork;
 mod guest_shutdown;
 mod host_resources;
@@ -69,7 +70,7 @@ pub struct VmPage {
 pub use agent_client::{
     AgentConnection, AgentError, ExecResult, ExecStreamEvent, ShellEvent, read_exec_event,
 };
-pub use diagnostics::{DRAIN_STOP_TIMEOUT, DrainReport};
+pub use diagnostics::{DRAIN_STOP_TIMEOUT, DrainReport, LATE_START_GRACE};
 pub use guest_shutdown::{GUEST_EXIT_TIMEOUT, GUEST_FLUSH_TIMEOUT, GUEST_SHUTDOWN_CONNECT_TIMEOUT};
 pub use image_store::{
     BootFile, BootManifest, ImageEnsureOutcome, ImageErrorBody, ImageErrorCode, ImageFailure,
@@ -608,6 +609,15 @@ pub struct RevealedSecret {
 /// Maximum length of a user-supplied resource name (VM, snapshot, image, …).
 const MAX_RESOURCE_NAME_LEN: usize = 64;
 
+/// Name of the file that holds the data of the record `id`.
+///
+/// The id gives every record a file of its own, even when a name is used again:
+/// a file that a crash left behind never blocks its name, and a path read from
+/// a record that has since been deleted never leads to its successor's data.
+fn record_file_name(name: &str, id: Uuid, extension: &str) -> String {
+    format!("{name}-{id}.{extension}")
+}
+
 /// Validate a user-supplied resource name before it is used in any host
 /// filesystem path or persisted identifier.
 ///
@@ -737,9 +747,12 @@ pub(crate) fn check_guest_ip(
 /// Map an OCI/Docker reference to a deterministic catalog image name, so repeat
 /// `run`/`job` of the same reference reuse the cached import. Characters not
 /// allowed in a resource name become `-` (e.g. `python:3.12-alpine` ->
-/// `python-3.12-alpine`, `ghcr.io/o/r:v1` -> `ghcr.io-o-r-v1`).
+/// `python-3.12-alpine`, `ghcr.io/o/r:v1` -> `ghcr.io-o-r-v1`). A reference too
+/// long for a resource name, such as one pinned by digest, keeps its start and
+/// ends in a hash of the whole reference.
 fn oci_ref_to_catalog_name(reference: &str) -> String {
-    reference
+    const HASH_LEN: usize = 16;
+    let mut name: String = reference
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
@@ -748,7 +761,15 @@ fn oci_ref_to_catalog_name(reference: &str) -> String {
                 '-'
             }
         })
-        .collect()
+        .collect();
+    if name.len() > MAX_RESOURCE_NAME_LEN {
+        use sha2::{Digest, Sha256};
+        let hash = hex::encode(Sha256::digest(reference.as_bytes()));
+        name.truncate(MAX_RESOURCE_NAME_LEN - HASH_LEN - 1);
+        name.push('-');
+        name.push_str(&hash[..HASH_LEN]);
+    }
+    name
 }
 
 /// Whether a `run`/`job` rootfs argument is path-shaped (so a typo'd path is
@@ -852,6 +873,9 @@ fn validate_host_path(kind: &str, path: &Path) -> Result<(), CoreError> {
 /// - A 2-part spec whose second part is exactly `ro` is treated as `host + read-only`
 ///   with the default guest path. A caller who wants both a custom guest path and
 ///   read-only access must supply all three parts: `host:guest:ro`.
+/// - The guest path, given or default, has no whitespace or control characters:
+///   it travels on the kernel command line, where whatever follows a space
+///   would become an argument of its own.
 /// - `tag` is derived as `format!("fs{index}")`.
 pub fn parse_mount_spec(spec: &str, index: usize) -> Result<husker_vmm::HostShare, String> {
     let parts: Vec<&str> = spec.splitn(3, ':').collect();
@@ -877,7 +901,7 @@ pub fn parse_mount_spec(spec: &str, index: usize) -> Result<husker_vmm::HostShar
             .unwrap_or("share");
         format!("/mnt/{basename}")
     };
-    match parts.as_slice() {
+    let share = match parts.as_slice() {
         [_host] => Ok(husker_vmm::HostShare {
             host: host_str.into(),
             guest: default_guest(),
@@ -928,7 +952,18 @@ pub fn parse_mount_spec(spec: &str, index: usize) -> Result<husker_vmm::HostShar
             })
         }
         _ => Err(format!("mount spec '{spec}': invalid format")),
+    }?;
+    if share
+        .guest
+        .contains(|c: char| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "mount spec {spec:?}: guest mount point {:?} must not contain whitespace \
+             or control characters; name another one as host:guest",
+            share.guest
+        ));
     }
+    Ok(share)
 }
 
 /// Tracks resources allocated during VM creation for rollback on failure.
@@ -1208,7 +1243,16 @@ pub struct HuskerCore<B: VmmBackend> {
     /// take over once they are stuck.
     long_ops: Arc<long_ops::LongOps>,
     /// Admission and completion tracking for saves, closed at shutdown.
-    suspend_gate: Arc<long_ops::SuspendGate>,
+    suspend_gate: Arc<long_ops::WorkGate>,
+    /// Work started by [`Self::run_to_completion`]. Closed at shutdown, which
+    /// keeps a service from adding instances the VM drain would miss.
+    operations: Arc<long_ops::WorkGate>,
+    /// Set once the shutdown drain stops guests: none may start any more.
+    draining: std::sync::atomic::AtomicBool,
+    /// Held while a durable owner of a guest address is removed and the
+    /// address is freed (see [`Self::retire_address_owner`]).
+    #[cfg(feature = "linux-net")]
+    address_retirement: parking_lot::Mutex<()>,
     /// VMs whose stuck operation was taken over but whose machine the
     /// hypervisor still holds, with the operation it holds them in. In
     /// memory only: a daemon restart ends the machine, and startup
@@ -1220,11 +1264,12 @@ pub struct HuskerCore<B: VmmBackend> {
     /// Per-VM resume listeners bound while a VM with `auto_resume` and active
     /// port forwards is suspended: a userspace `PortProxy<ResumeDialer<..>>`
     /// keeps the forwarded host ports accepting connections (which resume the
-    /// VM) after the DNAT rules are torn down. Type-erased because the
+    /// VM) after the DNAT rules are torn down. A forward added while the VM is
+    /// suspended brings its own proxy, hence the list. Type-erased because the
     /// `ResumeDialer`'s closure type is anonymous and cannot be named here.
     #[cfg(feature = "linux-net")]
     resume_listeners: parking_lot::Mutex<
-        std::collections::HashMap<Uuid, Box<dyn crate::port_proxy::ResumeListenerHandle>>,
+        std::collections::HashMap<Uuid, Vec<Box<dyn crate::port_proxy::ResumeListenerHandle>>>,
     >,
 }
 
@@ -1312,30 +1357,68 @@ fn apply_boot_init(base: &str, boot_init: Option<&str>) -> String {
     }
 }
 
-/// Run `work` on its own task so it finishes even when the caller stops
-/// waiting for it.
-///
-/// Resource-allocating operations (create, fork) go through this. An HTTP
-/// client that disconnects mid-request drops the handler future, and
-/// abandoning the work between two allocation steps would leave host
-/// resources behind with nothing left to roll them back. A caller that keeps
-/// waiting observes the result as usual; one that stops only stops observing,
-/// and the daemon log carries the outcome.
-pub async fn run_to_completion<T, F>(
-    operation: &'static str,
-    name: &str,
-    work: F,
-) -> Result<T, CoreError>
-where
-    F: Future<Output = Result<T, CoreError>> + Send + 'static,
-    T: Send + 'static,
-{
-    match tokio::spawn(work).await {
-        Ok(result) => result,
-        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        Err(error) => Err(CoreError::Io(format!(
-            "{operation} of VM '{name}' was interrupted: {error}"
-        ))),
+/// Append the `husker.exit=` argument naming the power action that makes
+/// `backend`'s VM process exit. A guest that ends its own boot (an agent
+/// started as PID 1 without `husker.init=1`, or a supervisor whose init
+/// failed) has no `Shutdown` request to carry that action, and the wrong one
+/// restarts a QEMU or Apple VZ guest in place, or leaves a Firecracker one
+/// halted.
+fn append_guest_exit_arg(args: &mut String, backend: husker_vmm::BackendKind) {
+    if let Some(arg) = husker_vmm::guest_power_action(backend).exit_cmdline_arg() {
+        args.push(' ');
+        args.push_str(&arg);
+    }
+}
+
+impl<B: VmmBackend> HuskerCore<B> {
+    /// Run `work` on its own task so it finishes even when the caller stops
+    /// waiting for it.
+    ///
+    /// Operations that change durable records together with host resources,
+    /// files or a running guest go through this. An HTTP client that
+    /// disconnects mid-request drops the handler future, and abandoning the
+    /// work between two steps would leave the two disagreeing with nothing left
+    /// to finish or roll back. A caller that keeps waiting observes the result
+    /// as usual; a failure nobody waited for goes to the daemon log. Shutdown
+    /// waits for work in flight (see [`Self::wait_for_operations`]).
+    ///
+    /// `name` is whatever the operation acts on: a VM, pool, service, image,
+    /// snapshot or volume.
+    pub async fn run_to_completion<T, F>(
+        &self,
+        operation: &'static str,
+        name: &str,
+        work: F,
+    ) -> Result<T, CoreError>
+    where
+        F: Future<Output = Result<T, CoreError>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let pass = self.operations.track();
+        let subject = name.to_owned();
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _pass = pass;
+            if let Err(Err(error)) = answer.send(work.await) {
+                warn!(name = %subject, %error, "{operation} failed after its caller stopped waiting");
+            }
+        });
+        if let Ok(result) = answered.await {
+            return result;
+        }
+        match task.await {
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => Err(CoreError::Io(format!(
+                "{operation} of '{name}' was interrupted: {error}"
+            ))),
+            Ok(()) => unreachable!("the task answers before it returns"),
+        }
+    }
+
+    /// Wait for the operations in flight, at most `grace`, and return how many
+    /// are still running.
+    pub async fn wait_for_operations(&self, grace: std::time::Duration) -> usize {
+        self.operations.wait_idle(grace).await
     }
 }
 
@@ -1414,7 +1497,10 @@ impl<B: VmmBackend> HuskerCore<B> {
             idle_metrics: Arc::new(IdleMetrics::default()),
             idle_actions: Arc::new(idle::IdleActions::new(idle::IDLE_ACTION_CONCURRENCY)),
             long_ops: Arc::new(long_ops::LongOps::new()),
-            suspend_gate: Arc::new(long_ops::SuspendGate::new()),
+            suspend_gate: Arc::new(long_ops::WorkGate::new()),
+            operations: Arc::new(long_ops::WorkGate::new()),
+            draining: std::sync::atomic::AtomicBool::new(false),
+            address_retirement: parking_lot::Mutex::new(()),
             wedged: parking_lot::Mutex::new(std::collections::HashMap::new()),
             resume_listeners: parking_lot::Mutex::new(std::collections::HashMap::new()),
         }
@@ -1483,7 +1569,9 @@ impl<B: VmmBackend> HuskerCore<B> {
             idle_metrics: Arc::new(IdleMetrics::default()),
             idle_actions: Arc::new(idle::IdleActions::new(idle::IDLE_ACTION_CONCURRENCY)),
             long_ops: Arc::new(long_ops::LongOps::new()),
-            suspend_gate: Arc::new(long_ops::SuspendGate::new()),
+            suspend_gate: Arc::new(long_ops::WorkGate::new()),
+            operations: Arc::new(long_ops::WorkGate::new()),
+            draining: std::sync::atomic::AtomicBool::new(false),
             wedged: parking_lot::Mutex::new(std::collections::HashMap::new()),
             port_proxy: Arc::new(crate::port_proxy::PortProxy::new(
                 crate::port_proxy::ActiveDialer::default(),
@@ -2233,7 +2321,21 @@ async fn inject_resolv_conf(rootfs: &std::path::Path, servers: &[String]) -> Res
 /// return a targeted remediation hint. This failure otherwise surfaces only as a
 /// generic "agent not ready" timeout (the guest never brings up vsock), which is
 /// opaque without reading the serial log.
-pub fn kernel_module_mismatch_hint(tail: &str) -> Option<&'static str> {
+///
+/// It also recognises a guest whose agent ended the boot because the kernel
+/// started it as PID 1 without `husker.init=1`: a rootfs booted without the
+/// boot_init its catalog image carries.
+pub fn boot_console_hint(tail: &str) -> Option<&'static str> {
+    if tail.contains(husker_agent_proto::UNPREPARED_INIT_CONSOLE_MARKER) {
+        return Some(
+            "a rootfs from an OCI image needs that image's boot_init, and a \
+             copied or plainly imported file has none; on a Linux daemon boot \
+             the image itself, or derive one with \
+             `POST /v1/vms/{vm}/commit-image`, which keeps it; Apple VZ boots \
+             apply no boot_init, so there use a rootfs with its own init; \
+             a rootfs whose own init starts the agent must mount /dev first",
+        );
+    }
     let mismatched = tail.contains("disagrees about version of symbol")
         || tail.contains("module_layout")
         || tail.contains("Invalid module format");
@@ -2248,7 +2350,10 @@ pub fn kernel_module_mismatch_hint(tail: &str) -> Option<&'static str> {
 /// when the file is missing or has no content. Used to attach the guest serial
 /// console tail to boot-failure errors.
 fn tail_last_lines(path: &std::path::Path, max_lines: usize) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
+    // A guest console carries whatever bytes the guest wrote, so invalid UTF-8
+    // must not hide the rest of the log.
+    let content = std::fs::read(path).ok()?;
+    let content = String::from_utf8_lossy(&content);
     let trimmed = content.trim_end();
     if trimmed.is_empty() {
         return None;
@@ -3520,7 +3625,7 @@ mod tests {
             .unwrap();
         core.state.insert_vm(&rec).unwrap();
 
-        assert_eq!(core.reclaim_shutdown_vms().await, 1);
+        assert_eq!(core.reclaim_stopped_vms().await, 1);
         let after = core.state.get_vm(rec.id).unwrap();
         assert_eq!(after.state, "stopped");
         assert!(after.tap_device.is_none());
@@ -3785,6 +3890,86 @@ mod tests {
             error.to_string().contains("persisted source address"),
             "{error}"
         );
+    }
+
+    /// A creation holds its address in memory before any record names it, so
+    /// a destroy that acts on what it read before the wait frees it from under
+    /// the creation.
+    #[cfg(feature = "linux-net")]
+    #[tokio::test]
+    async fn a_destroy_that_waited_for_a_reclaim_leaves_the_address_alone() {
+        let (core, _temp) = resume_mock_core(false).await;
+        let core = Arc::new(core);
+        let address: Ipv4Addr = "172.20.0.2".parse().unwrap();
+        let mut vm = make_vm_record("reclaimed", "stopped", None, "firecracker");
+        vm.guest_ip = Some(address.to_string());
+        core.state.insert_vm(&vm).unwrap();
+        core.ip_allocator.reserve(address).unwrap();
+
+        let reclaim = core.vm_name_lock(&vm.name).lock_owned().await;
+        let destroy = tokio::spawn({
+            let core = Arc::clone(&core);
+            async move { core.destroy_vm("reclaimed").await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        core.retire_address_owner(Some(address), || {
+            core.state.clear_vm_network_resources(vm.id)
+        })
+        .unwrap();
+        assert_eq!(core.ip_allocator.allocate().unwrap(), address);
+        drop(reclaim);
+
+        destroy.await.unwrap().unwrap();
+        assert_ne!(core.ip_allocator.allocate().unwrap(), address);
+    }
+
+    /// Both owners can find the other one gone. Only one of them may free the
+    /// address, or it is freed again after a creation has taken it.
+    #[cfg(feature = "linux-net")]
+    #[tokio::test]
+    async fn two_owners_retired_at_once_free_their_address_once() {
+        let (core, _temp) = resume_mock_core(false).await;
+        let address: Ipv4Addr = "172.20.0.2".parse().unwrap();
+        for round in 0..500 {
+            // `reserve` accepts an address that is already taken, so only
+            // `allocate` shows how often it was free.
+            assert_eq!(core.ip_allocator.allocate().unwrap(), address);
+            let owners = ["a", "b"].map(|name| {
+                let mut vm = make_vm_record(name, "stopped", None, "firecracker");
+                vm.guest_ip = Some(address.to_string());
+                core.state.insert_vm(&vm).unwrap();
+                vm.id
+            });
+            let start = std::sync::Barrier::new(3);
+            let retired = std::sync::atomic::AtomicUsize::new(0);
+            let mut taken = 0;
+            std::thread::scope(|threads| {
+                for id in owners {
+                    let (core, start, retired) = (&core, &start, &retired);
+                    threads.spawn(move || {
+                        start.wait();
+                        core.retire_address_owner(Some(address), || core.state.retire_vm(id))
+                            .unwrap();
+                        retired.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    });
+                }
+                start.wait();
+                loop {
+                    let done = retired.load(std::sync::atomic::Ordering::SeqCst) == 2;
+                    let next = core.ip_allocator.allocate().unwrap();
+                    if next == address {
+                        taken += 1;
+                    } else {
+                        core.ip_allocator.release(next).unwrap();
+                    }
+                    if done {
+                        break;
+                    }
+                }
+            });
+            assert_eq!(taken, 1, "round {round}");
+            core.ip_allocator.release(address).unwrap();
+        }
     }
 
     #[cfg(all(target_os = "linux", feature = "linux-net"))]
@@ -4091,7 +4276,7 @@ mod tests {
 
         core.reinstall_resume_listeners().await;
         assert!(
-            core.has_resume_listener_for_test(rec.id),
+            core.resume_listeners_for_test(rec.id) > 0,
             "reinstall_resume_listeners must bind a resume listener for a suspended, auto_resume VM with forwards"
         );
     }
@@ -4112,6 +4297,140 @@ mod tests {
         );
     }
 
+    /// Each forward added during a suspend brings its own proxy, so removing it
+    /// must drop that proxy too, or repeated edits accumulate empty ones.
+    #[cfg(feature = "linux-net")]
+    #[tokio::test]
+    async fn removing_forwards_of_a_suspended_vm_drops_their_resume_proxies() {
+        let core = test_core().await;
+        let rec = staged_suspended_vm_with_forward(&core, "edited", 0).await;
+        let host_port = std::net::TcpListener::bind(("0.0.0.0", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+
+        for _ in 0..3 {
+            core.add_port_forward("edited", host_port, 80, None)
+                .await
+                .unwrap();
+            assert_eq!(core.resume_listeners_for_test(rec.id), 1);
+            core.remove_port_forward("edited", host_port).await.unwrap();
+            assert_eq!(core.resume_listeners_for_test(rec.id), 0);
+            // The accept loop holds the socket until its aborted task drops.
+            for _ in 0..100 {
+                if std::net::TcpListener::bind(("0.0.0.0", host_port)).is_ok() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    /// A connection to a suspended VM waits for the operation that holds the
+    /// VM's name. When that operation replaces the VM, the connection belongs
+    /// to neither the new VM nor its guest.
+    #[cfg(feature = "linux-net")]
+    #[tokio::test]
+    async fn a_waiting_connection_does_not_reach_a_vm_that_took_the_name() {
+        use tokio::io::AsyncReadExt;
+
+        let core = test_core().await;
+        let guest = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        guest.set_nonblocking(true).unwrap();
+        let guest_port = guest.local_addr().unwrap().port();
+        let mut original = sample_vm_record("reused");
+        original.state = VmLifecycleState::Suspended;
+        original.auto_resume = true;
+        original.tap_device = Some("tap-reused".into());
+        original.guest_ip = Some("127.0.0.1".into());
+        core.state.insert_vm(&original).unwrap();
+        let host_port = std::net::TcpListener::bind(("0.0.0.0", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        core.add_port_forward("reused", host_port, guest_port, None)
+            .await
+            .unwrap();
+
+        let operation = core.vm_name_lock("reused").lock_owned().await;
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", host_port))
+            .await
+            .unwrap();
+        while !core.active_sessions.lock().contains_key(&original.id) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        core.state.delete_vm(original.id).unwrap();
+        let mut replacement = original.clone();
+        replacement.id = Uuid::new_v4();
+        replacement.state = VmLifecycleState::Running;
+        core.state.insert_vm(&replacement).unwrap();
+        drop(operation);
+
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(std::time::Duration::from_secs(10), client.read(&mut byte))
+            .await
+            .expect("the connection must be closed");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+        assert_eq!(
+            guest.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "the connection reached the replacement"
+        );
+    }
+
+    /// The address of a destroyed VM can be leased again before a connection
+    /// that was dialing it arrives.
+    #[cfg(feature = "linux-net")]
+    #[tokio::test]
+    async fn a_connection_is_kept_only_while_the_vm_holds_the_address() {
+        use crate::port_proxy::GuestDialer;
+
+        let core = test_core().await;
+        let guest = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let guest_port = guest.local_addr().unwrap().port();
+        let mut vm = sample_vm_record("dialed");
+        vm.guest_ip = Some("127.0.0.1".into());
+        core.state.insert_vm(&vm).unwrap();
+        let dialer = crate::suspend::VmAddressDialer {
+            core: Arc::clone(&core),
+            vm_id: vm.id,
+        };
+        let dial = || dialer.dial(std::net::Ipv4Addr::LOCALHOST, guest_port);
+
+        dial().await.expect("the VM holds the address");
+        core.state.update_vm_guest_ip(vm.id, "172.20.0.9").unwrap();
+        dial().await.expect_err("the VM has another address");
+        core.state.delete_vm(vm.id).unwrap();
+        dial().await.expect_err("the VM is gone");
+    }
+
+    /// A suspend ends the VM's process on purpose. A read that probed the VM
+    /// just before must not report that suspended VM as stopped.
+    #[cfg(feature = "linux-net")]
+    #[tokio::test]
+    async fn a_read_during_a_suspend_reports_the_state_the_suspend_published() {
+        let core = test_core().await;
+        let mut vm = sample_vm_record("probed");
+        vm.state = VmLifecycleState::Running;
+        core.state.insert_vm(&vm).unwrap();
+        let probed = core.state.get_vm(vm.id).unwrap();
+
+        let _operation = core.vm_name_lock("probed").lock_owned().await;
+        assert_eq!(
+            core.refresh_vm_liveness(&probed).await.state,
+            VmLifecycleState::Stopped
+        );
+        core.state
+            .update_vm_state(vm.id, VmLifecycleState::Suspended)
+            .unwrap();
+        assert_eq!(
+            core.refresh_vm_liveness(&probed).await.state,
+            VmLifecycleState::Suspended
+        );
+    }
+
     #[cfg(feature = "linux-net")]
     #[tokio::test]
     async fn shutdown_quiesce_closes_resume_listener_without_resuming() {
@@ -4119,10 +4438,10 @@ mod tests {
         let rec = staged_suspended_vm_with_forward(&core, "shutdown", 0).await;
 
         core.reinstall_resume_listeners().await;
-        assert!(core.has_resume_listener_for_test(rec.id));
+        assert!(core.resume_listeners_for_test(rec.id) > 0);
         core.quiesce_shutdown_ingress();
         assert!(
-            !core.has_resume_listener_for_test(rec.id),
+            core.resume_listeners_for_test(rec.id) == 0,
             "shutdown quiescence must close auto-resume listeners"
         );
         assert_eq!(
@@ -4130,6 +4449,145 @@ mod tests {
             "suspended",
             "closing shutdown ingress must not resume a suspended VM"
         );
+        for refused in [
+            core.resume_vm("shutdown").await.map(|_| ()),
+            core.fork_vm("shutdown", "copy").await.map(|_| ()),
+        ] {
+            let error = refused.unwrap_err().to_string();
+            assert!(error.contains("daemon is shutting down"), "{error}");
+        }
+    }
+
+    /// Shutdown waits only so long for operations in flight, so one that was
+    /// admitted earlier must not start its guest after the drain.
+    #[cfg(feature = "linux-net")]
+    #[tokio::test]
+    async fn guests_admitted_before_shutdown_are_not_started_after_it() {
+        let core = test_core().await;
+        let temp = tempfile::tempdir().unwrap();
+        let mut stopped = sample_vm_record("late");
+        stopped.state = VmLifecycleState::Stopped;
+        core.state.insert_vm(&stopped).unwrap();
+        staged_suspended_vm_with_forward(&core, "source", 0).await;
+        let kernel = temp.path().join("vmlinux");
+        let rootfs = temp.path().join("rootfs.ext4");
+        std::fs::write(&kernel, b"kernel").unwrap();
+        std::fs::write(&rootfs, b"rootfs").unwrap();
+
+        let held = [
+            core.vm_name_lock("late").lock_owned().await,
+            core.vm_name_lock("source").lock_owned().await,
+        ];
+        let create = tokio::spawn({
+            let core = Arc::clone(&core);
+            async move {
+                core.create_vm(CreateVmRequest {
+                    name: "late".into(),
+                    kernel_path: Some(kernel),
+                    rootfs_path: Some(rootfs),
+                    ..Default::default()
+                })
+                .await
+                .map(|_| ())
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        core.quiesce_shutdown_ingress();
+        drop(held);
+
+        let error = create.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("daemon is shutting down"), "{error}");
+        assert_eq!(
+            core.state.get_vm(stopped.id).unwrap().state,
+            VmLifecycleState::Stopped,
+            "the VM it would have replaced must survive the refusal"
+        );
+    }
+
+    #[cfg(feature = "linux-net")]
+    #[tokio::test]
+    async fn shutdown_reclaim_skips_a_vm_that_is_still_busy() {
+        let core = test_core().await;
+        let busy = abandoned_crashed_vm("busy");
+        let mut idle = abandoned_crashed_vm("idle");
+        idle.vsock_cid = busy.vsock_cid + 1;
+        idle.guest_ip = Some("172.20.0.9".into());
+        core.state.insert_vm(&busy).unwrap();
+        core.state.insert_vm(&idle).unwrap();
+        for vm in [&busy, &idle] {
+            core.ip_allocator
+                .reserve(vm.guest_ip.as_deref().unwrap().parse().unwrap())
+                .unwrap();
+        }
+        let _held = core.vm_name_lock("busy").lock_owned().await;
+
+        let reclaimed = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            core.reclaim_stopped_vms(),
+        )
+        .await
+        .expect("shutdown reclaim waited for a busy VM");
+        assert_eq!(reclaimed, 1);
+        assert!(core.state.get_vm(busy.id).unwrap().guest_ip.is_some());
+        assert!(core.state.get_vm(idle.id).unwrap().guest_ip.is_none());
+        let handed_out: Vec<_> = (0..20)
+            .map(|_| core.ip_allocator.allocate().unwrap().to_string())
+            .collect();
+        assert!(handed_out.contains(idle.guest_ip.as_ref().unwrap()));
+        assert!(!handed_out.contains(busy.guest_ip.as_ref().unwrap()));
+    }
+
+    /// Each fork needs the lock the other one takes first.
+    #[cfg(feature = "linux-net")]
+    #[tokio::test]
+    async fn forks_in_opposite_directions_do_not_deadlock() {
+        let core = test_core().await;
+        let held = [
+            core.vm_name_lock("a").lock_owned().await,
+            core.vm_name_lock("b").lock_owned().await,
+        ];
+        let forks = [("a", "b"), ("b", "a")].map(|(source, fork)| {
+            let core = Arc::clone(&core);
+            tokio::spawn(async move { core.fork_vm(source, fork).await })
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drop(held);
+        for fork in forks {
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), fork)
+                .await
+                .expect("the forks wait for each other")
+                .unwrap();
+            assert!(matches!(result, Err(CoreError::VmNotFound(_))));
+        }
+    }
+
+    /// The backend can keep one of the two locks until an operation that needs
+    /// the other one runs.
+    #[cfg(feature = "linux-net")]
+    #[tokio::test]
+    async fn a_fork_waiting_for_one_name_leaves_the_other_free() {
+        for (source, fork) in [("a", "b"), ("b", "a")] {
+            for (held, free) in [(source, fork), (fork, source)] {
+                let core = test_core().await;
+                let guard = core.vm_name_lock(held).lock_owned().await;
+                let waiting = tokio::spawn({
+                    let core = Arc::clone(&core);
+                    async move { core.fork_vm(source, fork).await }
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                assert!(!waiting.is_finished());
+                assert!(
+                    core.vm_name_lock(free).try_lock_owned().is_ok(),
+                    "a fork of {source} into {fork} holds {free} while it waits for {held}"
+                );
+                drop(guard);
+                let result = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+                    .await
+                    .expect("the fork never got both locks")
+                    .unwrap();
+                assert!(matches!(result, Err(CoreError::VmNotFound(_))));
+            }
+        }
     }
 
     #[cfg(feature = "linux-net")]
@@ -4506,10 +4964,14 @@ mod tests {
             "agent_connect_ready must hold a guard while retrying"
         );
 
-        let result = waiter.await.unwrap();
+        let Err(error) = waiter.await.unwrap() else {
+            panic!("vsock_connect never succeeds in this test, so the wait must time out");
+        };
         assert!(
-            result.is_err(),
-            "vsock_connect never succeeds in this test, so the wait must time out"
+            error
+                .to_string()
+                .contains("run `husker logs --source serial slow`"),
+            "{error}"
         );
         assert_eq!(
             core.active_session_count(id),
@@ -4561,6 +5023,8 @@ mod tests {
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(4));
         assert!(error.to_string().contains("agent not ready"));
+        // The worker destroys the VM of a failed job, so its log is no advice.
+        assert!(!error.to_string().contains("husker logs"), "{error}");
         let retained = core.state.get_job(job.id).unwrap();
         assert_eq!(retained.state, husker_state::jobs::JobState::Preparing);
         assert!(retained.cleanup_pending);
@@ -4587,6 +5051,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn reap_vmm_if_orphaned_kills_only_the_identified_process() {
+        use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
 
         // A live process whose argv carries the VM id (as both backends do via
@@ -4598,6 +5063,8 @@ mod tests {
         let binary = temp.path().join("firecracker");
         std::fs::copy("/bin/sh", &binary).unwrap();
         let mut victim = Command::new(&binary)
+            // BusyBox picks its applet by this name.
+            .arg0("sh")
             .arg("-c")
             .arg("read _x")
             .arg("--api-sock")
@@ -4768,6 +5235,30 @@ mod tests {
         assert!(full.contains("husker.init=1"));
     }
 
+    /// Each backend's cmdline names the action its VM process exits on, so a
+    /// guest that ends its own boot stops the VM on QEMU and Apple VZ too.
+    #[test]
+    fn guest_exit_arg_names_the_action_each_backend_exits_on() {
+        use husker_agent_proto::GuestPowerAction;
+        use husker_vmm::BackendKind;
+        for (backend, expected) in [
+            (BackendKind::Firecracker, GuestPowerAction::Reboot),
+            (BackendKind::Qemu, GuestPowerAction::PowerOff),
+            (BackendKind::AppleVz, GuestPowerAction::PowerOff),
+        ] {
+            let mut args = String::from("console=ttyS0 reboot=k panic=1");
+            append_guest_exit_arg(&mut args, backend);
+            assert_eq!(
+                GuestPowerAction::from_exit_cmdline(&args),
+                expected,
+                "{backend:?}: {args}"
+            );
+        }
+        let mut qemu = String::from("console=ttyS0");
+        append_guest_exit_arg(&mut qemu, BackendKind::Qemu);
+        assert_eq!(qemu, "console=ttyS0 husker.exit=poweroff");
+    }
+
     #[cfg(feature = "linux-net")]
     #[test]
     fn apply_boot_init_appends_supervisor_tokens_when_set() {
@@ -4799,6 +5290,20 @@ mod tests {
             oci_ref_to_catalog_name("python:3.12-alpine"),
             oci_ref_to_catalog_name("python:3.12-alpine")
         );
+    }
+
+    #[test]
+    fn oci_ref_to_catalog_name_fits_the_name_limit() {
+        let longest = "r".repeat(MAX_RESOURCE_NAME_LEN);
+        assert_eq!(oci_ref_to_catalog_name(&longest), longest);
+
+        let pinned = |last: &str| format!("ghcr.io/owner/repo@sha256:{}{last}", "a".repeat(63));
+        let name = oci_ref_to_catalog_name(&pinned("a"));
+        validate_resource_name("image", &name).unwrap();
+        assert!(name.starts_with("ghcr.io-owner-repo-sha256-aaa"), "{name}");
+        assert_eq!(name, oci_ref_to_catalog_name(&pinned("a")));
+        assert_ne!(name, oci_ref_to_catalog_name(&pinned("b")));
+        validate_resource_name("image", &oci_ref_to_catalog_name(&format!("{longest}:1"))).unwrap();
     }
 
     #[test]
@@ -4848,7 +5353,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = husker_state::StateStore::open_memory().unwrap();
         let runtime_dir = tmp.path().join("run");
-        let core = HuskerCore::new(
+        let core = Arc::new(HuskerCore::new(
             husker_vmm::firecracker::FirecrackerBackend::new(
                 std::path::Path::new("firecracker"),
                 &runtime_dir,
@@ -4863,7 +5368,7 @@ mod tests {
             "husker0".into(),
             vec![],
             runtime_dir,
-        );
+        ));
 
         // A catalog image name resolves to its file path.
         core.state
@@ -5054,17 +5559,30 @@ mod tests {
     }
 
     #[test]
-    fn kernel_module_mismatch_hint_detects_abi_failures() {
+    fn boot_console_hint_detects_abi_failures() {
         // The classic stale-baked-module signatures.
-        assert!(
-            kernel_module_mismatch_hint("vsock: disagrees about version of symbol module_layout")
-                .is_some()
+        let module = boot_console_hint("vsock: disagrees about version of symbol module_layout")
+            .expect("module hint");
+        assert!(module.contains("kernel modules"), "{module}");
+        assert!(boot_console_hint("insmod: ERROR: Invalid module format").is_some());
+        // A normal boot tail produces no hint.
+        assert!(boot_console_hint("husker-init: skipped virtio_blk (built-in)").is_none());
+    }
+
+    #[test]
+    fn boot_console_hint_explains_an_agent_started_as_init_without_the_marker() {
+        // The console tail of a guest whose agent refused to serve: the line the
+        // agent writes, followed by the kernel's reboot.
+        let tail = format!(
+            "husker-agent starting\nERROR husker_agent: {}\nreboot: Restarting system",
+            husker_agent::unprepared_init_message()
         );
-        assert!(kernel_module_mismatch_hint("insmod: ERROR: Invalid module format").is_some());
-        // A normal boot tail produces no module hint.
-        assert!(
-            kernel_module_mismatch_hint("husker-init: skipped virtio_blk (built-in)").is_none()
-        );
+        let hint = boot_console_hint(&tail).expect("unprepared-init hint");
+        assert!(hint.contains("boot_init"), "{hint}");
+        assert!(hint.contains("commit-image"), "{hint}");
+        // VZ boots ignore boot_init, so the catalog remedy is Linux-only.
+        assert!(hint.contains("Apple VZ"), "{hint}");
+        assert!(!hint.contains("kernel modules"), "{hint}");
     }
 
     #[test]
@@ -5086,6 +5604,11 @@ mod tests {
 
         // Fewer lines than requested -> all of them.
         assert_eq!(tail_last_lines(&many, 20).unwrap(), "a\nb\nc\nd\ne");
+
+        // Bytes that are not UTF-8 do not hide the lines around them.
+        let binary = dir.path().join("binary.log");
+        std::fs::write(&binary, b"boot\n\xff\xfe\npanic\n").unwrap();
+        assert!(tail_last_lines(&binary, 5).unwrap().ends_with("\npanic"));
     }
 
     #[tokio::test]
@@ -5498,7 +6021,7 @@ exit "${HUSKER_FAKE_UMOUNT_EXIT:-0}"
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "linux-net"))]
     fn make_vm_record(
         name: &str,
         state: &str,
@@ -6016,14 +6539,14 @@ exit "${HUSKER_FAKE_UMOUNT_EXIT:-0}"
         };
         let runtime_dir = tmp.path().join("run");
         #[cfg(not(feature = "linux-net"))]
-        let core = HuskerCore::new(
+        let core = Arc::new(HuskerCore::new(
             husker_vmm::apple_vz::AppleVzBackend::new(&runtime_dir),
             state,
             storage,
             runtime_dir,
-        );
+        ));
         #[cfg(feature = "linux-net")]
-        let core = HuskerCore::new(
+        let core = Arc::new(HuskerCore::new(
             husker_vmm::firecracker::FirecrackerBackend::new(
                 std::path::Path::new("firecracker"),
                 &runtime_dir,
@@ -6035,7 +6558,7 @@ exit "${HUSKER_FAKE_UMOUNT_EXIT:-0}"
             "husker0".into(),
             vec![],
             runtime_dir,
-        );
+        ));
 
         if !has_mkfs {
             eprintln!("create_volume test: mkfs.ext4 not found, skipping mkfs assertion");
@@ -6538,7 +7061,7 @@ exit "${HUSKER_FAKE_UMOUNT_EXIT:-0}"
             state_dir: tmp.path().to_path_buf(),
         };
         let runtime_dir = tmp.path().join("run");
-        let core = HuskerCore::new(
+        let core = Arc::new(HuskerCore::new(
             husker_vmm::firecracker::FirecrackerBackend::new(
                 std::path::Path::new("firecracker"),
                 &runtime_dir,
@@ -6550,7 +7073,7 @@ exit "${HUSKER_FAKE_UMOUNT_EXIT:-0}"
             "husker0".into(),
             vec![],
             runtime_dir,
-        );
+        ));
 
         for (name, mode, host_port) in [
             ("bridged-vm", NetworkMode::Bridged, 8080),
@@ -7602,6 +8125,94 @@ exit "${HUSKER_FAKE_UMOUNT_EXIT:-0}"
         );
     }
 
+    /// macOS: a forward belongs to the running instance, so it goes when the VM
+    /// is stopped while suspended and when its guest is found to have ended.
+    #[cfg(not(feature = "linux-net"))]
+    #[tokio::test]
+    async fn a_vm_whose_guest_is_gone_releases_its_port_forwards() {
+        for suspended in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state = husker_state::StateStore::open_memory().unwrap();
+            let vm = running_nat_vm("pf-gone");
+            state.insert_vm(&vm).unwrap();
+            let core = Arc::new(make_vz_core(state, tmp.path()));
+            let forward = core.add_port_forward("pf-gone", 0, 5, None).await.unwrap();
+
+            if suspended {
+                core.state
+                    .update_vm_state(vm.id, VmLifecycleState::Suspended)
+                    .unwrap();
+                core.stop_vm("pf-gone").await.unwrap();
+            } else {
+                // The backend does not know this VM, so its guest is gone.
+                let current = core.state.get_vm(vm.id).unwrap();
+                core.refresh_vm_liveness(&current).await;
+            }
+
+            assert_eq!(
+                core.state.get_vm(vm.id).unwrap().state,
+                VmLifecycleState::Stopped
+            );
+            assert!(core.list_port_forwards("pf-gone").unwrap().is_empty());
+            let mut freed = false;
+            for _ in 0..50 {
+                if std::net::TcpListener::bind(("127.0.0.1", forward.host_port)).is_ok() {
+                    freed = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(freed, "suspended={suspended}: host port stays bound");
+        }
+    }
+
+    /// An operation that holds the VM's name lock may be changing its forwards.
+    /// A read reports the end of the guest without waiting for that operation
+    /// and leaves the record and the forwards to it.
+    #[cfg(not(feature = "linux-net"))]
+    #[tokio::test]
+    async fn a_read_during_an_operation_leaves_the_record_and_forwards_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = husker_state::StateStore::open_memory().unwrap();
+        let vm = running_nat_vm("pf-busy");
+        state.insert_vm(&vm).unwrap();
+        let core = Arc::new(make_vz_core(state, tmp.path()));
+        core.add_port_forward("pf-busy", 0, 5, None).await.unwrap();
+        let current = core.state.get_vm(vm.id).unwrap();
+
+        let operation = core.vm_name_lock("pf-busy").try_lock_owned().unwrap();
+        let seen = core.refresh_vm_liveness(&current).await;
+        assert_eq!(seen.state, VmLifecycleState::Stopped);
+        assert_eq!(
+            core.state.get_vm(vm.id).unwrap().state,
+            VmLifecycleState::Running
+        );
+        assert_eq!(core.list_port_forwards("pf-busy").unwrap().len(), 1);
+
+        drop(operation);
+        core.refresh_vm_liveness(&current).await;
+        assert_eq!(
+            core.state.get_vm(vm.id).unwrap().state,
+            VmLifecycleState::Stopped
+        );
+        assert!(core.list_port_forwards("pf-busy").unwrap().is_empty());
+    }
+
+    #[cfg(not(feature = "linux-net"))]
+    #[tokio::test]
+    async fn a_forward_to_guest_port_zero_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = husker_state::StateStore::open_memory().unwrap();
+        state.insert_vm(&running_nat_vm("pf-zero")).unwrap();
+        let core = Arc::new(make_vz_core(state, tmp.path()));
+        let error = core
+            .add_port_forward("pf-zero", 0, 0, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CoreError::InvalidArgument(_)), "{error}");
+        assert!(core.list_port_forwards("pf-zero").unwrap().is_empty());
+    }
+
     /// macOS: removing a forward via the wrong VM must not drop the owning VM's
     /// row or orphan its listener (`delete_port_forward` keys on host_port).
     #[cfg(not(feature = "linux-net"))]
@@ -7668,6 +8279,36 @@ exit "${HUSKER_FAKE_UMOUNT_EXIT:-0}"
             .await
             .unwrap();
         assert_eq!(rec.host_port, host_port);
+    }
+
+    /// macOS: the same port on an unrelated address binds, so the refusal has
+    /// to come from the existing forward, which must keep its listener.
+    #[cfg(not(feature = "linux-net"))]
+    #[tokio::test]
+    async fn a_forward_refused_for_its_port_leaves_the_existing_one_listening() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = husker_state::StateStore::open_memory().unwrap();
+        state.insert_vm(&running_nat_vm("vm-d")).unwrap();
+        let core = Arc::new(make_vz_core(state, tmp.path()));
+        let first = core.add_port_forward("vm-d", 0, 80, None).await.unwrap();
+        let ipv6: std::net::IpAddr = "::1".parse().unwrap();
+        drop(
+            std::net::TcpListener::bind((ipv6, first.host_port))
+                .expect("the port is free on the other address"),
+        );
+
+        let err = core
+            .add_port_forward("vm-d", first.host_port, 80, Some(ipv6))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, CoreError::PortForwardConflict(_)), "{err}");
+        assert_eq!(core.list_port_forwards("vm-d").unwrap().len(), 1);
+        // A listener that was closed goes away with its task.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::net::TcpStream::connect(("127.0.0.1", first.host_port))
+            .await
+            .expect("the first forward must still listen");
     }
 
     /// cloud-image + volume must be rejected before any disk I/O.
@@ -8218,6 +8859,22 @@ exit "${HUSKER_FAKE_UMOUNT_EXIT:-0}"
                 "daemon defaults should have filled the service kernel/rootfs; got: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn parse_mount_spec_refuses_whitespace_in_the_guest_path() {
+        for spec in [
+            "/src:/dst husker.init=1",
+            "/src:/dst\tx:ro",
+            "/src:/dst\nx",
+            "/home/me/my files",
+        ] {
+            let error = parse_mount_spec(spec, 0).unwrap_err();
+            assert!(error.contains("whitespace"), "{spec:?}: {error}");
+        }
+        // The host path never reaches the kernel command line.
+        let share = parse_mount_spec("/home/me/my files:/files:ro", 0).unwrap();
+        assert_eq!(share.guest, "/files");
     }
 
     #[test]

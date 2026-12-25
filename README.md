@@ -44,6 +44,9 @@ boundary.
 For the prepared-image, agent, and private-preview workflow, see
 [Development computers](docs/development-computers.md).
 
+To give an agent a browser it can see and control, see
+[Virtual desktops](docs/desktops.md).
+
 ### Install
 
 macOS (Homebrew):
@@ -394,6 +397,9 @@ The daemon defaults to loopback-only. Don't bind it on a public interface withou
 
 **`husker run` can't find `firecracker` (Linux)**
 On a TTY, husker prompts to download a pinned release. For scripted/CI use, set `HUSKER_AUTO_INSTALL_FIRECRACKER=1` to skip the prompt, or install Firecracker yourself from [the releases page](https://github.com/firecracker-microvm/firecracker/releases).
+
+**A resumed or forked VM stops right after its restore, or the daemon warns about the Firecracker version (Linux)**
+Install Firecracker 1.16.2 or later. On x86_64, releases before 1.16.1 do not save one CPU register (`IA32_XSS`) in a snapshot: on a host with Linux 6.18 or newer and a CPU with CET, a restored guest can panic, which loses its memory; its disk is kept. On every architecture, releases before 1.16.2 let the root user of a restored guest that has a balloon device reach the memory of the Firecracker process under some host memory conditions (CVE-2026-122192). For the copy husker downloaded itself, remove `bin/firecracker` from the data directory, and run `husker run` with `HUSKER_AUTO_INSTALL_FIRECRACKER=1` or let it prompt; then restart the daemon. Firecracker 1.16.2 cannot load VMs that an earlier release suspended, so resume those before you upgrade. A VM you missed stays suspended, and the earlier release can still resume it. `firecracker --version` prints the installed version.
 
 **`husker run` reports `kvm_init: permission denied` (Linux)**
 Add your user to the `kvm` group: `sudo usermod -aG kvm $USER` and re-login.

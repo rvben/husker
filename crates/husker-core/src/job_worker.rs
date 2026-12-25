@@ -296,8 +296,14 @@ pub struct FactoryShutdownReport {
 }
 
 impl<B: VmmBackend + 'static> HuskerCore<B> {
-    /// Called as soon as shutdown starts, including while HTTP connections drain.
-    pub fn close_factory_admission(&self) {
+    /// Refuse new factory jobs and new guests. Called as soon as shutdown
+    /// starts, so that nothing new begins while HTTP connections drain.
+    pub fn begin_shutdown(&self) {
+        self.close_factory_admission();
+        self.quiesce_shutdown_ingress();
+    }
+
+    pub(crate) fn close_factory_admission(&self) {
         *self.factory_admission.lock() = false;
     }
 

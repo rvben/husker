@@ -1107,12 +1107,13 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "husker"
-version = "0.5.6"
+version = "0.5.13"
 dependencies = [
  "anyhow",
  "assert_cmd",
  "async-compression",
  "axum",
+ "bytes",
  "clap",
  "clap_complete",
  "crossterm",
@@ -1141,6 +1142,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.30.0",
  "toml",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -1148,7 +1150,7 @@ dependencies = [
 
 [[package]]
 name = "husker-agent"
-version = "0.5.6"
+version = "0.5.13"
 dependencies = [
  "anyhow",
  "hex",
@@ -1169,7 +1171,7 @@ dependencies = [
 
 [[package]]
 name = "husker-agent-proto"
-version = "0.5.6"
+version = "0.5.13"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -1189,7 +1191,7 @@ dependencies = [
 
 [[package]]
 name = "husker-api"
-version = "0.5.6"
+version = "0.5.13"
 dependencies = [
  "async-stream",
  "axum",
@@ -1204,6 +1206,7 @@ dependencies = [
  "husker-storage",
  "husker-vmm",
  "jiff",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1222,7 +1225,7 @@ dependencies = [
 
 [[package]]
 name = "husker-cloudinit"
-version = "0.5.6"
+version = "0.5.13"
 dependencies = [
  "fatfs",
  "husker-agent-proto",
@@ -1232,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "husker-core"
-version = "0.5.6"
+version = "0.5.13"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1269,7 +1272,7 @@ dependencies = [
 
 [[package]]
 name = "husker-net"
-version = "0.5.6"
+version = "0.5.13"
 dependencies = [
  "proptest",
  "serde_json",
@@ -1281,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "husker-oci"
-version = "0.5.6"
+version = "0.5.13"
 dependencies = [
  "axum",
  "flate2",
@@ -1300,7 +1303,7 @@ dependencies = [
 
 [[package]]
 name = "husker-state"
-version = "0.5.6"
+version = "0.5.13"
 dependencies = [
  "hex",
  "husker-types",
@@ -1322,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "husker-storage"
-version = "0.5.6"
+version = "0.5.13"
 dependencies = [
  "libc",
  "reflink-copy",
@@ -1335,7 +1338,7 @@ dependencies = [
 
 [[package]]
 name = "husker-types"
-version = "0.5.6"
+version = "0.5.13"
 dependencies = [
  "serde",
  "serde_json",
@@ -1345,7 +1348,7 @@ dependencies = [
 
 [[package]]
 name = "husker-vmm"
-version = "0.5.6"
+version = "0.5.13"
 dependencies = [
  "block2",
  "dispatch2",

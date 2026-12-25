@@ -501,6 +501,36 @@ async fn write_file_chunked_round_trip_with_non_multiple_boundary() {
     );
 }
 
+/// A host takes a short answer for the end of a file that reports no size, so a
+/// range clamped to the ceiling must be refused for such a file.
+#[tokio::test]
+async fn read_file_does_not_clamp_a_range_of_a_file_without_a_size() {
+    let mut stream = spawn_agent_with(AgentLimits {
+        max_read_bytes: 64,
+        ..AgentLimits::default()
+    })
+    .await;
+    for (len, served) in [(64, true), (65, false)] {
+        let request = AgentRequest::ReadFile(ReadFileRequest {
+            path: "/dev/zero".into(),
+            offset: 0,
+            len: Some(len),
+        });
+        write_message(&mut stream, &request).await.unwrap();
+        match read_message(&mut stream).await.unwrap().unwrap() {
+            AgentResponse::ReadFile(r) if served => assert_eq!(r.size, 64),
+            AgentResponse::Error(e) if !served => {
+                assert!(
+                    e.message.contains("does not report its size"),
+                    "{}",
+                    e.message
+                );
+            }
+            other => panic!("unexpected answer to {len} bytes: {other:?}"),
+        }
+    }
+}
+
 /// The deliberate asymmetry around the agent's read ceiling: a caller that asks
 /// for the whole of an oversized file is refused, because it has no way to ask
 /// for the remainder and a truncated answer would look like the file. A caller

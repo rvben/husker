@@ -120,6 +120,11 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         action: DevAction,
     },
+    /// Prepare, create and drive virtual desktops with a browser
+    Desktop {
+        #[command(subcommand)]
+        action: DesktopAction,
+    },
     /// Start a detached coding-agent session; inspect it with `session` and `events`
     Prompt {
         name: String,
@@ -829,6 +834,122 @@ pub(crate) enum DevAction {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum DesktopAction {
+    /// Build a credential-free desktop image once on the daemon host
+    Prepare {
+        #[arg(long, default_value = "husker-desktop")]
+        image: String,
+        /// Debian-based OCI image; use a digest to pin the base exactly
+        #[arg(long, default_value = "debian:13")]
+        base: String,
+        #[arg(long, default_value_t = 2)]
+        cpus: u32,
+        #[arg(long, default_value_t = 2048)]
+        memory: u32,
+        #[arg(long, default_value = "10G")]
+        disk_size: String,
+    },
+    /// Create a VM from a prepared image and start its desktop
+    New {
+        name: String,
+        #[arg(long, default_value = "husker-desktop")]
+        image: String,
+        #[arg(long, default_value_t = 2)]
+        cpus: u32,
+        #[arg(long, default_value_t = 2048)]
+        memory: u32,
+        #[arg(long, default_value = "10G")]
+        disk_size: String,
+        /// Screen size in pixels
+        #[arg(long, value_parser = screen_size, default_value = "1280x800")]
+        size: String,
+    },
+    /// Start whatever part of the desktop is not running, for example after a cold boot
+    Start {
+        name: String,
+        /// Screen size in pixels (default 1280x800); a running desktop keeps its size
+        #[arg(long, value_parser = screen_size)]
+        size: Option<String>,
+    },
+    /// Report whether the desktop runs, its size, the pointer and the active window
+    Status { name: String },
+    /// Open a URL in a new browser tab, without waiting for the page to load
+    Open { name: String, url: String },
+    /// Save the screen, pointer included, to a local PNG file
+    Screenshot {
+        name: String,
+        /// Local file to write; an existing file is replaced
+        path: PathBuf,
+        /// Wait up to this many seconds for the screen to hold still for one second
+        #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u32).range(1..=60))]
+        settle: Option<u32>,
+    },
+    /// Move the pointer to a point, in pixels from the top left
+    Move { name: String, x: u32, y: u32 },
+    /// Click at a point
+    Click {
+        name: String,
+        x: u32,
+        y: u32,
+        #[arg(long, value_parser = ["left", "middle", "right"], default_value = "left")]
+        button: String,
+        /// Number of clicks: 2 selects a word, 3 a line
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=3))]
+        count: u32,
+    },
+    /// Drag with the left button from one point to another
+    Drag {
+        name: String,
+        from_x: u32,
+        from_y: u32,
+        to_x: u32,
+        to_y: u32,
+    },
+    /// Turn the mouse wheel at a point
+    Scroll {
+        name: String,
+        x: u32,
+        y: u32,
+        #[arg(value_parser = ["up", "down", "left", "right"])]
+        direction: String,
+        /// Number of wheel steps
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..=50))]
+        amount: u32,
+    },
+    /// Type text into the focused window, exactly as given
+    Type {
+        name: String,
+        /// Text to type; put `--` before text that starts with a dash
+        #[arg(required_unless_present = "secret")]
+        text: Option<String>,
+        /// Type a stored daemon secret instead; its value never reaches this client
+        #[arg(long, conflicts_with = "text")]
+        secret: Option<String>,
+    },
+    /// Press keys one after another; join a chord with `+`
+    Key {
+        name: String,
+        /// X key names, for example `Return`, `Tab`, `Page_Down` or `ctrl+l`
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
+}
+
+/// A `WIDTHxHEIGHT` screen size the virtual display can serve.
+fn screen_size(value: &str) -> Result<String, String> {
+    let side = |text: &str| {
+        text.parse::<u32>()
+            .ok()
+            .filter(|pixels| (320..=4096).contains(pixels))
+    };
+    value
+        .split_once('x')
+        .and_then(|(width, height)| Some((side(width)?, side(height)?)))
+        .map(|(width, height)| format!("{width}x{height}"))
+        .ok_or_else(|| "expected WIDTHxHEIGHT with each side from 320 to 4096".into())
+}
+
+#[derive(Subcommand)]
 pub(crate) enum SessionAction {
     /// Start any non-interactive command independently of the client connection
     Start {
@@ -885,6 +1006,13 @@ pub(crate) enum SetupAction {
         /// Skip the overwrite confirmation when --out targets existing files
         #[arg(long)]
         yes: bool,
+    },
+    /// Record the storage volume in this machine's config file (run by the
+    /// migration script)
+    StorageConfig {
+        /// Where the DB + runtime live; refused if the config names another
+        #[arg(long)]
+        state_dir: PathBuf,
     },
 }
 
@@ -1441,6 +1569,27 @@ const DEV_OUTPUT: &[F] = &[
     F::required("vm", T::String),
     F::required("result", T::Object),
 ];
+const DESKTOP_STATUS_OUTPUT: &[F] = &[
+    F::required("status", T::String),
+    F::required("action", T::String),
+    F::required("vm", T::String),
+    F::required("running", T::Boolean),
+    F::required("width", T::NullableInteger),
+    F::required("height", T::NullableInteger),
+    F::required("pointer_x", T::NullableInteger),
+    F::required("pointer_y", T::NullableInteger),
+    F::required("active_window", T::NullableString),
+];
+const DESKTOP_SCREENSHOT_OUTPUT: &[F] = &[
+    F::required("status", T::String),
+    F::required("action", T::String),
+    F::required("vm", T::String),
+    F::required("path", T::String),
+    F::required("bytes", T::Integer),
+    F::required("width", T::Integer),
+    F::required("height", T::Integer),
+    F::required("settled", T::NullableBoolean),
+];
 const JOB_OUTPUT: &[F] = &[
     F::required("status", T::String),
     F::required("action", T::String),
@@ -1760,9 +1909,25 @@ const SECRET_ITEM: &[F] = &[
 ];
 
 pub(crate) const COMMAND_CONTRACTS: &[CommandContract] = &[
-    CommandContract::object("dev prepare", Effects::Idempotent, DEV_OUTPUT),
+    CommandContract::object("dev prepare", Effects::NonIdempotent, DEV_OUTPUT),
     CommandContract::object("dev new", Effects::NonIdempotent, DEV_OUTPUT),
     CommandContract::object("dev check", Effects::Idempotent, DEV_OUTPUT),
+    CommandContract::object("desktop prepare", Effects::NonIdempotent, DEV_OUTPUT),
+    CommandContract::object("desktop new", Effects::NonIdempotent, DEV_OUTPUT),
+    CommandContract::object("desktop start", Effects::Idempotent, VM_ACTION),
+    CommandContract::object("desktop status", Effects::ReadOnly, DESKTOP_STATUS_OUTPUT),
+    CommandContract::object("desktop open", Effects::NonIdempotent, VM_ACTION),
+    CommandContract::object(
+        "desktop screenshot",
+        Effects::Idempotent,
+        DESKTOP_SCREENSHOT_OUTPUT,
+    ),
+    CommandContract::object("desktop move", Effects::Idempotent, VM_ACTION),
+    CommandContract::object("desktop click", Effects::NonIdempotent, VM_ACTION),
+    CommandContract::object("desktop drag", Effects::NonIdempotent, VM_ACTION),
+    CommandContract::object("desktop scroll", Effects::NonIdempotent, VM_ACTION),
+    CommandContract::object("desktop type", Effects::NonIdempotent, VM_ACTION),
+    CommandContract::object("desktop key", Effects::NonIdempotent, VM_ACTION),
     CommandContract::object("prompt", Effects::NonIdempotent, SESSION_OUTPUT),
     CommandContract::object("session start", Effects::NonIdempotent, SESSION_OUTPUT),
     CommandContract::object("session list", Effects::ReadOnly, SESSION_LIST_OUTPUT),
@@ -1910,6 +2075,7 @@ pub(crate) const COMMAND_CONTRACTS: &[CommandContract] = &[
     CommandContract::self_describing("schema", Effects::ReadOnly),
     CommandContract::object("capabilities", Effects::ReadOnly, CAPABILITIES_OUTPUT),
     CommandContract::unsupported("setup storage", Effects::Idempotent),
+    CommandContract::unsupported("setup storage-config", Effects::Idempotent),
     CommandContract::object("doctor", Effects::ReadOnly, DOCTOR_OUTPUT),
     CommandContract::object("bundle freeze", Effects::Idempotent, BUNDLE_OUTPUT),
     CommandContract::object("bundle verify", Effects::ReadOnly, BUNDLE_OUTPUT),

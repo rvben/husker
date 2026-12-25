@@ -4,7 +4,7 @@ use std::path::Path;
 use flate2::{Compression, write::GzEncoder};
 use husker::archive::{extract_outputs, firecracker_binary};
 
-const BINARY: &str = "firecracker-v1.16.0-x86_64";
+const BINARY: &str = "firecracker-v1.16.2-x86_64";
 
 fn gzip(tar: &[u8]) -> Vec<u8> {
     let mut gzip = GzEncoder::new(Vec::new(), Compression::default());

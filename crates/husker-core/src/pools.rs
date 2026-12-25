@@ -17,7 +17,7 @@ impl<B: VmmBackend> HuskerCore<B> {
     {
         let core = Arc::clone(self);
         let name = req.name.clone();
-        run_to_completion("create pool", &name, async move {
+        self.run_to_completion("create pool", &name, async move {
             core.create_pool_inner(req).await
         })
         .await
@@ -86,6 +86,19 @@ impl<B: VmmBackend> HuskerCore<B> {
                     expected: "running".into(),
                 });
             }
+            // The VM is an ordinary one until its pool exists, so a forward can
+            // have been added to it. No connection may wake a template.
+            if !self
+                .state
+                .list_port_forwards_for_vm(template.id)?
+                .is_empty()
+            {
+                return Err(CoreError::InvalidState {
+                    name: req.name.clone(),
+                    actual: "running with a port forward".into(),
+                    expected: "running without port forwards".into(),
+                });
+            }
             self.agent_connect_ready(&req.name, default_ready_timeout(BootKind::DirectKernel))
                 .await?;
             if let Some(check) = &req.readiness {
@@ -93,11 +106,19 @@ impl<B: VmmBackend> HuskerCore<B> {
             }
             self.suspend_vm_locked(&current).await
         };
-        if let Err(e) = warm_and_suspend.await {
+        if let Err(mut e) = warm_and_suspend.await {
             if let Err(cleanup) = self.destroy_vm_recoverable_locked(&template).await {
                 return Err(CoreError::Io(format!(
                     "pool creation failed ({e}), cleanup pending: {cleanup}"
                 )));
+            }
+            // The template's log went with it.
+            if let CoreError::Agent(AgentError::NotReady { next_step, .. }) = &mut e {
+                *next_step = Some(
+                    "the template VM was removed with the failed pool; start a VM from \
+                     the same rootfs with `husker run` to inspect its boot"
+                        .into(),
+                );
             }
             return Err(e);
         }
@@ -290,7 +311,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         {
             let core = Arc::clone(self);
             let member = name.to_owned();
-            run_to_completion("pool checkout", name, async move {
+            self.run_to_completion("pool checkout", name, async move {
                 core.fork_vm_inner(&template.name, &member, Some(&pool), &options)
                     .await
             })
@@ -304,7 +325,21 @@ impl<B: VmmBackend> HuskerCore<B> {
     }
 
     /// Delete a hot pool: destroy its template VM, then remove the record.
-    pub async fn delete_pool(&self, name: &str) -> Result<(), CoreError> {
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]).
+    pub async fn delete_pool(self: &Arc<Self>, name: &str) -> Result<(), CoreError>
+    where
+        B: 'static,
+    {
+        let core = Arc::clone(self);
+        let owned_name = name.to_owned();
+        self.run_to_completion("delete pool", name, async move {
+            core.delete_pool_inner(&owned_name).await
+        })
+        .await
+    }
+
+    async fn delete_pool_inner(&self, name: &str) -> Result<(), CoreError> {
         let pool = self.get_pool(name)?;
         let template = self.pool_template(&pool)?;
         let _template_guard = self.vm_name_lock(&template.name).lock_owned().await;

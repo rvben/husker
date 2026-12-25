@@ -392,6 +392,11 @@ impl<B: VmmBackend> HuskerCore<B> {
                 }
             }
             PolicyAction::Reap => {
+                // Shutdown waits for a reap in flight; one that had yet to
+                // start leaves its VM to the next daemon.
+                let Some(_pass) = self.operations.enter() else {
+                    return;
+                };
                 let re = evaluate_policy(
                     &fresh,
                     jiff::Timestamp::now(),

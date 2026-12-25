@@ -1,4 +1,4 @@
-.PHONY: test-factory-native-reaper-gated test-sdk test-dev-e2e-gated all build build-release build-agent build-agent-aarch64 build-with-agent build-release-with-agent build-deploy-with-agent build-release-macos sign-macos test test-unit test-macos test-e2e test-e2e-gated test-net-e2e-gated test-qemu-e2e-gated test-vz-cloud-e2e-gated test-vz-stop-e2e-gated test-vz-suspend-e2e-gated test-idle-policy-e2e-gated test-oci-boot-e2e-gated test-suspend-fork-e2e-gated test-pool-e2e-gated test-contracts test-failure-injection test-perf-baseline test-kernel-config coverage-ci mutation-gate mutation-gate-diff fetch-guest-images fuzz-check fuzz-smoke graceful-shutdown-drill test-linux-shutdown-drill-gated test-deploy-rollback-drill-gated chaos-tests nightly-quality lint fmt fmt-check clippy clippy-macos check check-macos check-deploy-script deploy-husker-dev clean install install-restart run-daemon update-rootfs build-initramfs test-initramfs build-kernel-image build-rootfs build-k3s-rootfs build-k3s-kernel test-k3s build-microvm-kernel audit deny lint-actions update-deps check-deps setup release-patch release-minor release-major post-release
+.PHONY: test-factory-native-reaper-gated test-sdk test-dev-e2e-gated test-desktop-e2e-gated all build build-release build-agent build-agent-aarch64 build-with-agent build-release-with-agent build-deploy-with-agent build-release-macos sign-macos test test-unit test-macos test-e2e test-e2e-gated test-net-e2e-gated test-qemu-e2e-gated test-vz-cloud-e2e-gated test-vz-stop-e2e-gated test-vz-suspend-e2e-gated test-idle-policy-e2e-gated test-oci-boot-e2e-gated test-suspend-fork-e2e-gated test-pool-e2e-gated test-contracts test-failure-injection test-perf-baseline test-kernel-config coverage-ci mutation-gate mutation-gate-diff fetch-guest-images fuzz-check fuzz-smoke graceful-shutdown-drill test-linux-shutdown-drill-gated test-deploy-rollback-drill-gated chaos-tests nightly-quality lint fmt fmt-check clippy clippy-macos check check-macos check-deploy-script deploy-husker-dev clean install install-restart run-daemon update-rootfs build-initramfs test-initramfs build-kernel-image build-rootfs build-k3s-rootfs build-k3s-kernel test-k3s build-microvm-kernel audit deny lint-actions update-deps check-deps setup release-patch release-minor release-major post-release
 
 # Target architecture for guest build targets (aarch64 = macOS VZ, x86_64 = Firecracker).
 ARCH ?= aarch64
@@ -399,6 +399,11 @@ test-factory-native-reaper-gated:
 # Explicitly opt in against a prepared test daemon; never deploys/restarts it.
 test-dev-e2e-gated:
 	python3 scripts/ci/dev_computer_e2e.py
+
+# Drives a real browser through `husker desktop`; needs a prepared image and a
+# daemon that can fork VMs. Skipped unless HUSKER_RUN_DESKTOP_E2E=1.
+test-desktop-e2e-gated:
+	python3 scripts/ci/desktop_e2e.py
 
 # Compile every fuzz target without running an unbounded campaign.
 fuzz-check:

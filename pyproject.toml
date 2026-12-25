@@ -40,4 +40,6 @@ strip = true
 include = [
     { path = "LICENSE", format = "sdist" },
     { path = "guest/dev/provision.sh", format = "sdist" },
+    { path = "guest/desktop/provision.sh", format = "sdist" },
+    { path = "guest/desktop/husker-desktop", format = "sdist" },
 ]

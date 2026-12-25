@@ -1,0 +1,345 @@
+#!/bin/sh
+# Drives the virtual desktop inside a guest prepared by `husker desktop prepare`.
+#
+# `husker desktop`, a pool's ready command and a plain `husker exec` all call
+# this one program. Exit codes are part of that contract:
+#   2  the request itself is wrong (usage, off-screen point, unknown key)
+#   3  the desktop is not running
+#   4  the desktop runs at a different size than the one asked for
+set -eu
+export DISPLAY=:0
+export HOME=/home/desktop
+# Text is typed and window titles are read as UTF-8.
+export LC_ALL=C.UTF-8
+RUN=/run/husker-desktop
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$RUN/bus"
+
+fail() {
+    code=$1
+    shift
+    echo "$*" >&2
+    exit "$code"
+}
+
+# Everything on screen belongs to the unprivileged desktop user.
+if [ "$(id -u)" -eq 0 ]; then
+    if [ "${1:-}" = start ]; then
+        install -d -o desktop -g desktop -m 0700 "$RUN"
+        install -d -m 1777 /tmp/.X11-unix
+    fi
+    exec runuser -u desktop -- "$0" "$@"
+fi
+cd "$HOME"
+
+# Hundredths of a second since boot. /proc/uptime has two decimals; the added 1
+# keeps a leading zero from making them an octal number.
+now() {
+    read -r up _ </proc/uptime
+    echo $((${up%.*} * 100 + 1${up#*.} - 100))
+}
+
+# wait_for SECONDS COMMAND...
+wait_for() {
+    deadline=$(($(now) + $1 * 100))
+    shift
+    until "$@"; do
+        [ "$(now)" -lt "$deadline" ] || return 1
+        sleep 0.1
+    done
+}
+
+# Leaves the command running after this script and the exec that ran it end.
+spawn() {
+    setsid "$@" </dev/null >>"$RUN/session.log" 2>&1 9>&- &
+}
+
+is_number() {
+    case $1 in '' | *[!0-9]* | ??????*) return 1 ;; esac
+}
+
+geometry() {
+    size=$(xdotool getdisplaygeometry 2>/dev/null) || return 1
+    width=${size% *}
+    height=${size#* }
+}
+
+manager_ready() {
+    xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id'
+}
+
+browser_visible() {
+    xdotool search --onlyvisible --class firefox >/dev/null 2>&1
+}
+
+require_desktop() {
+    geometry || fail 3 "the desktop is not running"
+}
+
+require_point() {
+    if ! is_number "$1" || ! is_number "$2" || [ "$1" -ge "$width" ] || [ "$2" -ge "$height" ]; then
+        fail 2 "point $1,$2 is outside the ${width}x${height} screen"
+    fi
+}
+
+start_browser() {
+    spawn firefox-esr "$1"
+    wait_for 60 browser_visible ||
+        fail 1 "Firefox opened no window: $(tail -n 5 "$RUN/session.log")"
+}
+
+start() {
+    wanted=${1:-}
+    if [ -n "$wanted" ]; then
+        if [ "${wanted#*x}" = "$wanted" ] || ! is_number "${wanted%%x*}" || ! is_number "${wanted#*x}"; then
+            fail 2 "invalid size '$wanted'; expected WIDTHxHEIGHT"
+        fi
+    fi
+    exec 9>"$RUN/start.lock"
+    flock 9
+    if geometry; then
+        [ -z "$wanted" ] || [ "$wanted" = "${width}x${height}" ] ||
+            fail 4 "the desktop already runs at ${width}x${height}"
+    else
+        # A lock left by a powered-off guest names a PID that may be reused.
+        pgrep -x Xvfb >/dev/null || rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
+        spawn Xvfb :0 -screen 0 "${wanted:-1280x800}x24" -nolisten tcp
+        wait_for 15 geometry ||
+            fail 1 "the display did not start: $(tail -n 5 "$RUN/session.log")"
+        xmodmap -pke | sed -n 's/^keycode *\([0-9]*\) *= *$/\1/p' >"$RUN/unused-keys"
+    fi
+    # A second `firefox-esr URL` reaches the running browser over this bus.
+    if ! pgrep -u desktop -x dbus-daemon >/dev/null; then
+        rm -f "$RUN/bus"
+        spawn dbus-daemon --session --nofork --nopidfile --address="$DBUS_SESSION_BUS_ADDRESS"
+        wait_for 15 test -S "$RUN/bus" ||
+            fail 1 "the session bus did not start: $(tail -n 5 "$RUN/session.log")"
+    fi
+    if ! pgrep -x openbox >/dev/null; then
+        spawn openbox
+        wait_for 15 manager_ready ||
+            fail 1 "the window manager did not start: $(tail -n 5 "$RUN/session.log")"
+    fi
+    browser_visible || start_browser about:blank
+}
+
+status() {
+    geometry || {
+        echo stopped
+        return
+    }
+    echo running
+    echo "$width $height"
+    # `--shell` prints X=, Y=, SCREEN= and WINDOW= assignments, all numeric.
+    eval "$(xdotool getmouselocation --shell)"
+    echo "${X:?} ${Y:?}"
+    xdotool getactivewindow getwindowname 2>/dev/null || true
+}
+
+open_url() {
+    case $1 in
+        http://?* | https://?* | file:///?* | about:?*) ;;
+        *) fail 2 "unsupported URL '$1'; use http, https, file or about" ;;
+    esac
+    if browser_visible; then
+        # Hands the URL to the running browser as a new tab and returns.
+        timeout 20 firefox-esr "$1" >>"$RUN/session.log" 2>&1 9>&- ||
+            fail 1 "Firefox did not accept the URL"
+    else
+        start_browser "$1"
+    fi
+}
+
+capture() {
+    scrot --overwrite --pointer "$1" || fail 1 "capturing the screen failed"
+}
+
+# Prints the image path, its size, and whether the screen held still for a
+# second within SETTLE seconds (`-` when that was not asked for).
+screenshot() {
+    settle=${1:-0}
+    is_number "$settle" || fail 2 "invalid settle time '$settle'"
+    find "$RUN" -maxdepth 1 -name 'shot.*' -mmin +1 -delete
+    shot=$(mktemp --suffix=.png "$RUN/shot.XXXXXX")
+    capture "$shot"
+    settled=-
+    if [ "$settle" -gt 0 ]; then
+        settled=false
+        still=0
+        next=$(mktemp --suffix=.png "$RUN/shot.XXXXXX")
+        deadline=$(($(now) + settle * 100))
+        # A screen that is holding still at the deadline gets its full second.
+        while [ "$still" -gt 0 ] || [ "$(now)" -lt "$deadline" ]; do
+            sleep 0.5
+            capture "$next"
+            if cmp -s "$shot" "$next"; then
+                still=$((still + 1))
+            else
+                still=0
+                cp "$next" "$shot"
+            fi
+            if [ "$still" -eq 2 ]; then
+                settled=true
+                break
+            fi
+        done
+        rm -f "$next"
+    fi
+    echo "$shot"
+    echo "$width $height"
+    echo "$settled"
+}
+
+click() {
+    require_point "$1" "$2"
+    case ${3:-left} in
+        left) button=1 ;;
+        middle) button=2 ;;
+        right) button=3 ;;
+        *) fail 2 "unknown button '$3'" ;;
+    esac
+    is_number "${4:-1}" || fail 2 "invalid click count '$4'"
+    xdotool mousemove "$1" "$2" click --repeat "${4:-1}" --delay 60 "$button"
+}
+
+# Intermediate motion makes toolkits recognise the gesture as a drag.
+drag() {
+    require_point "$1" "$2"
+    require_point "$3" "$4"
+    xdotool mousemove "$1" "$2" mousedown 1 sleep 0.05 \
+        mousemove $((($1 + $3) / 2)) $((($2 + $4) / 2)) sleep 0.05 \
+        mousemove "$3" "$4" sleep 0.05 mouseup 1
+}
+
+scroll() {
+    require_point "$1" "$2"
+    case $3 in
+        up) button=4 ;;
+        down) button=5 ;;
+        left) button=6 ;;
+        right) button=7 ;;
+        *) fail 2 "unknown direction '$3'" ;;
+    esac
+    is_number "${4:-3}" || fail 2 "invalid scroll amount '$4'"
+    xdotool mousemove "$1" "$2" click --repeat "${4:-3}" --delay 20 "$button"
+}
+
+# The text arrives in the environment so it never shows in a process listing.
+#
+# The keyboard only has keys for ASCII. xdotool would add every other character
+# for the length of one keystroke, which applications miss, and it would lose
+# the case of accented capitals. So those characters are put on unused keys
+# first, for as much text as there are keys, and stay there until the next text
+# that needs the keys.
+type_text() {
+    [ -n "${HUSKER_DESKTOP_TEXT:-}" ] || fail 2 "HUSKER_DESKTOP_TEXT holds no text to type"
+    perl -we '
+        use strict;
+        my $text = $ENV{HUSKER_DESKTOP_TEXT};
+        delete $ENV{HUSKER_DESKTOP_TEXT};
+        sub refuse { print STDERR "$_[0]\n"; exit 2 }
+        sub feed {
+            my ($input, @command) = @_;
+            utf8::encode($input);
+            open(my $pipe, "|-", @command) or die "$command[0]: $!\n";
+            print $pipe $input;
+            close($pipe) or die "$command[0] failed\n";
+        }
+        utf8::decode($text) or refuse("the text is not valid UTF-8");
+        # A carriage return is the Return key; a newline is the unused Linefeed.
+        $text =~ s/\r?\n/\r/g;
+        length($text) <= 10_000 or refuse("the text is longer than 10000 characters");
+        $text =~ /[\x00-\x08\x0a-\x0c\x0e-\x1f\x7f-\x9f]/ and refuse("the text contains a control character");
+
+        open(my $list, "<", $ARGV[0]) or die "$ARGV[0]: $!\n";
+        chomp(my @keys = <$list>);
+        @keys or die "the keyboard has no unused keys\n";
+        my @parts = ["", {}];
+        for my $char (split //, $text) {
+            if (ord($char) > 126 && !$parts[-1][1]{$char}) {
+                push @parts, ["", {}] if keys %{$parts[-1][1]} == @keys;
+                $parts[-1][1]{$char} = 1;
+            }
+            $parts[-1][0] .= $char;
+        }
+        for my $part (@parts) {
+            my ($typed, $extra) = @$part;
+            if (my @chars = sort keys %$extra) {
+                # Applications look a key up when they handle it, so let them
+                # finish the keys already pressed before changing any.
+                select(undef, undef, undef, 0.3);
+                feed(join("", map { sprintf "keycode %d = U%04X U%04X\n", $keys[$_], (ord $chars[$_]) x 2 } 0 .. $#chars),
+                    "xmodmap", "-");
+                select(undef, undef, undef, 0.1);
+            }
+            feed($typed, qw(xdotool type --clearmodifiers --delay 12 --file -));
+        }
+    ' "$RUN/unused-keys"
+}
+
+# xmodmap lists the names on the keyboard, without xdotool's aliases and with
+# Page_Up and Page_Down under their other names. xdotool exits zero for a key it
+# does not know, and applications miss a character that has no key.
+press_keys() {
+    names=" $(xmodmap -pke | sed 's/^[^=]*=//' | tr -s ' \n' '  ') "
+    names="$names ctrl control alt shift super meta Page_Up Page_Down KP_Page_Up KP_Page_Down "
+    for key in "$@"; do
+        case $key in '' | *[!A-Za-z0-9_+]* | +* | *+ | *++*) fail 2 "invalid key '$key'" ;; esac
+        rest=$key+
+        while [ -n "$rest" ]; do
+            name=${rest%%+*}
+            rest=${rest#*+}
+            case $names in
+                *" $name "*) ;;
+                *) fail 2 "the keyboard has no key '$name'; type characters as text instead" ;;
+            esac
+        done
+    done
+    problem=$(xdotool key --clearmodifiers --delay 30 "$@" 2>&1) || fail 1 "$problem"
+    [ -z "$problem" ] || fail 2 "$(echo "$problem" | sort -u)"
+}
+
+usage() {
+    fail 2 "usage: husker-desktop start [WxH] | status | open URL | screenshot [SETTLE] |
+  move X Y | click X Y [BUTTON [COUNT]] | drag X1 Y1 X2 Y2 |
+  scroll X Y DIRECTION [AMOUNT] | type (text in HUSKER_DESKTOP_TEXT) | key KEY..."
+}
+
+[ $# -gt 0 ] || usage
+action=$1
+shift
+case $action in
+    start) [ $# -le 1 ] || usage ;;
+    status | type) [ $# -eq 0 ] || usage ;;
+    open) [ $# -eq 1 ] || usage ;;
+    screenshot) [ $# -le 1 ] || usage ;;
+    move) [ $# -eq 2 ] || usage ;;
+    click) { [ $# -ge 2 ] && [ $# -le 4 ]; } || usage ;;
+    drag) [ $# -eq 4 ] || usage ;;
+    scroll) { [ $# -ge 3 ] && [ $# -le 4 ]; } || usage ;;
+    key) [ $# -ge 1 ] || usage ;;
+    *) usage ;;
+esac
+case $action in start | status) ;; *) require_desktop ;; esac
+# One input at a time: a click halfway through typing would send the rest of
+# the text, which may be a password, to another field.
+case $action in
+    open | move | click | drag | scroll | type | key)
+        exec 9>"$RUN/input.lock"
+        flock -w 60 9 || fail 1 "another input is still being sent"
+        ;;
+esac
+case $action in
+    start) start "$@" ;;
+    status) status ;;
+    open) open_url "$1" ;;
+    screenshot) screenshot "$@" ;;
+    move)
+        require_point "$1" "$2"
+        xdotool mousemove "$1" "$2"
+        ;;
+    click) click "$@" ;;
+    drag) drag "$@" ;;
+    scroll) scroll "$@" ;;
+    type) type_text ;;
+    key) press_keys "$@" ;;
+esac

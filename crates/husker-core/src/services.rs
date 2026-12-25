@@ -58,8 +58,25 @@ impl<B: VmmBackend> HuskerCore<B> {
     }
 
     /// Create a service and reconcile it to its desired instance count.
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]).
     pub async fn create_service(
-        self: &std::sync::Arc<Self>,
+        self: &Arc<Self>,
+        req: CreateServiceRequest,
+    ) -> Result<(ServiceRecord, ReconcileOutcome), CoreError>
+    where
+        B: 'static,
+    {
+        let core = Arc::clone(self);
+        let name = req.name.clone();
+        self.run_to_completion("create service", &name, async move {
+            core.create_service_inner(req).await
+        })
+        .await
+    }
+
+    async fn create_service_inner(
+        self: &Arc<Self>,
         req: CreateServiceRequest,
     ) -> Result<(ServiceRecord, ReconcileOutcome), CoreError>
     where
@@ -162,6 +179,9 @@ impl<B: VmmBackend> HuskerCore<B> {
             balloon: req.balloon,
             volume: req.volume,
         };
+        // Held from before the row is visible, so the outcome reports the
+        // instances created here rather than losing them to a periodic pass.
+        let _guard = self.reconcile_lock(record.id).lock_owned().await;
         self.state.insert_service(&record).map_err(|e| match e {
             husker_state::StateError::ServiceAlreadyExists(name) => {
                 CoreError::ServiceAlreadyExists(name)
@@ -169,7 +189,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             other => CoreError::State(other),
         })?;
 
-        let outcome = self.reconcile_service(&record).await;
+        let outcome = self.reconcile_service_locked(&record).await;
         Ok((record, outcome))
     }
 
@@ -189,8 +209,27 @@ impl<B: VmmBackend> HuskerCore<B> {
     }
 
     /// Scale a service to the desired instance count and reconcile.
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]).
     pub async fn scale_service(
-        self: &std::sync::Arc<Self>,
+        self: &Arc<Self>,
+        name: &str,
+        desired_instances: u32,
+    ) -> Result<(ServiceRecord, ReconcileOutcome), CoreError>
+    where
+        B: 'static,
+    {
+        let core = Arc::clone(self);
+        let owned_name = name.to_owned();
+        self.run_to_completion("scale service", name, async move {
+            core.scale_service_inner(&owned_name, desired_instances)
+                .await
+        })
+        .await
+    }
+
+    async fn scale_service_inner(
+        self: &Arc<Self>,
         name: &str,
         desired_instances: u32,
     ) -> Result<(ServiceRecord, ReconcileOutcome), CoreError>
@@ -208,32 +247,62 @@ impl<B: VmmBackend> HuskerCore<B> {
                  limited to 1 instance",
             )));
         }
+        let _guard = self.reconcile_lock(record.id).lock_owned().await;
+        let record = self.set_desired_instances_locked(&record, desired_instances)?;
+        let outcome = self.reconcile_service_locked(&record).await;
+        Ok((record, outcome))
+    }
+
+    /// Persist a new desired count and return the updated row. The service may
+    /// have been deleted while the caller waited for the reconcile lock.
+    fn set_desired_instances_locked(
+        &self,
+        record: &ServiceRecord,
+        desired_instances: u32,
+    ) -> Result<ServiceRecord, CoreError> {
         self.state
             .update_service_desired_instances(record.id, desired_instances)
+            .and_then(|()| self.state.get_service(record.id))
             .map_err(|e| match e {
                 husker_state::StateError::ServiceNotFound(_) => {
-                    CoreError::ServiceNotFound(name.into())
+                    CoreError::ServiceNotFound(record.name.clone())
                 }
                 other => CoreError::State(other),
-            })?;
-        let record = self.get_service(name)?;
-        let outcome = self.reconcile_service(&record).await;
-        Ok((record, outcome))
+            })
     }
 
     /// Destroy all instances, then delete the service row.
     ///
-    /// If any instance fails to destroy, the row is retained and the error returned.
-    pub async fn delete_service(
-        self: &std::sync::Arc<Self>,
+    /// The row is scaled to zero first. If any instance fails to destroy, the
+    /// row is retained at zero instances and the error returned, so nothing
+    /// recreates the instances already gone and the delete can be repeated.
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]).
+    pub async fn delete_service(self: &Arc<Self>, name: &str) -> Result<ReconcileOutcome, CoreError>
+    where
+        B: 'static,
+    {
+        let core = Arc::clone(self);
+        let owned_name = name.to_owned();
+        self.run_to_completion("delete service", name, async move {
+            core.delete_service_inner(&owned_name).await
+        })
+        .await
+    }
+
+    async fn delete_service_inner(
+        self: &Arc<Self>,
         name: &str,
     ) -> Result<ReconcileOutcome, CoreError>
     where
         B: 'static,
     {
-        let mut record = self.get_service(name)?;
-        record.desired_instances = 0;
-        let outcome = self.reconcile_service(&record).await;
+        let record = self.get_service(name)?;
+        // Held until the row is gone, so no other pass can recreate an instance
+        // between the teardown and the row's deletion.
+        let _guard = self.reconcile_lock(record.id).lock_owned().await;
+        let record = self.set_desired_instances_locked(&record, 0)?;
+        let outcome = self.reconcile_service_locked(&record).await;
         if !outcome.failed.is_empty() {
             let (inst, err) = &outcome.failed[0];
             return Err(CoreError::ServiceOperationFailed(format!(
@@ -259,14 +328,47 @@ impl<B: VmmBackend> HuskerCore<B> {
 
     /// Converge a service's running instances to `desired_instances`.
     /// Target: ordinals 0..desired-1 each backed by exactly one `running` VM.
-    pub async fn reconcile_service(self: &Arc<Self>, svc: &ServiceRecord) -> ReconcileOutcome
+    ///
+    /// The row is read under the reconcile lock, so a service that was scaled
+    /// or deleted since the caller listed it is not reconciled to its old
+    /// count. A service that no longer exists needs nothing done.
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]), which owns the
+    /// lock: an instance creation outlives an abandoned caller, and a delete
+    /// that got the lock before it finished would leave the instance behind.
+    pub async fn reconcile_service(self: &Arc<Self>, service_id: Uuid) -> ReconcileOutcome
     where
         B: 'static,
     {
-        let _guard = self.reconcile_lock(svc.id).lock_owned().await;
+        let core = Arc::clone(self);
+        let subject = service_id.to_string();
+        self.run_to_completion("reconcile service", &subject, async move {
+            let _guard = core.reconcile_lock(service_id).lock_owned().await;
+            match core.state.get_service(service_id) {
+                Ok(svc) => Ok(core.reconcile_service_locked(&svc).await),
+                Err(husker_state::StateError::ServiceNotFound(_)) => {
+                    Ok(ReconcileOutcome::default())
+                }
+                Err(error) => Err(error.into()),
+            }
+        })
+        .await
+        .unwrap_or_else(|error| ReconcileOutcome {
+            failed: vec![(subject, error.to_string())],
+            ..ReconcileOutcome::default()
+        })
+    }
+
+    /// Converge to `svc`, the current row. The caller holds its reconcile lock.
+    async fn reconcile_service_locked(self: &Arc<Self>, svc: &ServiceRecord) -> ReconcileOutcome
+    where
+        B: 'static,
+    {
         let mut outcome = ReconcileOutcome::default();
 
-        if svc.rootfs_path.is_empty() && svc.cloud_image.is_none() {
+        // Only creating an instance needs a template, so a service without one
+        // can still be scaled to zero and deleted.
+        if svc.desired_instances > 0 && svc.rootfs_path.is_empty() && svc.cloud_image.is_none() {
             outcome
                 .failed
                 .push((svc.name.clone(), "service has no rootfs template".into()));
@@ -308,6 +410,13 @@ impl<B: VmmBackend> HuskerCore<B> {
 
         // Ordinals 0..desired-1: ensure each is a single running instance.
         for ordinal in 0..svc.desired_instances {
+            // Shutdown stops every VM next; the following start continues here.
+            if self.operations.is_closed() {
+                outcome
+                    .failed
+                    .push((svc.name.clone(), "the daemon is shutting down".into()));
+                break;
+            }
             match by_ordinal.get(&ordinal) {
                 Some(vm) if vm.state == VmLifecycleState::Running => {}
                 Some(vm) => {

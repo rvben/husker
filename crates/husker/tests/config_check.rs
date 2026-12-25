@@ -2,6 +2,18 @@ use std::fs;
 
 use assert_cmd::Command;
 
+/// An executable that leaves a `was-run` file beside itself when it is run.
+fn write_program(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let was_run = path.with_file_name("was-run");
+    fs::write(
+        path,
+        format!("#!/bin/sh\n: > '{}'\nexit 1\n", was_run.display()),
+    )
+    .unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 fn valid_config_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let kernel = dir.path().join("vmlinux");
@@ -14,7 +26,7 @@ fn valid_config_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
     // provisioned machine and fails on a bare one. The key is ignored on
     // builds without `linux-net`, where the check does not exist.
     let firecracker = dir.path().join("firecracker");
-    fs::write(&firecracker, b"vmm").unwrap();
+    write_program(&firecracker);
     let config = dir.path().join("config.toml");
     fs::write(
         &config,
@@ -362,8 +374,7 @@ fn a_host_tool_is_found_in_path_without_being_run() {
         &["qemu-img", "mkfs.ext4"]
     };
     for name in names {
-        // Not executable: running it would fail, finding it succeeds.
-        fs::write(tools.join(name), b"#!/bin/sh\nexit 1\n").unwrap();
+        write_program(&tools.join(name));
     }
     let empty = dir.path().join("empty");
     fs::create_dir(&empty).unwrap();
@@ -387,6 +398,7 @@ fn a_host_tool_is_found_in_path_without_being_run() {
     };
     let found = run(&tools);
     let missing = run(&empty);
+    assert!(!tools.join("was-run").exists(), "a host tool was run");
     for name in names {
         let check = |report: &serde_json::Value| {
             report["checks"]
@@ -675,4 +687,111 @@ fn a_profile_rootfs_is_judged_the_way_run_resolves_it() {
     let typo = find("profile.typo");
     assert_eq!(typo["status"], "fail", "{report}");
     assert_eq!(typo["message"], "rootfs /srv/images/missing.ext4 not found");
+}
+
+/// The `firecracker_bin` check of a config, as `config check` reports it.
+#[cfg(all(target_os = "linux", feature = "linux-net"))]
+fn firecracker_check(config: &std::path::Path) -> serde_json::Value {
+    firecracker_check_with_path(config, None)
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-net"))]
+fn firecracker_check_with_path(
+    config: &std::path::Path,
+    path: Option<&std::ffi::OsStr>,
+) -> serde_json::Value {
+    let mut command = Command::cargo_bin("husker").unwrap();
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
+    let output = command
+        .args(["--config", config.to_str().unwrap()])
+        .args(["--output", "json", "config", "check"])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "firecracker_bin")
+        .unwrap()
+        .clone()
+}
+
+/// Checking a configuration must not run the program it names.
+#[cfg(all(target_os = "linux", feature = "linux-net"))]
+#[test]
+fn the_configured_firecracker_is_checked_without_being_run() {
+    let (dir, config) = valid_config_fixture();
+    let check = firecracker_check(&config);
+    assert_eq!(check["status"], "ok", "{check}");
+    assert!(!dir.path().join("was-run").exists(), "Firecracker was run");
+}
+
+/// The daemon falls back to the copy husker downloads into its data directory,
+/// so the check must not call that install missing.
+#[cfg(all(target_os = "linux", feature = "linux-net"))]
+#[test]
+fn a_firecracker_installed_in_the_data_directory_is_found() {
+    let (dir, config) = valid_config_fixture();
+    let bin = dir.path().join("data").join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    write_program(&bin.join("firecracker"));
+    let text = fs::read_to_string(&config).unwrap();
+    let absolute = format!("{:?}", dir.path().join("firecracker"));
+    assert!(text.contains(&absolute));
+    // A name no PATH holds, so only the data directory can answer.
+    let named = text.replace(&absolute, "\"firecracker-husker-test-absent\"");
+    fs::write(&config, named).unwrap();
+
+    let check = firecracker_check(&config);
+    assert_eq!(check["status"], "ok", "{check}");
+    assert!(
+        check["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("data/bin/firecracker"),
+        "{check}"
+    );
+}
+
+/// Running a bare name skips PATH entries that lack an execute permission, so
+/// the check must name the binary behind them that really runs.
+#[cfg(all(target_os = "linux", feature = "linux-net"))]
+#[test]
+fn a_firecracker_without_execute_permission_is_skipped_on_the_path() {
+    let (dir, config) = valid_config_fixture();
+    let blocked = dir.path().join("blocked");
+    let usable = dir.path().join("usable");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::create_dir_all(&usable).unwrap();
+    fs::write(blocked.join("firecracker"), b"not a program").unwrap();
+    write_program(&usable.join("firecracker"));
+    let absolute = format!("{:?}", dir.path().join("firecracker"));
+    let text = fs::read_to_string(&config).unwrap();
+    assert!(text.contains(&absolute));
+    fs::write(&config, text.replace(&absolute, "\"firecracker\"")).unwrap();
+
+    let path = std::env::join_paths([&blocked, &usable]).unwrap();
+    let check = firecracker_check_with_path(&config, Some(&path));
+
+    assert_eq!(check["status"], "ok", "{check}");
+    let expected = usable.join("firecracker").display().to_string();
+    assert!(
+        check["message"].as_str().unwrap().contains(&expected),
+        "{check}"
+    );
+
+    let blocked_file = format!("{:?}", blocked.join("firecracker"));
+    fs::write(&config, text.replace(&absolute, &blocked_file)).unwrap();
+    let check = firecracker_check(&config);
+    assert_eq!(check["status"], "fail", "{check}");
+    assert!(
+        check["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("not executable"),
+        "{check}"
+    );
 }

@@ -2626,7 +2626,8 @@ async fn snapshot_roundtrip_create_list_get_delete() {
     assert_eq!(snapshot.name, "snap-1");
     assert_eq!(snapshot.source_vm_name, "stopped-vm");
 
-    let snapshot_path = data_dir.join("images/snapshots/snap-1.ext4");
+    let snapshot_path = PathBuf::from(&snapshot.file_path);
+    assert!(snapshot_path.starts_with(data_dir.join("images/snapshots")));
     assert!(snapshot_path.exists());
     assert_eq!(std::fs::read(&snapshot_path).unwrap(), b"snapshot-data");
 
@@ -2705,7 +2706,8 @@ async fn image_roundtrip_import_list_get_export_delete() {
     assert_eq!(imported.name, "ubuntu-base");
     assert_eq!(imported.format, "ext4");
 
-    let catalog_path = data_dir.join("images/catalog/ubuntu-base.ext4");
+    let catalog_path = PathBuf::from(&imported.file_path);
+    assert!(catalog_path.starts_with(data_dir.join("images/catalog")));
     assert!(catalog_path.exists());
     assert_eq!(std::fs::read(&catalog_path).unwrap(), b"image-rootfs-data");
 
@@ -4730,7 +4732,7 @@ mod kernel_args_composition {
         assert_eq!(
             cfg.kernel_args.as_deref(),
             Some(
-                "console=hvc0 root=/dev/vda rw init=/sbin/init init_on_free=1 husker.share=fs0=/src:ro husker.share=fs1=/out"
+                "console=hvc0 root=/dev/vda rw init=/sbin/init init_on_free=1 husker.exit=poweroff husker.share=fs0=/src:ro husker.share=fs1=/out"
             )
         );
         assert_eq!(cfg.host_shares.len(), 2);
@@ -4969,16 +4971,18 @@ mod kernel_args_composition {
             )
             .unwrap();
         let mock = MockVmm::new();
-        let core = HuskerCore::new(
-            mock.clone(),
-            StateStore::open(&path).unwrap(),
-            StorageConfig {
-                data_dir: data.clone(),
-                state_dir: tmp.path().join("state"),
-            },
-            runtime,
-        )
-        .with_default_images(Some(kernel), None, None);
+        let core = Arc::new(
+            HuskerCore::new(
+                mock.clone(),
+                StateStore::open(&path).unwrap(),
+                StorageConfig {
+                    data_dir: data.clone(),
+                    state_dir: tmp.path().join("state"),
+                },
+                runtime,
+            )
+            .with_default_images(Some(kernel), None, None),
+        );
         let error = core.create_reserved_job_vm(job.id).await.unwrap_err();
         assert!(
             error.to_string().contains("kernel"),
@@ -5054,16 +5058,18 @@ mod kernel_args_composition {
             )
             .unwrap();
         let mock = MockVmm::new();
-        let core = HuskerCore::new(
-            mock.clone(),
-            StateStore::open(&path).unwrap(),
-            StorageConfig {
-                data_dir: data.clone(),
-                state_dir: tmp.path().join("state"),
-            },
-            runtime,
-        )
-        .with_default_images(Some(kernel), None, None);
+        let core = Arc::new(
+            HuskerCore::new(
+                mock.clone(),
+                StateStore::open(&path).unwrap(),
+                StorageConfig {
+                    data_dir: data.clone(),
+                    state_dir: tmp.path().join("state"),
+                },
+                runtime,
+            )
+            .with_default_images(Some(kernel), None, None),
+        );
         // Validation passes; the UUID binding and its host resource lease are
         // the first durable allocation, and their shared transaction fails.
         rusqlite::Connection::open(&path)
@@ -5157,18 +5163,20 @@ mod kernel_args_composition {
                 fail_prepare,
                 ..Default::default()
             });
-            let core = HuskerCore::new(
-                mock.clone(),
-                StateStore::open(&path).unwrap(),
-                StorageConfig {
-                    data_dir: data.clone(),
-                    state_dir: tmp.path().join("state"),
-                },
-                runtime.clone(),
-            )
-            .with_default_images(Some(kernel.clone()), None, Some(initrd))
-            .with_embedded_agent(b"must not refresh")
-            .with_storage_driver(driver.clone());
+            let core = Arc::new(
+                HuskerCore::new(
+                    mock.clone(),
+                    StateStore::open(&path).unwrap(),
+                    StorageConfig {
+                        data_dir: data.clone(),
+                        state_dir: tmp.path().join("state"),
+                    },
+                    runtime.clone(),
+                )
+                .with_default_images(Some(kernel.clone()), None, Some(initrd))
+                .with_embedded_agent(b"must not refresh")
+                .with_storage_driver(driver.clone()),
+            );
             let core = Arc::new(core);
             let result = if corrupt_kernel || fail_prepare {
                 core.create_reserved_job_vm(job.id).await

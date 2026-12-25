@@ -481,7 +481,10 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// is not confirmed cleanup. Replayed Preparing jobs are never re-executed.
     /// Private boot inputs stay owned until VM destruction and worker cleanup.
     #[cfg(unix)]
-    pub async fn create_reserved_job_vm(&self, id: Uuid) -> Result<VmRecord, CoreError> {
+    pub async fn create_reserved_job_vm(self: &Arc<Self>, id: Uuid) -> Result<VmRecord, CoreError>
+    where
+        B: 'static,
+    {
         let _lifecycle = self.job_lifecycle_lock(id).lock_owned().await;
         let job = self
             .state

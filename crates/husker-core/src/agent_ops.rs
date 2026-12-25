@@ -287,10 +287,12 @@ impl<B: VmmBackend> HuskerCore<B> {
                 delay
             };
             if now + delay >= deadline {
+                let (detail, next_step) = self.boot_failure_context(name);
                 return Err(CoreError::Agent(
                     crate::agent_client::AgentError::NotReady {
                         timeout,
-                        detail: self.boot_failure_detail(name),
+                        detail,
+                        next_step,
                     },
                 ));
             }
@@ -298,36 +300,38 @@ impl<B: VmmBackend> HuskerCore<B> {
         }
     }
 
-    /// Diagnostic suffix for a boot/agent-readiness failure: the tail of the
-    /// guest serial console plus a pointer to the full log. Appended to
-    /// readiness errors so a failed boot is diagnosable from the error alone,
-    /// instead of leaving the user to discover `husker logs` on their own.
-    /// Returns an empty string if the VM record is gone (nothing to point at).
-    fn boot_failure_detail(&self, name: &str) -> String {
+    /// What a boot/agent-readiness failure can show: the tail of the guest
+    /// serial console with any remedy it names, and a pointer to the full log.
+    /// A failed boot is then diagnosable from the error alone, instead of
+    /// leaving the user to discover `husker logs` on their own. Both are empty
+    /// if the VM record is gone (nothing to point at).
+    fn boot_failure_context(&self, name: &str) -> (String, Option<String>) {
         let Ok(record) = self.lookup_vm(name) else {
-            return String::new();
+            return (String::new(), None);
         };
         if record.boot_mode == BootKind::MacOs {
-            return macos_guest::macos_boot_failure_hint();
+            return (macos_guest::macos_boot_failure_hint(), None);
         }
         let Ok(path) = self.serial_log_path(name) else {
-            return String::new();
+            return (String::new(), None);
         };
-        match tail_last_lines(&path, BOOT_FAILURE_SERIAL_TAIL_LINES) {
+        let detail = match tail_last_lines(&path, BOOT_FAILURE_SERIAL_TAIL_LINES) {
             Some(tail) => {
-                let module_hint = kernel_module_mismatch_hint(&tail)
+                let console_hint = boot_console_hint(&tail)
                     .map(|h| format!("\nhint: {h}"))
                     .unwrap_or_default();
                 format!(
-                    "\n--- guest serial console (last {BOOT_FAILURE_SERIAL_TAIL_LINES} lines) ---\n{tail}\n\
-                     hint: run `husker logs --source serial {name}` for the full guest console{module_hint}",
+                    "\n--- guest serial console (last {BOOT_FAILURE_SERIAL_TAIL_LINES} lines) ---\n{tail}{console_hint}"
                 )
             }
-            None => format!(
-                "\nhint: the guest serial console has no output yet; \
-                 run `husker logs --source serial {name}` to inspect it",
-            ),
-        }
+            None => "\nthe guest serial console had no output".into(),
+        };
+        (
+            detail,
+            Some(format!(
+                "run `husker logs --source serial {name}` for the full guest console"
+            )),
+        )
     }
 
     /// Single-attempt readiness probe (for the `/ready` endpoint): connect and

@@ -1,5 +1,6 @@
 //! Development-computer workflow over the existing context and VM contracts.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,8 +20,11 @@ use crate::vm_creation::{VmCreationIntent, VmRequestArgs, plan_vm_creation};
 const PROVISION: &str = include_str!("../../../guest/dev/provision.sh");
 const CHECK: &str = "set -eu; git --version; node --version; python3 --version; RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo rustc --version; codex --version; runuser -u developer -- claude --version; docker info >/dev/null; test -d /workspace; cat /etc/husker/dev-manifest.txt";
 const START_DOCKER: &str = "set -eu; mkdir -p /var/log/husker; if ! docker info >/dev/null 2>&1; then nohup dockerd </dev/null >/var/log/husker/docker.log 2>&1 & fi; n=0; until docker info >/dev/null 2>&1; do n=$((n+1)); if [ \"$n\" -ge 60 ]; then cat /var/log/husker/docker.log >&2; exit 1; fi; sleep 1; done";
+const CLEAN: &str = "rm -rf /var/lib/husker/sessions /root/.codex /root/.claude /home/developer/.codex /home/developer/.claude; sync";
+/// The daemon's limit for resource names.
+const MAX_IMAGE_NAME_LEN: usize = 64;
 
-fn segment(name: &str) -> Result<&str> {
+pub(crate) fn segment(name: &str) -> Result<&str> {
     ensure!(
         !name.is_empty()
             && name.len() <= 128
@@ -33,7 +37,7 @@ fn segment(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-fn exec_request(
+pub(crate) fn exec_request(
     command: Vec<String>,
     workdir: Option<String>,
     timeout: u64,
@@ -50,7 +54,7 @@ fn exec_request(
     })
 }
 
-fn display(output: OutputFormat, action: &str, vm: &str, field: &str, value: Value) {
+pub(crate) fn display(output: OutputFormat, action: &str, vm: &str, field: &str, value: Value) {
     let mut result = json!({"status": "ok", "action": action.replace(' ', "-"), "vm": vm});
     result[field] = value;
     crate::print_output(
@@ -119,7 +123,7 @@ pub(crate) async fn start_session(
                 let (k, v) = s.split_once('=').expect("validated env");
                 (k.to_string(), v.to_string())
             })
-            .collect::<std::collections::HashMap<_, _>>(),
+            .collect::<HashMap<_, _>>(),
     );
     request.secret_env = crate::build_secret_env(&secret)?;
     let info: SessionInfo = daemon
@@ -275,7 +279,7 @@ pub(crate) async fn events(
     }
 }
 
-async fn create(
+pub(crate) async fn create(
     target: &DaemonTarget,
     config_path: Option<&Path>,
     name: &str,
@@ -312,20 +316,16 @@ async fn create(
         .execute(target.daemon())
         .await?;
     if !response.status().is_success() {
-        return Err(target
-            .daemon()
-            .error(response, "development VM")
-            .await
-            .into());
+        return Err(target.daemon().error(response, "VM").await.into());
     }
     Ok(response.json().await?)
 }
 
-async fn run_script(
+pub(crate) async fn run_script(
     daemon: &DaemonClient,
     name: &str,
     script: &str,
-    env: std::collections::HashMap<String, String>,
+    env: HashMap<String, String>,
 ) -> Result<husker_api::ExecResponse> {
     let mut request = exec_request(vec!["sh".into(), "-c".into(), script.into()], None, 3600)?;
     request.env = env;
@@ -337,6 +337,86 @@ async fn run_script(
         result.stderr
     );
     Ok(result)
+}
+
+/// How to turn a base image into a prepared catalog image.
+pub(crate) struct ImageRecipe {
+    /// Names the builder VM: `<kind>-builder-<random>`.
+    pub(crate) kind: &'static str,
+    pub(crate) image: String,
+    pub(crate) base: String,
+    pub(crate) cpus: u32,
+    pub(crate) memory: u32,
+    pub(crate) disk_size: String,
+    /// Guest scripts and their environment, run in order as root. The last one
+    /// leaves no credentials or sessions behind and syncs the disk.
+    pub(crate) steps: Vec<(&'static str, HashMap<String, String>)>,
+}
+
+/// Provision a disposable builder VM and commit its stopped disk as an image.
+/// Returns the builder's name and the daemon's image record. A failed step
+/// retains the builder for inspection.
+pub(crate) async fn prepare_image(
+    target: &DaemonTarget,
+    config_path: Option<&Path>,
+    recipe: ImageRecipe,
+) -> Result<(String, Value)> {
+    let daemon = target.daemon();
+    let image = recipe.image;
+    segment(&image)?;
+    // The daemon checks the name only when it commits the finished disk.
+    ensure!(
+        image.len() <= MAX_IMAGE_NAME_LEN,
+        "image name exceeds {MAX_IMAGE_NAME_LEN} characters"
+    );
+    // Refuse before allocating a builder; image names are immutable.
+    let existing = daemon
+        .send(daemon.get(format!("/v1/images/{image}")))
+        .await?;
+    ensure!(
+        existing.status() == reqwest::StatusCode::NOT_FOUND,
+        "image '{image}' exists or could not be checked; choose a new versioned image name"
+    );
+    let name = format!(
+        "{}-builder-{}",
+        recipe.kind,
+        &uuid::Uuid::new_v4().to_string()[..8]
+    );
+    create(
+        target,
+        config_path,
+        &name,
+        &recipe.base,
+        recipe.cpus,
+        recipe.memory,
+        recipe.disk_size,
+    )
+    .await?;
+    eprintln!("Preparing image '{image}' in {name}; this downloads packages");
+    for (script, env) in recipe.steps {
+        run_script(daemon, &name, script, env).await?;
+    }
+    let response = daemon
+        .send(daemon.post(format!("/v1/vms/{name}/stop")))
+        .await?;
+    if !response.status().is_success() {
+        return Err(daemon.error(response, "stop image builder").await.into());
+    }
+    let result: Value = daemon
+        .execute_json(
+            daemon
+                .post(format!("/v1/vms/{name}/commit-image"))
+                .json(&json!({"name":image})),
+            "commit prepared image",
+        )
+        .await?;
+    let response = daemon
+        .send(daemon.delete(format!("/v1/vms/{name}")))
+        .await?;
+    if !response.status().is_success() {
+        return Err(daemon.error(response, "remove image builder").await.into());
+    }
+    Ok((name, result))
 }
 
 pub(crate) async fn development(
@@ -357,47 +437,30 @@ pub(crate) async fn development(
             codex,
             claude,
         } => {
-            segment(&image)?;
-            // Refuse before allocating a builder; image names are immutable.
-            let existing = daemon
-                .send(daemon.get(format!("/v1/images/{image}")))
-                .await?;
-            ensure!(
-                existing.status() == reqwest::StatusCode::NOT_FOUND,
-                "image '{image}' exists or could not be checked; choose a new versioned image name"
-            );
-            let name = format!("dev-builder-{}", &uuid::Uuid::new_v4().to_string()[..8]);
-            create(target, config_path, &name, &base, cpus, memory, disk_size).await?;
-            let env = std::collections::HashMap::from([
+            let env = HashMap::from([
                 ("HUSKER_DEV_RUST_TOOLCHAIN".into(), rust),
                 ("HUSKER_DEV_CODEX_VERSION".into(), codex),
                 ("HUSKER_DEV_CLAUDE_VERSION".into(), claude),
             ]);
-            eprintln!("Preparing image '{image}' in {name}; this downloads development tools");
-            run_script(daemon, &name, PROVISION, env).await?;
-            run_script(daemon, &name, START_DOCKER, Default::default()).await?;
-            run_script(daemon, &name, CHECK, Default::default()).await?;
-            run_script(daemon, &name, "rm -rf /var/lib/husker/sessions /root/.codex /root/.claude /home/developer/.codex /home/developer/.claude; sync", Default::default()).await?;
-            let response = daemon
-                .send(daemon.post(format!("/v1/vms/{name}/stop")))
-                .await?;
-            if !response.status().is_success() {
-                return Err(daemon.error(response, "stop image builder").await.into());
-            }
-            let result: Value = daemon
-                .execute_json(
-                    daemon
-                        .post(format!("/v1/vms/{name}/commit-image"))
-                        .json(&json!({"name":image})),
-                    "commit prepared image",
-                )
-                .await?;
-            let response = daemon
-                .send(daemon.delete(format!("/v1/vms/{name}")))
-                .await?;
-            if !response.status().is_success() {
-                return Err(daemon.error(response, "remove image builder").await.into());
-            }
+            let (name, result) = prepare_image(
+                target,
+                config_path,
+                ImageRecipe {
+                    kind: "dev",
+                    image,
+                    base,
+                    cpus,
+                    memory,
+                    disk_size,
+                    steps: vec![
+                        (PROVISION, env),
+                        (START_DOCKER, HashMap::new()),
+                        (CHECK, HashMap::new()),
+                        (CLEAN, HashMap::new()),
+                    ],
+                },
+            )
+            .await?;
             display(output, "dev prepare", &name, "result", result);
             Ok(())
         }

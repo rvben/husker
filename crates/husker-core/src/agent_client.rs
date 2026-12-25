@@ -8,7 +8,7 @@ use husker_agent_proto::{
     ShellResizeRequest, ShellStartRequest, WriteFileRequest, base64_decode, base64_encode,
     read_message, write_message,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -46,14 +46,22 @@ pub enum AgentError {
          current husker-agent, or send the file in one write."
     )]
     AppendUnsupported { reported: u32, required: u32 },
-    #[error("agent not ready after {timeout:?}{detail}")]
+    #[error("agent not ready after {timeout:?}{detail}{}", hint_line(next_step.as_deref()))]
     NotReady {
         timeout: Duration,
-        /// Diagnostic context appended to the message (e.g. the guest serial
-        /// console tail and a pointer to the full log). Empty when the lower
-        /// level that produced the error has no access to the VM's logs.
+        /// The evidence appended to the message, such as the guest serial
+        /// console tail. Empty when the lower level that produced the error
+        /// has no access to the VM's logs.
         detail: String,
+        /// Where to look next. It names the log of a VM that exists, so a
+        /// caller that destroys the VM replaces or drops it.
+        next_step: Option<String>,
     },
+}
+
+fn hint_line(hint: Option<&str>) -> String {
+    hint.map(|hint| format!("\nhint: {hint}"))
+        .unwrap_or_default()
 }
 
 /// Classify a refusal by the code the agent reports. An agent that sends a
@@ -170,6 +178,7 @@ where
         tokio::time::timeout(timeout, self.session_request_inner(request)).await
             .map_err(|_| AgentError::NotReady { timeout,
                 detail: ": guest session operation timed out; inspect session status before retrying a start".into(),
+                next_step: None,
             })?
     }
 
@@ -413,10 +422,7 @@ where
         &mut self,
     ) -> Result<husker_agent_proto::GuestInfoResponse, AgentError> {
         write_message(&mut self.stream, &AgentRequest::GuestInfo).await?;
-        let response: AgentResponse = read_message(&mut self.stream)
-            .await?
-            .ok_or(AgentError::UnexpectedResponse)?;
-        match response {
+        match read_reply(&mut self.stream).await? {
             AgentResponse::GuestInfo(info) => {
                 warn_on_protocol_mismatch(info.protocol_version);
                 self.cached_protocol_version = Some(info.protocol_version);
@@ -675,6 +681,50 @@ where
         }
     }
 
+    /// Begin a Protocol v9 raw binary file upload stream, taking ownership of
+    /// this connection until [`AgentFileWriter::finish`] completes.
+    pub async fn write_file_stream_start(
+        mut self,
+        path: &str,
+        mode: Option<u32>,
+    ) -> Result<AgentFileWriter<S>, AgentError> {
+        let request = AgentRequest::WriteFileStream(husker_agent_proto::WriteFileStreamRequest {
+            path: path.into(),
+            mode,
+        });
+        write_message(&mut self.stream, &request).await?;
+        match read_reply(&mut self.stream).await? {
+            AgentResponse::WriteFileStreamReady => Ok(AgentFileWriter { connection: self }),
+            AgentResponse::Error(e) => Err(refusal(e)),
+            _ => Err(AgentError::UnexpectedResponse),
+        }
+    }
+
+    /// Begin a Protocol v9 raw binary file download stream, taking ownership of
+    /// this connection until EOF or drop.
+    pub async fn read_file_stream_start(
+        mut self,
+        path: &str,
+        offset: u64,
+    ) -> Result<AgentFileReader<S>, AgentError> {
+        let request = AgentRequest::ReadFileStream(husker_agent_proto::ReadFileStreamRequest {
+            path: path.into(),
+            offset,
+        });
+        write_message(&mut self.stream, &request).await?;
+        match read_reply(&mut self.stream).await? {
+            AgentResponse::ReadFileStreamMeta(meta) => Ok(AgentFileReader {
+                connection: self,
+                total_size: meta.total_size,
+                modified_nanos: meta.modified_nanos,
+                bytes_received: 0,
+                finished: false,
+            }),
+            AgentResponse::Error(e) => Err(refusal(e)),
+            _ => Err(AgentError::UnexpectedResponse),
+        }
+    }
+
     /// Start an interactive shell session.
     ///
     /// After calling this, use `shell_send`, `shell_recv`, and `shell_resize`
@@ -815,6 +865,196 @@ pub enum ExecStreamEvent {
     Exit(i32),
 }
 
+/// Read an answer the guest gives without delay, with a deadline on its arrival:
+/// `read_message` itself waits without limit for a message to begin.
+async fn read_reply<S>(stream: &mut S) -> Result<AgentResponse, AgentError>
+where
+    S: AsyncRead + Unpin,
+{
+    let limit = husker_agent_proto::default_read_timeout();
+    tokio::time::timeout(limit, read_message(stream))
+        .await
+        .map_err(|_| {
+            AgentError::Protocol(husker_agent_proto::ProtocolError::ReadTimeout {
+                declared: 4,
+                timeout_secs: limit.as_secs(),
+            })
+        })??
+        .ok_or(AgentError::UnexpectedResponse)
+}
+
+/// Active Protocol v9 raw binary file writer over a dedicated vsock connection.
+pub struct AgentFileWriter<S> {
+    connection: AgentConnection<S>,
+}
+
+impl<S> AgentFileWriter<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    /// If a write fails because the guest closed the stream early (e.g. disk
+    /// full), try reading a final `AgentResponse::Error` frame so the caller
+    /// gets the guest's real error instead of a generic broken pipe.
+    async fn surface_guest_error_or(&mut self, io_err: std::io::Error) -> AgentError {
+        if let Ok(Ok(Some(AgentResponse::Error(e)))) = tokio::time::timeout(
+            Duration::from_millis(200),
+            read_message::<AgentResponse, _>(&mut self.connection.stream),
+        )
+        .await
+        {
+            return refusal(e);
+        }
+        AgentError::Protocol(husker_agent_proto::ProtocolError::Io(io_err))
+    }
+
+    /// Send raw bytes, splitting into `<= FILE_STREAM_CHUNK_BYTES` frames.
+    pub async fn write_chunk(&mut self, data: &[u8]) -> Result<(), AgentError> {
+        let io_timeout = husker_agent_proto::default_read_timeout();
+        for piece in data.chunks(husker_agent_proto::FILE_STREAM_CHUNK_BYTES) {
+            let write_fut = async {
+                self.connection
+                    .stream
+                    .write_all(&(piece.len() as u32).to_be_bytes())
+                    .await?;
+                self.connection.stream.write_all(piece).await
+            };
+            match tokio::time::timeout(io_timeout, write_fut).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(self.surface_guest_error_or(e).await),
+                Err(_) => {
+                    return Err(AgentError::Protocol(
+                        husker_agent_proto::ProtocolError::ReadTimeout {
+                            declared: piece.len(),
+                            timeout_secs: io_timeout.as_secs(),
+                        },
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Terminate the stream, wait for the guest to flush/chmod, and return the
+    /// total bytes written.
+    pub async fn finish(mut self) -> Result<u64, AgentError> {
+        let io_timeout = husker_agent_proto::default_read_timeout();
+        let finish_write = async {
+            self.connection
+                .stream
+                .write_all(&0u32.to_be_bytes())
+                .await?;
+            self.connection.stream.flush().await
+        };
+        match tokio::time::timeout(io_timeout, finish_write).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(self.surface_guest_error_or(e).await),
+            Err(_) => {
+                return Err(AgentError::Protocol(
+                    husker_agent_proto::ProtocolError::ReadTimeout {
+                        declared: 4,
+                        timeout_secs: io_timeout.as_secs(),
+                    },
+                ));
+            }
+        }
+        match read_reply(&mut self.connection.stream).await? {
+            AgentResponse::WriteFile(r) => Ok(r.bytes_written),
+            AgentResponse::Error(e) => Err(refusal(e)),
+            _ => Err(AgentError::UnexpectedResponse),
+        }
+    }
+}
+
+/// Active Protocol v9 raw binary file reader over a dedicated vsock connection.
+pub struct AgentFileReader<S> {
+    connection: AgentConnection<S>,
+    total_size: u64,
+    modified_nanos: Option<u64>,
+    bytes_received: u64,
+    finished: bool,
+}
+
+impl<S> AgentFileReader<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    pub fn total_size(&self) -> u64 {
+        self.total_size
+    }
+
+    pub fn modified_nanos(&self) -> Option<u64> {
+        self.modified_nanos
+    }
+
+    /// Read the next raw binary chunk, returning `Ok(None)` only after the
+    /// zero-length terminator AND matching [`AgentResponse::ReadFileStreamDone`]
+    /// integrity trailer have been received.
+    pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, AgentError> {
+        if self.finished {
+            return Ok(None);
+        }
+        let chunk_timeout = husker_agent_proto::default_read_timeout();
+        let len = tokio::time::timeout(chunk_timeout, self.connection.stream.read_u32())
+            .await
+            .map_err(|_| {
+                AgentError::Protocol(husker_agent_proto::ProtocolError::ReadTimeout {
+                    declared: 4,
+                    timeout_secs: chunk_timeout.as_secs(),
+                })
+            })?
+            .map_err(husker_agent_proto::ProtocolError::Io)? as usize;
+
+        if len == 0 {
+            match read_reply(&mut self.connection.stream).await? {
+                AgentResponse::ReadFileStreamDone { bytes_sent } => {
+                    if bytes_sent != self.bytes_received {
+                        return Err(AgentError::Agent(format!(
+                            "file stream byte count mismatch: guest sent {bytes_sent}, host received {}",
+                            self.bytes_received
+                        )));
+                    }
+                    self.finished = true;
+                    return Ok(None);
+                }
+                AgentResponse::Error(e) => return Err(refusal(e)),
+                _ => return Err(AgentError::UnexpectedResponse),
+            }
+        }
+
+        if len > husker_agent_proto::FILE_STREAM_CHUNK_BYTES {
+            return Err(AgentError::Protocol(
+                husker_agent_proto::ProtocolError::MessageTooLarge { size: len },
+            ));
+        }
+
+        let mut buf = Vec::with_capacity(len);
+        tokio::time::timeout(chunk_timeout, async {
+            let mut limited = (&mut self.connection.stream).take(len as u64);
+            while buf.len() < len {
+                let n = limited.read_buf(&mut buf).await?;
+                if n == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated read stream chunk",
+                    ));
+                }
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .map_err(|_| {
+            AgentError::Protocol(husker_agent_proto::ProtocolError::ReadTimeout {
+                declared: len,
+                timeout_secs: chunk_timeout.as_secs(),
+            })
+        })?
+        .map_err(husker_agent_proto::ProtocolError::Io)?;
+
+        self.bytes_received = self.bytes_received.saturating_add(buf.len() as u64);
+        Ok(Some(buf))
+    }
+}
+
 /// Events received during a shell session.
 #[derive(Debug)]
 pub enum ShellEvent {
@@ -865,5 +1105,68 @@ mod tests {
             AgentConnection::new(client_io2).with_protocol_cache(Arc::clone(&cache), vm_id);
         assert_eq!(conn2.protocol_version().await.unwrap(), PROTOCOL_VERSION);
         assert_eq!(guest_info_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn file_stream_client_round_trips_against_real_agent() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("client-stream.bin");
+        let path_str = path.to_string_lossy().into_owned();
+        let payload: Vec<u8> = (0..(husker_agent_proto::FILE_STREAM_CHUNK_BYTES + 4096))
+            .map(|i| (i % 251) as u8)
+            .collect();
+
+        let (client_io, agent_io) = tokio::io::duplex(64 * 1024);
+        let agent = tokio::spawn(async move { husker_agent::handle_connection(agent_io).await });
+        let mut writer = AgentConnection::new(client_io)
+            .write_file_stream_start(&path_str, Some(0o600))
+            .await
+            .unwrap();
+        writer.write_chunk(&payload).await.unwrap();
+        assert_eq!(writer.finish().await.unwrap(), payload.len() as u64);
+        agent.await.unwrap().unwrap();
+
+        let (client_io, agent_io) = tokio::io::duplex(64 * 1024);
+        let agent = tokio::spawn(async move { husker_agent::handle_connection(agent_io).await });
+        let mut reader = AgentConnection::new(client_io)
+            .read_file_stream_start(&path_str, 0)
+            .await
+            .unwrap();
+        assert_eq!(reader.total_size(), payload.len() as u64);
+        let mut got = Vec::new();
+        while let Some(chunk) = reader.next_chunk().await.unwrap() {
+            got.extend_from_slice(&chunk);
+        }
+        assert_eq!(got, payload);
+        drop(reader);
+        agent.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_that_never_answers_a_file_stream_is_given_up_on() {
+        let (client_io, _silent_guest) = tokio::io::duplex(64 * 1024);
+        let info = AgentConnection::new(client_io).guest_info().await;
+        assert!(matches!(info, Err(AgentError::Protocol(_))));
+
+        let (client_io, _silent_guest) = tokio::io::duplex(64 * 1024);
+        let write = AgentConnection::new(client_io)
+            .write_file_stream_start("/f", None)
+            .await;
+        assert!(matches!(write, Err(AgentError::Protocol(_))));
+
+        let (client_io, _silent_guest) = tokio::io::duplex(64 * 1024);
+        let read = AgentConnection::new(client_io)
+            .read_file_stream_start("/f", 0)
+            .await;
+        assert!(matches!(read, Err(AgentError::Protocol(_))));
+
+        let (client_io, _silent_guest) = tokio::io::duplex(64 * 1024);
+        let writer = AgentFileWriter {
+            connection: AgentConnection::new(client_io),
+        };
+        assert!(matches!(
+            writer.finish().await,
+            Err(AgentError::Protocol(_))
+        ));
     }
 }

@@ -19,7 +19,7 @@ pub struct MountSpec {
     pub source: &'static str,
     pub target: &'static str,
     pub fstype: &'static str,
-    /// A critical mount failing aborts init (the supervisor reboots the guest);
+    /// A critical mount failing aborts init (the supervisor ends the guest);
     /// a best-effort mount failing is logged and skipped.
     pub critical: bool,
 }
@@ -109,6 +109,22 @@ pub fn mount_proc() {
     }) {
         warn!("could not mount /proc early: {e}");
     }
+}
+
+/// The kernel's log buffer through `syslog(2)` (`SYSLOG_ACTION_READ_ALL`),
+/// which needs no mounted `/dev` or `/proc`. `None` when it cannot be read.
+pub fn read_kernel_log() -> Option<String> {
+    const SYSLOG_ACTION_READ_ALL: libc::c_int = 3;
+    const SYSLOG_ACTION_SIZE_BUFFER: libc::c_int = 10;
+    // SAFETY: SIZE_BUFFER ignores the buffer arguments.
+    let size = unsafe { libc::klogctl(SYSLOG_ACTION_SIZE_BUFFER, std::ptr::null_mut(), 0) };
+    let capacity = usize::try_from(size).ok().filter(|&n| n > 0)?;
+    let mut buffer = vec![0u8; capacity];
+    // SAFETY: the kernel writes at most `size` bytes into `buffer`, which
+    // holds that many.
+    let read = unsafe { libc::klogctl(SYSLOG_ACTION_READ_ALL, buffer.as_mut_ptr().cast(), size) };
+    buffer.truncate(usize::try_from(read).ok()?);
+    Some(String::from_utf8_lossy(&buffer).into_owned())
 }
 
 /// Mount the pseudo-filesystems. Returns `Err` only when a *critical* mount fails
@@ -466,17 +482,20 @@ fn mount_volume_if_present() {
     }
 }
 
-/// Reboot the guest immediately. Used when a critical init step fails: the host
-/// observes the VM exit and reports it, rather than the guest half-booting and
-/// accepting vsock while workloads mysteriously fail. Never returns.
-pub fn reboot_now() -> ! {
-    // SAFETY: sync() and reboot(RB_AUTOBOOT) take no pointers; reboot only
-    // returns on error.
-    unsafe {
-        libc::sync();
-        libc::reboot(libc::RB_AUTOBOOT);
-    }
-    // If reboot somehow returns, PID 1 must never exit - spin instead.
+/// End the guest immediately, with the power action the host named in
+/// `husker.exit=` as the one its VMM exits on (a reboot restarts a QEMU guest
+/// in place, and a power-off only halts a Firecracker one). Used when the
+/// guest cannot be set up: the host observes the VM exit and reports it,
+/// rather than the guest half-booting and accepting vsock while workloads
+/// mysteriously fail. The guest ends the way a host `Shutdown` ends it
+/// (flush, root remounted read-only so the ext4 journal is clean, then the
+/// power action). Never returns.
+pub fn end_guest_now(cmdline: &str) -> ! {
+    use crate::power::{KernelPowerControl, PowerControl};
+    KernelPowerControl.apply(husker_agent_proto::GuestPowerAction::from_exit_cmdline(
+        cmdline,
+    ));
+    // If the power action fails, PID 1 must never exit - spin instead.
     loop {
         std::thread::sleep(std::time::Duration::from_secs(3600));
     }
@@ -487,11 +506,11 @@ pub fn reboot_now() -> ! {
 pub fn run(cmdline: &str) -> ! {
     info!("husker-agent running as the guest init/supervisor (husker.init=1)");
 
-    // A critical mount failing means a half-booted guest; reboot rather than
+    // A critical mount failing means a half-booted guest; end it rather than
     // serve in a broken state. Best-effort mounts are skipped inside.
     if let Err(e) = mount_all() {
-        error!("fatal init failure: {e}; rebooting guest");
-        reboot_now();
+        error!("fatal init failure: {e}; ending the guest");
+        end_guest_now(cmdline);
     }
     ensure_device_nodes();
     apply_unprivileged_device_modes(Path::new("/dev"));

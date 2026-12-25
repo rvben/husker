@@ -2,7 +2,24 @@ use super::*;
 
 impl<B: VmmBackend> HuskerCore<B> {
     /// Create a snapshot from a stopped VM.
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]).
     pub async fn create_snapshot(
+        self: &Arc<Self>,
+        req: CreateSnapshotRequest,
+    ) -> Result<SnapshotRecord, CoreError>
+    where
+        B: 'static,
+    {
+        let core = Arc::clone(self);
+        let name = req.name.clone();
+        self.run_to_completion("create snapshot", &name, async move {
+            core.create_snapshot_inner(req).await
+        })
+        .await
+    }
+
+    async fn create_snapshot_inner(
         &self,
         req: CreateSnapshotRequest,
     ) -> Result<SnapshotRecord, CoreError> {
@@ -23,19 +40,26 @@ impl<B: VmmBackend> HuskerCore<B> {
             });
         }
 
+        match self.state.get_snapshot_by_name(&req.name) {
+            Ok(_) => return Err(CoreError::SnapshotAlreadyExists(req.name)),
+            Err(husker_state::StateError::SnapshotNotFoundByName(_)) => {}
+            Err(other) => return Err(CoreError::State(other)),
+        }
+
         let source_rootfs = self.storage.vm_dir(&req.vm).join("rootfs.ext4");
         let snapshots_dir = self.storage.images_dir().join("snapshots");
         tokio::fs::create_dir_all(&snapshots_dir)
             .await
             .map_err(husker_storage::StorageError::Io)?;
 
-        let snapshot_path = snapshots_dir.join(format!("{}.ext4", req.name));
+        let id = Uuid::new_v4();
+        let snapshot_path = snapshots_dir.join(record_file_name(&req.name, id, "ext4"));
         self.storage_driver
             .clone_rootfs(&source_rootfs, &snapshot_path)
             .await?;
 
         let record = SnapshotRecord {
-            id: Uuid::new_v4(),
+            id,
             name: req.name.clone(),
             source_vm_name: req.vm,
             file_path: snapshot_path.to_string_lossy().into_owned(),
@@ -71,7 +95,21 @@ impl<B: VmmBackend> HuskerCore<B> {
     }
 
     /// Delete a snapshot by name.
-    pub async fn delete_snapshot(&self, name: &str) -> Result<(), CoreError> {
+    ///
+    /// Runs on its own task (see [`Self::run_to_completion`]).
+    pub async fn delete_snapshot(self: &Arc<Self>, name: &str) -> Result<(), CoreError>
+    where
+        B: 'static,
+    {
+        let core = Arc::clone(self);
+        let owned_name = name.to_owned();
+        self.run_to_completion("delete snapshot", name, async move {
+            core.delete_snapshot_inner(&owned_name).await
+        })
+        .await
+    }
+
+    async fn delete_snapshot_inner(&self, name: &str) -> Result<(), CoreError> {
         let snapshot = self.get_snapshot(name)?;
         match tokio::fs::remove_file(&snapshot.file_path).await {
             Ok(()) => {}

@@ -154,7 +154,8 @@ for entry in "${A}:${A_IP}" "${B}:${B_IP}"; do
 done
 
 # 9. The pool is listed; cleanup.
-api "/v1/pools" | grep -q "\"${POOL}\"" || { echo "pool missing from list" >&2; exit 1; }
+POOLS="$(api "/v1/pools")"
+grep -q "\"${POOL}\"" <<<"${POOLS}" || { echo "pool missing from list" >&2; exit 1; }
 C destroy "${A}" --yes >/dev/null
 C destroy "${B}" --yes >/dev/null
 C pool delete "${POOL}" --yes >/dev/null

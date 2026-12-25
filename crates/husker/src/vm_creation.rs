@@ -226,7 +226,8 @@ pub(crate) async fn plan_vm_creation(
         built.body.userdata = Some(script);
     }
 
-    let local_firecracker_preflight = local_target && needs_firecracker_preflight(&built.body);
+    let local_firecracker_preflight =
+        local_target && needs_firecracker_preflight(&built.body, config);
     Ok(VmCreationPlan {
         request: PlannedRequest::Create(Box::new(built.body)),
         diagnostics: built.diagnostics,
@@ -547,19 +548,24 @@ pub(crate) async fn fetch_daemon_profiles(
 /// as unknown, skips the check so the daemon's own error is the one the user
 /// sees.
 #[cfg(all(target_os = "linux", feature = "linux-net"))]
-fn needs_firecracker_preflight(body: &husker_core::CreateVmRequest) -> bool {
+fn needs_firecracker_preflight(body: &husker_core::CreateVmRequest, config: &Config) -> bool {
     let firecracker_bound = match body.vmm.as_deref() {
-        None => true,
+        None => config.vmm == husker_vmm::VmmKind::Firecracker,
         Some(vmm) => matches!(
             vmm.parse::<husker_vmm::VmmKind>(),
             Ok(husker_vmm::VmmKind::Firecracker)
         ),
     };
-    body.cloud_image.is_none() && body.macos_image.is_none() && firecracker_bound
+    // Host mounts never reach Firecracker: the daemon picks QEMU for them, or
+    // rejects a request that asks for both.
+    body.cloud_image.is_none()
+        && body.macos_image.is_none()
+        && body.mounts.is_empty()
+        && firecracker_bound
 }
 
 #[cfg(not(all(target_os = "linux", feature = "linux-net")))]
-fn needs_firecracker_preflight(_body: &husker_core::CreateVmRequest) -> bool {
+fn needs_firecracker_preflight(_body: &husker_core::CreateVmRequest, _config: &Config) -> bool {
     false
 }
 
@@ -570,39 +576,57 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "linux-net"))]
     #[test]
     fn firecracker_preflight_only_for_firecracker_bound_requests() {
+        let mut config = Config::default();
         let mut request = husker_core::CreateVmRequest {
             name: "vm".into(),
             ..Default::default()
         };
-        assert!(needs_firecracker_preflight(&request));
+        assert!(needs_firecracker_preflight(&request, &config));
+
+        config.vmm = husker_vmm::VmmKind::Qemu;
+        assert!(
+            !needs_firecracker_preflight(&request, &config),
+            "the configured backend serves a request that names none"
+        );
+        config.vmm = husker_vmm::VmmKind::Firecracker;
+        request.mounts = vec!["/host:/guest".into()];
+        assert!(
+            !needs_firecracker_preflight(&request, &config),
+            "the daemon gives a VM with host mounts to QEMU"
+        );
 
         request.vmm = Some("firecracker".into());
-        assert!(needs_firecracker_preflight(&request));
+        assert!(
+            !needs_firecracker_preflight(&request, &config),
+            "the daemon rejects host mounts on Firecracker with its own error"
+        );
+        request.mounts.clear();
+        assert!(needs_firecracker_preflight(&request, &config));
 
         request.vmm = Some("qemu".into());
-        assert!(!needs_firecracker_preflight(&request));
+        assert!(!needs_firecracker_preflight(&request, &config));
 
         request.vmm = Some("kvm".into());
         assert!(
-            !needs_firecracker_preflight(&request),
+            !needs_firecracker_preflight(&request, &config),
             "an alias the daemon accepts routes the same way as its canonical name"
         );
 
         request.vmm = Some("xen".into());
         assert!(
-            !needs_firecracker_preflight(&request),
+            !needs_firecracker_preflight(&request, &config),
             "an unknown backend is the daemon's error to report, not a missing Firecracker"
         );
 
         request.vmm = None;
         request.cloud_image = Some("/img.qcow2".into());
-        assert!(!needs_firecracker_preflight(&request));
+        assert!(!needs_firecracker_preflight(&request, &config));
 
         // The daemon rejects a macOS guest on Linux with its own error,
         // which a missing Firecracker must not mask.
         request.cloud_image = None;
         request.macos_image = Some("sonoma".into());
-        assert!(!needs_firecracker_preflight(&request));
+        assert!(!needs_firecracker_preflight(&request, &config));
     }
 
     #[test]
