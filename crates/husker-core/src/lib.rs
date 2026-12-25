@@ -5825,7 +5825,7 @@ exit "${HUSKER_FAKE_UMOUNT_EXIT:-0}"
 
         inject_network_config(
             &rootfs,
-            &["10.10.30.10".to_string()],
+            &["10.0.0.10".to_string()],
             &[(
                 "api.example.test".to_string(),
                 "198.51.100.7".parse().unwrap(),

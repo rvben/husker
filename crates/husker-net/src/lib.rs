@@ -2223,7 +2223,7 @@ mod tests {
         let rules = egress_rules_for_chain(
             "husker9",
             "172.20.0.1".parse().unwrap(),
-            &["10.10.30.10".parse().unwrap()],
+            &["10.0.0.10".parse().unwrap()],
             &[
                 EgressRule {
                     destination: "140.82.121.4".parse().unwrap(),
@@ -2231,7 +2231,7 @@ mod tests {
                     port: 443,
                 },
                 EgressRule {
-                    destination: "10.10.30.53".parse().unwrap(),
+                    destination: "10.0.0.53".parse().unwrap(),
                     protocol: EgressProtocol::Udp,
                     port: 9090,
                 },
@@ -2247,14 +2247,14 @@ mod tests {
         assert!(
             joined
                 .iter()
-                .any(|rule| { rule.contains("10.10.30.10 udp dport 53 accept") })
+                .any(|rule| { rule.contains("10.0.0.10 udp dport 53 accept") })
         );
         assert!(joined.iter().any(|rule| {
             rule.contains("140.82.121.4 tcp dport 443")
                 && rule.contains("meta mark set meta mark | 0x80000000 accept")
         }));
         assert!(joined.iter().any(|rule| {
-            rule.contains("10.10.30.53 udp dport 9090")
+            rule.contains("10.0.0.53 udp dport 9090")
                 && rule.contains("meta mark set meta mark | 0x80000000 accept")
         }));
         assert!(
@@ -2336,7 +2336,7 @@ mod tests {
 
     #[test]
     fn is_private_v4_covers_rfc1918_and_cgnat() {
-        for ip in ["10.10.30.10", "192.168.1.1", "172.20.0.1", "100.64.0.5"] {
+        for ip in ["10.0.0.10", "192.168.0.1", "172.20.0.1", "100.64.0.5"] {
             assert!(is_private_v4(ip.parse().unwrap()), "{ip} should be private");
         }
         for ip in ["1.1.1.1", "8.8.8.8", "203.0.113.5"] {
@@ -2347,16 +2347,16 @@ mod tests {
     #[test]
     fn isolation_forward_rules_deny_private_after_dns_carveout() {
         let policy = IsolationPolicy {
-            resolvers: vec!["10.10.30.10".parse().unwrap()],
+            resolvers: vec!["10.0.0.10".parse().unwrap()],
         };
         let rules = isolation_forward_rules("husker0", &policy);
         let joined: Vec<String> = rules.iter().map(|r| rule_str(r)).collect();
 
         // DNS carve-out for the private resolver on port 53, udp and tcp.
-        assert!(joined.iter().any(|r| r.contains("10.10.30.10")
+        assert!(joined.iter().any(|r| r.contains("10.0.0.10")
             && r.contains("udp dport 53")
             && r.contains("accept")));
-        assert!(joined.iter().any(|r| r.contains("10.10.30.10")
+        assert!(joined.iter().any(|r| r.contains("10.0.0.10")
             && r.contains("tcp dport 53")
             && r.contains("accept")));
         // Private-destination deny is present.
@@ -2393,7 +2393,7 @@ mod tests {
     #[test]
     fn isolation_rules_do_not_key_on_guest_source_address() {
         let policy = IsolationPolicy {
-            resolvers: vec!["10.10.30.10".parse().unwrap()],
+            resolvers: vec!["10.0.0.10".parse().unwrap()],
         };
         for rule in isolation_forward_rules("husker0", &policy)
             .iter()
@@ -2439,7 +2439,7 @@ mod tests {
     #[test]
     fn isolation_forward_rules_accept_established_before_deny() {
         let policy = IsolationPolicy {
-            resolvers: vec!["10.10.30.10".parse().unwrap()],
+            resolvers: vec!["10.0.0.10".parse().unwrap()],
         };
         let joined: Vec<String> = isolation_forward_rules("husker0", &policy)
             .iter()
@@ -2465,13 +2465,13 @@ mod tests {
     #[test]
     fn isolation_input_rules_carve_out_dns_before_host_guard() {
         let policy = IsolationPolicy {
-            resolvers: vec!["10.10.30.10".parse().unwrap()],
+            resolvers: vec!["10.0.0.10".parse().unwrap()],
         };
         let rules = isolation_input_rules("husker0", &policy);
         let joined: Vec<String> = rules.iter().map(|r| rule_str(r)).collect();
         let dns_idx = joined
             .iter()
-            .position(|r| r.contains("10.10.30.10") && r.contains("dport 53"))
+            .position(|r| r.contains("10.0.0.10") && r.contains("dport 53"))
             .expect("input DNS carve-out present");
         let guard_idx = joined
             .iter()
@@ -2597,7 +2597,7 @@ mod tests {
 
     #[test]
     fn network_addr_handles_boundary_prefixes_without_ub() {
-        let ip = Ipv4Addr::new(192, 168, 1, 5);
+        let ip = Ipv4Addr::new(192, 0, 2, 5);
         assert_eq!(network_addr(ip, 0), 0, "/0 masks to 0.0.0.0");
         assert_eq!(network_addr(ip, 32), u32::from(ip), "/32 keeps all bits");
         // Out-of-range prefixes are clamped to /32 rather than triggering an
@@ -2623,10 +2623,9 @@ mod tests {
 
     #[test]
     fn parse_route_entry_extracts_cidr_and_dev() {
-        let e =
-            parse_route_entry("192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.5")
-                .unwrap();
-        assert_eq!(e.base, Ipv4Addr::new(192, 168, 1, 0));
+        let e = parse_route_entry("192.0.2.0/24 dev wlan0 proto kernel scope link src 192.0.2.5")
+            .unwrap();
+        assert_eq!(e.base, Ipv4Addr::new(192, 0, 2, 0));
         assert_eq!(e.prefix_len, 24);
         assert_eq!(e.dev.as_deref(), Some("wlan0"));
 
@@ -2636,21 +2635,21 @@ mod tests {
         assert_eq!(host.dev.as_deref(), Some("tap0"));
 
         // The default route and non-IPv4 lines are ignored.
-        assert!(parse_route_entry("default via 192.168.1.1 dev wlan0").is_none());
+        assert!(parse_route_entry("default via 192.0.2.1 dev wlan0").is_none());
         assert!(parse_route_entry("blackhole 10.1.2.0/24").is_none());
     }
 
     #[test]
     fn find_subnet_conflict_reports_overlap_and_skips_own_and_default() {
         let routes = "\
-default via 192.168.1.1 dev eth0 proto dhcp metric 100
-192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.50
+default via 192.0.2.1 dev eth0 proto dhcp metric 100
+192.0.2.0/24 dev eth0 proto kernel scope link src 192.0.2.50
 172.30.0.0/24 dev husker0 proto kernel scope link src 172.30.0.1
 ";
         // A subnet overlapping the LAN is flagged with the offending route.
-        let hit = find_subnet_conflict((Ipv4Addr::new(192, 168, 1, 0), 24), routes, "husker0")
+        let hit = find_subnet_conflict((Ipv4Addr::new(192, 0, 2, 0), 24), routes, "husker0")
             .expect("LAN overlap must be detected");
-        assert_eq!(hit.base, Ipv4Addr::new(192, 168, 1, 0));
+        assert_eq!(hit.base, Ipv4Addr::new(192, 0, 2, 0));
         assert_eq!(hit.dev.as_deref(), Some("eth0"));
 
         // A subnet matching only husker's own bridge device is not a conflict.
