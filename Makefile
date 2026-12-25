@@ -560,8 +560,7 @@ deny:
 # Update dependencies (requires: cargo install upd)
 # Applies patch + minor Rust crate bumps only. Major bumps and non-Rust
 # ecosystems (GitHub Actions, etc.) are surfaced by check-deps and handled
-# manually: the workflow's GITHUB_TOKEN cannot push .github/workflows
-# changes, and major bumps would break the automated PR's build.
+# manually. The Dependency health workflow opens the weekly update PR.
 update-deps:
 	upd --apply --max-bump minor --lang rust
 
