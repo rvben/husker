@@ -64,7 +64,7 @@ jobs:
 
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: nextest
+          tool: nextest@0.9.143
       - name: Verify Cargo.lock is up to date
         run: cargo check --locked --workspace
 
@@ -125,7 +125,7 @@ jobs:
         shell: bash
         run: |
           uv venv "${RUNNER_TEMP}/build-venv"
-          uv pip install --python "${RUNNER_TEMP}/build-venv/bin/python" maturin ziglang cargo-zigbuild
+          uv pip install --python "${RUNNER_TEMP}/build-venv/bin/python" maturin==1.14.1 ziglang==0.17.1 cargo-zigbuild==0.24.1
           echo "${RUNNER_TEMP}/build-venv/bin" >> "$GITHUB_PATH"
 
       - name: Install maturin + wheel (macOS)
@@ -133,7 +133,7 @@ jobs:
         shell: bash
         run: |
           uv venv "${RUNNER_TEMP}/build-venv"
-          uv pip install --python "${RUNNER_TEMP}/build-venv/bin/python" maturin wheel
+          uv pip install --python "${RUNNER_TEMP}/build-venv/bin/python" maturin==1.14.1 wheel==0.48.0
           echo "${RUNNER_TEMP}/build-venv/bin" >> "$GITHUB_PATH"
 
       # x86_64 Linux embeds the x86_64-musl agent (QEMU/Firecracker cloud images).
@@ -153,7 +153,7 @@ jobs:
           # zig and cargo-zigbuild come from pip wheels in the build venv,
           # mirroring the Linux jobs, so the toolchain is pinned by the build
           # venv rather than by whatever the runner image ships.
-          uv pip install --python "${RUNNER_TEMP}/build-venv/bin/python" ziglang cargo-zigbuild
+          uv pip install --python "${RUNNER_TEMP}/build-venv/bin/python" ziglang==0.17.1 cargo-zigbuild==0.24.1
           rustup target add aarch64-unknown-linux-musl
           make build-agent-aarch64
           echo "HUSKER_EMBED_AGENT_BIN=${CARGO_TARGET_DIR}/aarch64-unknown-linux-musl/agent/husker-agent" >> "$GITHUB_ENV"
@@ -259,7 +259,7 @@ jobs:
         shell: bash
         run: |
           uv venv "${RUNNER_TEMP}/build-venv"
-          uv pip install --python "${RUNNER_TEMP}/build-venv/bin/python" maturin
+          uv pip install --python "${RUNNER_TEMP}/build-venv/bin/python" maturin==1.14.1
           echo "${RUNNER_TEMP}/build-venv/bin" >> "$GITHUB_PATH"
 
       - name: Build sdist
@@ -320,7 +320,7 @@ jobs:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
         run: |
-          uv tool run twine upload artifacts/wheel-*/*.whl artifacts/sdist/*.tar.gz
+          uv tool run --from twine==7.0.0 twine upload artifacts/wheel-*/*.whl artifacts/sdist/*.tar.gz
 
       - name: Test PyPI upload (dry run)
         if: ${{ inputs.dry_run == true && inputs.skip_pypi != true }}
@@ -328,7 +328,7 @@ jobs:
           echo "DRY RUN: Would upload to PyPI:"
           find artifacts/wheel-* -name "*.whl" -type f | sort
           find artifacts/sdist -name "*.tar.gz" -type f | sort
-          uv tool run twine check artifacts/wheel-*/*.whl artifacts/sdist/*.tar.gz
+          uv tool run --from twine==7.0.0 twine check artifacts/wheel-*/*.whl artifacts/sdist/*.tar.gz
 
       - name: Skip PyPI publishing
         if: ${{ inputs.skip_pypi == true }}
