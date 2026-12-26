@@ -29,9 +29,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
-      - run: cargo install cargo-fuzz --locked
+      - run: make ci-tools-fuzz
       - name: Fuzz ${{ matrix.target }}
-        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=180 -timeout=10
+        run: make fuzz-campaign FUZZ_TARGET=${{ matrix.target }}
       - name: Preserve crash artifacts
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

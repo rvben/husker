@@ -75,9 +75,7 @@ jobs:
         with:
           tool: nextest
       - name: Install qemu-utils for the qemu-img-backed storage tests
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-utils
+        run: make ci-deps-qemu
       - run: make test
         env:
           HUSKER_REQUIRE_QEMU_IMG: "1"
@@ -93,9 +91,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install kernel configuration dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential bc bison flex libelf-dev libssl-dev patch
+        run: make ci-deps-kernel
       - run: make test-kernel-config
 
   contracts:
@@ -159,9 +155,7 @@ jobs:
           tool: cargo-llvm-cov
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install qemu-utils for the qemu-img-backed storage tests
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-utils
+        run: make ci-deps-qemu
       - run: make coverage-ci
         env:
           HUSKER_REQUIRE_QEMU_IMG: "1"
@@ -182,7 +176,7 @@ jobs:
           toolchain: 1.100.1
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo install cargo-mutants --locked
+      - run: make ci-tools-mutants
       - run: make mutation-gate-diff
         env:
           MUTATION_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}

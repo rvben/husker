@@ -1,4 +1,4 @@
-.PHONY: test-factory-native-reaper-gated test-sdk test-dev-e2e-gated test-desktop-e2e-gated all build build-release build-agent build-agent-aarch64 build-with-agent build-release-with-agent build-deploy-with-agent build-release-macos sign-macos test test-unit test-macos test-e2e test-e2e-gated test-net-e2e-gated test-qemu-e2e-gated test-vz-cloud-e2e-gated test-vz-stop-e2e-gated test-vz-suspend-e2e-gated test-idle-policy-e2e-gated test-oci-boot-e2e-gated test-suspend-fork-e2e-gated test-pool-e2e-gated test-contracts test-failure-injection test-perf-baseline test-kernel-config coverage-ci mutation-gate mutation-gate-diff fetch-guest-images fuzz-check fuzz-smoke graceful-shutdown-drill test-linux-shutdown-drill-gated test-deploy-rollback-drill-gated chaos-tests nightly-quality lint fmt fmt-check clippy clippy-macos check check-macos check-deploy-script deploy-husker-dev clean install install-restart run-daemon update-rootfs build-initramfs test-initramfs build-kernel-image build-rootfs build-k3s-rootfs build-k3s-kernel test-k3s build-microvm-kernel audit deny lint-actions update-deps check-deps setup release-patch release-minor release-major post-release msrv
+.PHONY: test-factory-native-reaper-gated test-sdk test-dev-e2e-gated test-desktop-e2e-gated all build build-release build-agent build-agent-aarch64 build-with-agent build-release-with-agent build-deploy-with-agent build-release-macos sign-macos test test-unit test-macos test-e2e test-e2e-gated test-net-e2e-gated test-qemu-e2e-gated test-vz-cloud-e2e-gated test-vz-stop-e2e-gated test-vz-suspend-e2e-gated test-idle-policy-e2e-gated test-oci-boot-e2e-gated test-suspend-fork-e2e-gated test-pool-e2e-gated test-contracts test-failure-injection test-perf-baseline test-kernel-config coverage-ci mutation-gate mutation-gate-diff fetch-guest-images fuzz-check fuzz-smoke graceful-shutdown-drill test-linux-shutdown-drill-gated test-deploy-rollback-drill-gated chaos-tests nightly-quality lint fmt fmt-check clippy clippy-macos check check-macos check-deploy-script deploy-husker-dev clean install install-restart run-daemon update-rootfs build-initramfs test-initramfs build-kernel-image build-rootfs build-k3s-rootfs build-k3s-kernel test-k3s build-microvm-kernel audit deny lint-actions update-deps check-deps setup release-patch release-minor release-major post-release msrv ci-deps-qemu ci-deps-kernel ci-tools-mutants ci-tools-fuzz fuzz-campaign
 
 # Minimum supported Rust version, read from Cargo.toml.
 MSRV := $(shell sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
@@ -628,3 +628,23 @@ endif
 # Check that the crate builds with the declared minimum supported Rust version.
 msrv:
 	cargo +$(MSRV) check --locked --workspace --all-targets
+
+# CI runner setup (Ubuntu). Tool versions are pinned so CI is reproducible.
+ci-deps-qemu:
+	sudo apt-get update
+	sudo apt-get install -y qemu-utils
+
+ci-deps-kernel:
+	sudo apt-get update
+	sudo apt-get install -y build-essential bc bison flex libelf-dev libssl-dev patch
+
+ci-tools-mutants:
+	cargo install cargo-mutants --version 27.1.0 --locked
+
+ci-tools-fuzz:
+	cargo install cargo-fuzz --version 0.13.2 --locked
+
+# Scheduled fuzz campaign for one target: make fuzz-campaign FUZZ_TARGET=protocol_frames
+fuzz-campaign:
+	@test -n "$(FUZZ_TARGET)" || { echo "fuzz-campaign: set FUZZ_TARGET" >&2; exit 2; }
+	cargo +nightly fuzz run $(FUZZ_TARGET) -- -max_total_time=180 -timeout=10
