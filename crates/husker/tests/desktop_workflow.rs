@@ -45,10 +45,12 @@ async fn handle(State(stub): State<Arc<Stub>>, request: Request<Body>) -> axum::
     } else if let Some(pool) = path.strip_prefix("/v1/pools/") {
         if pool.ends_with("/checkout-restricted") {
             let network = body["network"].as_str().unwrap_or("nat");
-            (
-                StatusCode::CREATED,
-                json!({"name":"web","state":"running","network":network}),
-            )
+            let mut vm = json!({"name":"web","state":"running","network":network,
+                "id":"69597280-c2c0-425e-a10c-fa0e5a5039b0"});
+            if body.get("expires_after_secs").is_some() && !pool.starts_with("unbounded/") {
+                vm["expires_at"] = json!("2027-01-01T00:15:00Z");
+            }
+            (StatusCode::CREATED, vm)
         } else {
             let mut info = json!({
                 "id":"7bd0f97f-0563-44cd-ac47-4694cafb75db", "name":pool,
@@ -57,7 +59,7 @@ async fn handle(State(stub): State<Arc<Stub>>, request: Request<Body>) -> axum::
             });
             if pool != "plain" {
                 let argv = match pool {
-                    "browsers" => vec!["husker-desktop", "start", "1024x768"],
+                    "browsers" | "unbounded" => vec!["husker-desktop", "start", "1024x768"],
                     "legacy" => vec!["husker-desktop", "start"],
                     _ => vec!["husker-desktop", "status"],
                 };
@@ -471,6 +473,77 @@ async fn new_from_pool_pins_the_template_and_uses_its_existing_browser() {
             ]
         );
     }
+}
+
+#[tokio::test]
+async fn desktop_lifetime_is_enforced_by_restricted_checkout() {
+    for (duration, seconds) in [("20s", 20), ("15m", 900), ("2h", 7200)] {
+        let f = Fixture::new(0, "", "").await;
+        let result = f
+            .ok(&[
+                "desktop", "new", "web", "--pool", "browsers", "--net", "none", "--ttl", duration,
+            ])
+            .await;
+        assert_eq!(result["result"]["expires_at"], "2027-01-01T00:15:00Z");
+        assert_eq!(
+            f.requests()[1],
+            (
+                "POST".into(),
+                "/v1/pools/browsers/checkout-restricted".into(),
+                json!({"vm_name":"web","expected_template_vm_id":TEMPLATE,
+                   "network":"none","expires_after_secs":seconds})
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn desktop_rejects_invalid_lifetimes_before_contacting_the_daemon() {
+    let f = Fixture::new(0, "", "").await;
+    for value in ["0s", "-1m", "15", "1.5h", "3ms", "18446744073709551615h"] {
+        assert!(
+            !f.run(&[
+                "desktop", "new", "web", "--pool", "browsers", "--ttl", value
+            ])
+            .await
+            .status
+            .success()
+        );
+    }
+    assert!(
+        !f.run(&["desktop", "new", "web", "--ttl", "15m"])
+            .await
+            .status
+            .success()
+    );
+    assert!(f.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_missing_deadline_cleans_up_only_the_returned_vm_generation() {
+    let f = Fixture::new(0, "", "").await;
+    let err = f
+        .error(&[
+            "desktop",
+            "new",
+            "web",
+            "--pool",
+            "unbounded",
+            "--ttl",
+            "15m",
+        ])
+        .await;
+    assert!(err["message"].as_str().unwrap().contains("expires_at"));
+    let requests = f.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[2],
+        (
+            "DELETE".into(),
+            "/v1/vms/web/generation/69597280-c2c0-425e-a10c-fa0e5a5039b0".into(),
+            Value::Null
+        )
+    );
 }
 
 #[tokio::test]

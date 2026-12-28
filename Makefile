@@ -341,7 +341,7 @@ test-suspend-fork-e2e-gated: ## Gated suspend+fork e2e (Linux/KVM/Firecracker)
 
 .PHONY: bench-pool test-pool-bench
 test-pool-bench:
-	python3 -m unittest discover -s scripts/ci -p 'test_pool_bench.py'
+	python3 -m unittest discover -s scripts/ci -p 'test_*bench.py'
 
 bench-pool: test-pool-bench
 	cargo build --locked --profile deploy -p husker --bin husker --features husker-vmm/pool-bench
@@ -415,6 +415,10 @@ test-dev-e2e-gated:
 # daemon that can fork VMs. Skipped unless HUSKER_RUN_DESKTOP_E2E=1.
 test-desktop-e2e-gated:
 	python3 scripts/ci/desktop_e2e.py
+
+.PHONY: bench-desktop-gated
+bench-desktop-gated:
+	python3 scripts/ci/desktop_bench.py
 
 # Compile every fuzz target without running an unbounded campaign.
 fuzz-check:

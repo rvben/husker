@@ -45,6 +45,7 @@ thiserror = { workspace = true }
 toml = { workspace = true }
 toml_edit = { workspace = true }
 uuid = { workspace = true }
+jiff = { workspace = true }
 crossterm = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
@@ -63,7 +64,6 @@ tempfile = "3"
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 assert_cmd = "2"
-jiff = { workspace = true }
 jsonschema = { version = "0.47", default-features = false }
 # Stub daemon for the `job` behavioural tests (already a workspace dep via husker-api).
 axum = { workspace = true }

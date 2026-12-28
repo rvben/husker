@@ -198,6 +198,7 @@ async fn checkout(
     name: &str,
     pool: &str,
     net: Option<String>,
+    ttl: Option<std::time::Duration>,
 ) -> Result<Value> {
     segment(name)?;
     segment(pool)?;
@@ -232,6 +233,7 @@ async fn checkout(
                 .context("invalid desktop template id")?,
         ),
         network: net,
+        expires_after_secs: ttl.map(|duration| duration.as_secs()),
         ..Default::default()
     };
     let vm = daemon
@@ -243,6 +245,20 @@ async fn checkout(
         )
         .await?;
     crate::verify_requested_network(daemon, request.network.as_deref(), &vm, name).await?;
+    if ttl.is_some()
+        && vm["expires_at"]
+            .as_str()
+            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+            .is_none()
+    {
+        crate::reject_mismatched_vm(
+            daemon,
+            &vm,
+            name,
+            "the daemon returned no valid expires_at for a time-limited desktop",
+        )
+        .await?;
+    }
     Ok(vm)
 }
 
@@ -303,11 +319,12 @@ pub(crate) async fn desktop(
             name,
             pool,
             net,
+            ttl,
             settings,
             disk_size,
         } => {
             let vm = if let Some(pool) = pool {
-                checkout(daemon, &name, &pool, net).await?
+                checkout(daemon, &name, &pool, net, ttl).await?
             } else {
                 let vm = create(
                     target,

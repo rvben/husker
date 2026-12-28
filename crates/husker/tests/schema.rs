@@ -278,6 +278,8 @@ fn schema_derives_argument_types_and_defaults_from_clap() {
         "integer"
     );
     assert_eq!(named_entry(&run["args"], "--env-file")["type"], "path[]");
+    let desktop = command_at_path(&document, "desktop new");
+    assert_eq!(named_entry(&desktop["args"], "--ttl")["type"], "string");
 
     let list = command_at_path(&document, "list");
     let limit = named_entry(&list["args"], "--limit");

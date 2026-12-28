@@ -5299,6 +5299,15 @@ async fn verify_requested_network(
     let Some(mismatch) = network_mismatch(requested, record) else {
         return Ok(());
     };
+    reject_mismatched_vm(daemon, record, fallback_name, &mismatch).await
+}
+
+async fn reject_mismatched_vm(
+    daemon: &DaemonClient,
+    record: &serde_json::Value,
+    fallback_name: &str,
+    mismatch: &str,
+) -> Result<()> {
     let name = record
         .get("name")
         .and_then(|v| v.as_str())

@@ -202,11 +202,128 @@ def check_restart(husker, vm):
     require(husker.desktop("status", vm)["running"] is True, "the desktop did not restart")
 
 
+# Serve the same origin independently inside each guest, including offline VMs.
+# Perl and its core Socket module are already in the prepared Debian image.
+SERVER = r"""
+use strict;
+use Socket;
+socket(my $server, AF_INET, SOCK_STREAM, 0) or die $!;
+bind($server, sockaddr_in(18491, inet_aton("127.0.0.1"))) or die $!;
+listen($server, 8) or die $!;
+open(my $ready, ">", "/tmp/server.ready") or die $!;
+close $ready;
+local $SIG{PIPE} = 'IGNORE';
+while (accept(my $client, $server)) {
+    local $/ = "\r\n\r\n";
+    next unless <$client>;
+    print $client "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+    print $client <<'HTML';
+<!doctype html><meta charset="utf-8">
+<a download="proof.txt" style="display:block;width:300px;height:120px">Save</a>
+<script>
+const link = document.querySelector("a"), token = location.search.slice(1);
+function show() {
+  document.title = "<<" + JSON.stringify({
+    token, cookie: document.cookie, stored: localStorage.getItem("proof"),
+    left: Math.round(mozInnerScreenX), top: Math.round(mozInnerScreenY)
+  }) + ">>";
+}
+link.href = "data:text/plain," + token;
+link.onclick = () => {
+  document.cookie = "proof=" + token;
+  localStorage.setItem("proof", token);
+  show();
+};
+show();
+</script>
+HTML
+    close $client;
+}
+"""
+
+
+def guest(husker, vm, script, *args):
+    result = husker("exec", vm, "--", "sh", "-ec", script, "proof", *args)["result"]
+    require(result["exit_code"] == 0, f"{vm}: {result}")
+    return result["stdout"]
+
+
+def visit(husker, vm, token):
+    husker.desktop("open", vm, f"http://127.0.0.1:18491/?{token}")
+    return wait_state(husker, vm, lambda s: s.get("token") == token, "local page did not open")
+
+
+def check_storage(husker, vm, folder, token):
+    guest(husker, vm, "test ! -e /srv/owner && test ! -e /home/desktop/Downloads/proof.txt")
+    husker("cp", str(Path(folder) / "serve.pl"), f"{vm}:/srv/serve.pl", "--mode", "0644")
+    guest(husker, vm, """
+        setsid timeout 240 runuser -u desktop -- perl /srv/serve.pl </dev/null >/tmp/server.log 2>&1 &
+        for i in $(seq 1 50); do
+            test -f /tmp/server.ready && exit 0
+            sleep .1
+        done
+        cat /tmp/server.log >&2
+        exit 1
+    """)
+    state = visit(husker, vm, token)
+    require(state["cookie"] == "" and state["stored"] is None, f"{vm} inherited browser data")
+    guest(husker, vm, 'printf %s "$1" > /srv/owner', token)
+    husker.desktop("click", vm, state["left"] + 50, state["top"] + 50)
+    wait_state(husker, vm, lambda s: s["stored"] == token and s["cookie"] == "proof=" + token,
+               "the browser did not persist the marker")
+    guest(husker, vm, """
+        for i in $(seq 1 100); do
+            if test -f /home/desktop/Downloads/proof.txt &&
+               cmp -s /srv/owner /home/desktop/Downloads/proof.txt; then exit 0; fi
+            sleep .1
+        done
+        exit 1
+    """)
+
+
+def check_expiration(husker, pool, created):
+    vm = pool + "-short"
+    start = time.monotonic()
+    created.append(vm)
+    record = husker.desktop("new", vm, "--pool", pool, "--ttl", "20s")["result"]
+    require(record["expires_at"], "checkout has no deadline")
+    current = husker("info", vm)["vm"]
+    require(current["id"] == record["id"] and current["expires_at"] == record["expires_at"],
+            "the daemon did not retain the checkout deadline")
+    while time.monotonic() - start < 40:
+        result = husker.raw("info", vm)
+        if result.returncode:
+            error = json.loads(result.stderr.strip().splitlines()[-1])["error"]
+            require(error["kind"] == "not_found", f"could not check expiry: {error}")
+            created.remove(vm)
+            require(time.monotonic() - start >= 20, "desktop expired too early")
+            return
+        time.sleep(1)
+    raise RuntimeError("the expired desktop still exists")
+
+
+def cleanup(husker, names):
+    failures = []
+    for name in reversed(names):
+        result = husker.raw("destroy", name, "--yes")
+        if result.returncode:
+            try:
+                error = json.loads(result.stderr.strip().splitlines()[-1])["error"]
+                if error["kind"] == "not_found":
+                    continue
+            except (ValueError, KeyError, TypeError, IndexError):
+                pass
+            print(f"cleanup of {name}: {result.stderr}", file=sys.stderr)
+            failures.append(name)
+    return failures
+
+
 def check_pool(husker, pool, created, folder):
+    (Path(folder) / "serve.pl").write_text(SERVER, encoding="utf-8")
     for suffix, options in [("web", []), ("offline", ["--net", "none"])]:
         vm = f"{pool}-{suffix}"
-        result = husker.desktop("new", vm, "--pool", pool, *options)
         created.append(vm)
+        result = husker.desktop("new", vm, "--pool", pool, *options)
         if options:
             require(result["result"]["network"] == "none", "offline checkout has a network")
         status = husker.desktop("status", vm)
@@ -222,6 +339,24 @@ def check_pool(husker, pool, created, folder):
         husker.desktop("type", vm, vm)
     for vm in created:
         wait_state(husker, vm, lambda s: s["text"] == vm, "pool desktops are not independent")
+        check_storage(husker, vm, folder, vm.rsplit("-", 1)[1])
+    # Reopen the same origin after both siblings have written to it.
+    for vm in created:
+        state = visit(husker, vm, "read")
+        token = vm.rsplit("-", 1)[1]
+        require(state["cookie"] == "proof=" + token and state["stored"] == token,
+                f"{vm} lost its own browser state")
+        for path in ["/srv/owner", "/home/desktop/Downloads/proof.txt"]:
+            require(guest(husker, vm, 'cat "$1"', path) == token, f"{vm} has the wrong {path}")
+
+    husker("destroy", created[-1], "--yes")
+    created.pop()
+    check_expiration(husker, pool, created)
+    require(husker.desktop("status", created[0])["running"], "expiry affected a sibling")
+    fresh = pool + "-fresh"
+    created.append(fresh)
+    husker.desktop("new", fresh, "--pool", pool)
+    check_storage(husker, fresh, folder, "fresh")
 
 
 def main():
@@ -230,7 +365,7 @@ def main():
         return
     husker = Husker()
     image = os.environ["HUSKER_DESKTOP_E2E_IMAGE"]
-    source = "desktop-proof-" + uuid4().hex[:8]
+    source = "desktop-proof-" + uuid4().hex
     created = [source]
     pool = None
     try:
@@ -242,9 +377,9 @@ def main():
             check_secret(husker, source, left, top)
             check_forks(husker, source, created, left, top)
             check_restart(husker, created[1])
-            for name in reversed(created):
-                husker("destroy", name, "--yes")
-            created.clear()
+            while created:
+                husker("destroy", created[-1], "--yes")
+                created.pop()
 
             name = source + "-pool"
             husker("desktop", "warm", name, "--image", image, "--memory", "1536",
@@ -252,12 +387,7 @@ def main():
             pool = name
             check_pool(husker, pool, created, folder)
     finally:
-        leftovers = []
-        for name in reversed(created):
-            result = husker.raw("destroy", name, "--yes")
-            if result.returncode != 0:
-                print(f"cleanup of {name}: {result.stderr}", file=sys.stderr)
-                leftovers.append(name)
+        leftovers = cleanup(husker, created)
         if pool:
             result = husker.raw("pool", "delete", pool, "--yes")
             if result.returncode != 0:

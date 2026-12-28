@@ -885,6 +885,9 @@ pub(crate) enum DesktopAction {
         /// Network mode for a pool checkout (default nat)
         #[arg(long, requires = "pool", value_parser = ["nat", "none"])]
         net: Option<String>,
+        /// Destroy the pool VM after this lifetime, including checkout time (e.g. 30s, 15m, 2h)
+        #[arg(long, requires = "pool", value_parser = desktop_ttl)]
+        ttl: Option<std::time::Duration>,
         #[command(flatten)]
         settings: DesktopSettings,
         #[arg(long, default_value = "10G")]
@@ -959,6 +962,23 @@ pub(crate) enum DesktopAction {
         #[arg(required = true)]
         keys: Vec<String>,
     },
+}
+
+fn desktop_ttl(value: &str) -> Result<std::time::Duration, String> {
+    let invalid = || "expected a positive whole number followed by s, m or h".to_owned();
+    let (digits, scale) = match value.as_bytes().last() {
+        Some(b's') => (&value[..value.len() - 1], 1),
+        Some(b'm') => (&value[..value.len() - 1], 60),
+        Some(b'h') => (&value[..value.len() - 1], 3600),
+        _ => return Err(invalid()),
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .filter(|&secs| secs > 0 && secs <= i64::MAX as u64)
+        .map(std::time::Duration::from_secs)
+        .ok_or_else(invalid)
 }
 
 /// A `WIDTHxHEIGHT` screen size the virtual display can serve.

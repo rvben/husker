@@ -92,7 +92,7 @@ the image. Upgrading the CLI alone leaves existing images and pools unchanged.
 
 ```sh
 husker desktop warm browsers --size 1280x800
-husker desktop new job-1 --pool browsers
+husker desktop new job-1 --pool browsers --ttl 15m
 husker desktop new job-2 --pool browsers --net none
 husker desktop open job-1 https://example.com
 husker desktop screenshot job-2 offline.png
@@ -108,6 +108,13 @@ each checkout. Use `--ready-timeout` on `warm` to change the template deadline
 (default 120 seconds). The checkout check uses the same limit capped at 30 seconds.
 Checkouts use NAT by default. With `--net none` the guest is offline and desktop
 controls still work.
+
+Use `--ttl` with `--pool` to set a hard lifetime, including checkout time.
+Specify a positive whole number of seconds, minutes or hours (`30s`, `15m`
+or `2h`). The daemon records the deadline in `expires_at` and checks every
+five seconds. It destroys the VM even if the browser is busy or the CLI has
+exited. Copy out anything you need before expiry. Omitting `--ttl` leaves
+the checkout without a deadline.
 
 `desktop new --pool` also accepts pools created with
 `husker pool create ... --ready-command husker-desktop start`. It refuses
@@ -158,8 +165,9 @@ desktop image.
 
 The live check needs a test daemon with Firecracker and an image prepared by
 the CLI under test. It creates its own VMs and one pool, drives a page that
-reports every event it receives, and checks for independent input in two
-checkouts. It removes the VMs and pool when it finishes.
+reports every event it receives, and checks that cookies, local storage,
+downloads and files written after checkout stay private to that VM. It
+checks that one desktop can expire while its sibling keeps running.
 
 ```sh
 HUSKER_RUN_DESKTOP_E2E=1 HUSKER_DESKTOP_E2E_URL=http://127.0.0.1:7777 \
@@ -168,3 +176,12 @@ HUSKER_RUN_DESKTOP_E2E=1 HUSKER_DESKTOP_E2E_URL=http://127.0.0.1:7777 \
 
 `HUSKER_DESKTOP_E2E_BIN` selects the CLI under test and defaults to
 `target/debug/husker`.
+
+With the same environment, `make bench-desktop-gated` runs ten rounds of
+one checkout, a concurrent pair, then another single checkout. It reports
+all 20 samples per concurrency level, the median and the nearest-rank p95.
+Checkout time covers the CLI invocation through its successful return.
+The second measurement starts at the same instant and includes verifying
+the window, uploading and opening a local page, clicking a field, typing
+and reading the input back. Warmup and teardown are outside both timings.
+Use a quiet test host with room for two 1536 MiB guests and the template.
