@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.5.14](https://github.com/rvben/husker/compare/v0.5.13...v0.5.14) - 2026-12-29
+
+### Added
+
+- **desktop**: expire pooled browser VMs after a requested lifetime ([09d311b](https://github.com/rvben/husker/commit/09d311b3312d6966aae9cb39b93c671196ec7cf5))
+- **desktop**: create warm browser pools and check out named desktops ([3d77295](https://github.com/rvben/husker/commit/3d77295c5628b1b543aafc4049293491cf483f2a))
+
+### Fixed
+
+- use documentation addresses in examples and tests ([872ec07](https://github.com/rvben/husker/commit/872ec074fa7f71657a1a0ca6729dd910d00737a4))
+
+### Performance
+
+- **desktop**: let Firefox finish startup before capturing pool templates ([f1d8f7d](https://github.com/rvben/husker/commit/f1d8f7d75bd49d26f375827bd44dcafd38fb5be9))
+- **fork**: overlap disk cloning with TAP setup and release the source before resume ([82533a2](https://github.com/rvben/husker/commit/82533a255d634433d3d7fd23c287df0c527e20b1))
+
 ## [0.5.13](https://github.com/rvben/husker/compare/v0.5.12...v0.5.13) - 2026-12-24
 
 ### Fixed
