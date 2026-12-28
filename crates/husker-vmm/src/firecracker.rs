@@ -31,6 +31,8 @@ struct FcInstance {
     /// Per-VM cgroup resource limits (no-op when the supervisor is disabled).
     cgroup: crate::cgroup::VmCgroup,
     fork_source: Option<ForkSource>,
+    /// Only a fresh, tracked boot can produce a standalone first Diff.
+    first_diff: bool,
 }
 
 /// Source ownership follows the registered child, not its observation future.
@@ -822,6 +824,8 @@ impl FirecrackerBackend {
         vm_cgroup: crate::cgroup::VmCgroup,
     ) -> Result<VmInfo, VmmError> {
         let (serial_output, serial_capture) = serial;
+        let first_diff = cfg!(all(target_os = "linux", feature = "pool-bench"))
+            && std::env::var("HUSKER_BENCH_DIFF_TEMPLATE").as_deref() == Ok(&config.name);
 
         // Hold the registry across synchronous spawn and insertion: no await
         // may strand a live child before a retryable owner is published.
@@ -865,6 +869,7 @@ impl FirecrackerBackend {
                 serial_capture: Some(serial_capture),
                 process,
                 fork_source: None,
+                first_diff,
                 balloon: config.balloon,
                 cgroup: vm_cgroup,
             },
@@ -955,16 +960,15 @@ impl FirecrackerBackend {
                 .await?;
         }
 
-        // Machine config
-        fc_conn
-            .put(
-                "/machine-config",
-                &serde_json::json!({
-                    "vcpu_count": config.vcpu_count,
-                    "mem_size_mib": config.mem_size_mib,
-                }),
-            )
-            .await?;
+        let mut machine = serde_json::json!({
+            "vcpu_count": config.vcpu_count,
+            "mem_size_mib": config.mem_size_mib,
+        });
+        if first_diff {
+            // Without tracking, mincore can miss swapped-out pages.
+            machine["track_dirty_pages"] = true.into();
+        }
+        fc_conn.put("/machine-config", &machine).await?;
 
         // Network interface (optional)
         if let Some(ref tap) = config.tap_device {
@@ -1395,34 +1399,82 @@ impl VmmBackend for FirecrackerBackend {
     }
 
     async fn snapshot_vm(&self, id: Uuid, dst: &SnapshotPaths) -> Result<SnapshotMeta, VmmError> {
-        let socket_path = {
-            let instances = self.instances.lock().await;
-            let instance = instances.get(&id).ok_or(VmmError::VmNotFound(id))?;
+        let (socket_path, first_diff, pid) = {
+            let mut instances = self.instances.lock().await;
+            let instance = instances.get_mut(&id).ok_or(VmmError::VmNotFound(id))?;
             if instance.info.state != VmState::Paused {
                 return Err(VmmError::InvalidConfig(
                     "snapshot_vm requires the VM to be paused first".into(),
                 ));
             }
-            instance.socket_path.clone()
+            // Consume eligibility before any I/O. A retry after an ambiguous
+            // failure must never depend on the previous dirty bitmap.
+            (
+                instance.socket_path.clone(),
+                std::mem::take(&mut instance.first_diff),
+                instance.info.pid,
+            )
         };
 
         prepare_snapshot_dir(&dst.dir).await?;
-        let vmstate = Self::path_to_str(&dst.vmstate, "vmstate")?.to_string();
-        let memory = Self::path_to_str(&dst.memory, "memory")?.to_string();
-
+        let vmstate = Self::path_to_str(&dst.vmstate, "vmstate")?;
+        let memory = Self::path_to_str(&dst.memory, "memory")?;
+        let kind = if first_diff {
+            // Firecracker overlays a Diff onto any existing same-size file.
+            // Reserve a new, empty file inside the private slot.
+            tokio::fs::File::create_new(&dst.memory).await?;
+            "Diff"
+        } else {
+            "Full"
+        };
+        let written_before = write_bytes(pid);
+        let started = std::time::Instant::now();
+        let capture_to = |kind: &str, state: &str, mem: &str| {
+            serde_json::json!({
+                "snapshot_type": kind,
+                "snapshot_path": state,
+                "mem_file_path": mem,
+            })
+        };
         Self::fc_put(
             &socket_path,
             "/snapshot/create",
-            &serde_json::json!({
-                "snapshot_type": "Full",
-                "snapshot_path": vmstate,
-                "mem_file_path": memory,
-            }),
+            &capture_to(kind, vmstate, memory),
         )
         .await?;
+        let capture = started.elapsed();
+        let written = write_bytes(pid)
+            .zip(written_before)
+            .and_then(|(end, start)| end.checked_sub(start));
         restrict_snapshot_files(dst).await?;
+        let scan = std::time::Instant::now();
         #[cfg(target_os = "linux")]
-        release_zero_pages(&dst.memory).await;
+        if !first_diff {
+            release_zero_pages(&dst.memory).await;
+        }
+        tracing::info!(
+            %id, kind, capture_us = capture.as_micros() as u64,
+            scan_us = if first_diff { 0 } else { scan.elapsed().as_micros() as u64 },
+            write_bytes = written,
+            "snapshot phases"
+        );
+
+        // A second Full controls for guest memory that changes between
+        // successive captures even while the vCPUs remain paused.
+        #[cfg(all(target_os = "linux", feature = "pool-bench"))]
+        if first_diff && std::env::var_os("HUSKER_BENCH_COMPARE").is_some() {
+            for name in ["reference", "control"] {
+                let reference = SnapshotPaths::in_dir(dst.dir.join(name));
+                prepare_snapshot_dir(&reference.dir).await?;
+                let body = capture_to(
+                    "Full",
+                    Self::path_to_str(&reference.vmstate, "vmstate")?,
+                    Self::path_to_str(&reference.memory, "memory")?,
+                );
+                Self::fc_put(&socket_path, "/snapshot/create", &body).await?;
+                restrict_snapshot_files(&reference).await?;
+            }
+        }
 
         let vmm_version = Self::fc_instance_version(&socket_path)
             .await
@@ -1583,6 +1635,7 @@ impl VmmBackend for FirecrackerBackend {
                 serial_capture: Some(serial_capture),
                 process,
                 fork_source,
+                first_diff: false,
                 balloon: false,
                 cgroup: vm_cgroup,
             },
@@ -1751,6 +1804,16 @@ async fn restrict_snapshot_files(dst: &SnapshotPaths) -> Result<(), VmmError> {
     #[cfg(not(unix))]
     let _ = dst;
     Ok(())
+}
+
+/// Kernel-accounted writes by the VMM, including the state file and logs.
+fn write_bytes(pid: Option<u32>) -> Option<u64> {
+    if !cfg!(all(target_os = "linux", feature = "pool-bench")) {
+        return None;
+    }
+    let io = std::fs::read_to_string(format!("/proc/{}/io", pid?)).ok()?;
+    io.lines()
+        .find_map(|line| line.strip_prefix("write_bytes: ")?.parse().ok())
 }
 
 /// Give the all-zero pages of a Firecracker memory file back to the filesystem.
@@ -2747,14 +2810,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn duplicate_name_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let backend = test_backend("firecracker", dir.path());
-
-        // Manually insert a fake instance
-        let id = Uuid::new_v4();
-        let instance = FcInstance {
+    fn fake_instance(dir: &Path, id: Uuid) -> FcInstance {
+        FcInstance {
             info: VmInfo {
                 id,
                 name: "existing".into(),
@@ -2764,16 +2821,79 @@ mod tests {
                 mem_size_mib: 128,
                 vsock_cid: 3,
             },
-            socket_path: dir.path().join("fake.sock"),
-            vsock_path: dir.path().join("fake.vsock"),
-            boot_log_path: dir.path().join("fake.boot.log"),
-            serial_log_path: dir.path().join("fake.serial.log"),
+            socket_path: dir.join("fake.sock"),
+            vsock_path: dir.join("fake.vsock"),
+            boot_log_path: dir.join("fake.boot.log"),
+            serial_log_path: dir.join("fake.serial.log"),
             serial_capture: None,
             process: tokio::process::Command::new("true").spawn().unwrap(),
             fork_source: None,
+            first_diff: false,
             balloon: false,
             cgroup: noop_cgroup(),
+        }
+    }
+
+    #[tokio::test]
+    async fn first_diff_never_overlays_stale_memory_or_retries_a_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = test_backend("firecracker", dir.path());
+        let id = Uuid::new_v4();
+        let mut instance = fake_instance(dir.path(), id);
+        instance.info.state = VmState::Paused;
+        instance.first_diff = true;
+        let listener = tokio::net::UnixListener::bind(&instance.socket_path).unwrap();
+        backend.instances.lock().await.insert(id, instance);
+
+        let dst = SnapshotPaths::in_dir(dir.path().join("slot"));
+        std::fs::create_dir(&dst.dir).unwrap();
+        std::fs::write(&dst.memory, b"stale").unwrap();
+        assert!(matches!(
+            backend.snapshot_vm(id, &dst).await,
+            Err(VmmError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(std::fs::read(&dst.memory).unwrap(), b"stale");
+
+        // A fresh output path on retry must still receive a complete Full.
+        let retry = SnapshotPaths::in_dir(dir.path().join("retry"));
+        let peer = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service = hyper::service::service_fn(|req: Request<hyper::body::Incoming>| async {
+                assert_eq!(req.uri().path(), "/snapshot/create");
+                let bytes = req.into_body().collect().await?.to_bytes();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["snapshot_type"], "Full");
+                Ok::<_, hyper::Error>(
+                    hyper::Response::builder()
+                        .status(400)
+                        .body(Full::new(Bytes::from_static(b"simulated refusal")))
+                        .unwrap(),
+                )
+            });
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+                .unwrap();
         };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(backend.snapshot_vm(id, &retry), peer)
+        })
+        .await
+        .unwrap();
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("simulated refusal")
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_name_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = test_backend("firecracker", dir.path());
+        let id = Uuid::new_v4();
+        let instance = fake_instance(dir.path(), id);
         backend.instances.lock().await.insert(id, instance);
 
         let config = VmConfig {
@@ -2923,6 +3043,7 @@ mod tests {
             serial_capture: None,
             process: tokio::process::Command::new("true").spawn().unwrap(),
             fork_source: None,
+            first_diff: false,
             balloon: false,
             cgroup: noop_cgroup(),
         };
@@ -2975,6 +3096,7 @@ mod tests {
             serial_capture: None,
             process,
             fork_source: None,
+            first_diff: false,
             balloon: false,
             cgroup: noop_cgroup(),
         };
@@ -3012,6 +3134,7 @@ mod tests {
             serial_capture: None,
             process,
             fork_source: None,
+            first_diff: false,
             balloon: false,
             cgroup: noop_cgroup(),
         };
@@ -3221,6 +3344,7 @@ mod tests {
             serial_capture: None,
             process: tokio::process::Command::new("true").spawn().unwrap(),
             fork_source: None,
+            first_diff: false,
             balloon: false,
             cgroup: noop_cgroup(),
         };

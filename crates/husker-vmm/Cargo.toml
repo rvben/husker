@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+# Only the isolated pool benchmark builds with this feature.
+pool-bench = []
+
 [dependencies]
 husker-types = { workspace = true }
 tokio = { workspace = true }

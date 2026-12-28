@@ -68,6 +68,21 @@ def host_sample(data):
     return result
 
 
+def client(base):
+    def api(method, path, body=None):
+        payload = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(
+            base + "/v1/" + path,
+            method=method,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=90) as res:
+            return json.loads(res.read() or b"null")
+
+    return api
+
+
 def main(base, kernel, rootfs, initrd, work, data, binary):
     image = fixture(rootfs, Path(work))
     prefix = "work-" + uuid4().hex[:8]
@@ -80,16 +95,7 @@ def main(base, kernel, rootfs, initrd, work, data, binary):
     }
     request = ["sh", "/pool-request", "ready"]
 
-    def api(method, path, body=None):
-        payload = None if body is None else json.dumps(body).encode()
-        req = urllib.request.Request(
-            base + "/v1/" + path,
-            method=method,
-            data=payload,
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=90) as res:
-            return json.loads(res.read() or b"null")
+    api = client(base)
 
     def expect_error(status, kind, method, path, body=None):
         try:

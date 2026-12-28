@@ -145,7 +145,14 @@ impl<B: VmmBackend> HuskerCore<B> {
         // disk aside during load) and guard the new name against a racing create.
         // `src_guard` transfers to the backend before load; it survives a cancelled
         // observer until alias restoration. `_fork_guard` covers this operation.
+        let waiting = std::time::Instant::now();
         let (src_guard, _fork_guard) = self.lock_vm_name_pair(source_name, fork_name).await;
+        info!(
+            source = %source_name,
+            fork = %fork_name,
+            lock_wait_us = waiting.elapsed().as_micros() as u64,
+            "fork name locks acquired"
+        );
 
         let source = self.lookup_vm(source_name)?;
         if let Some(pool) = pool

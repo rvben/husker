@@ -85,6 +85,87 @@ the pool run. Available memory stayed above 2.9 GiB across all four runs.
 The gate prints raw first-response times, errors, storage headroom and pressure
 counters so other hosts and workloads can be compared on their own terms.
 
+## Pool snapshot and read-ahead experiment
+
+Run `make bench-pool` as root on an idle x86-64 Linux KVM host with Firecracker
+1.16 or later, Python 3.10+, debugfs, iproute2, nftables and unshare. Use a
+disk-backed temporary directory with several GiB free. The target builds the
+optimized deploy profile with `husker-vmm/pool-bench`, verifies the pinned
+guest images and runs a disposable daemon in private PID, mount and network
+namespaces. `make test-pool-bench` checks the measurement helpers separately.
+
+A fresh tracked template can use its first Firecracker `Diff` as a standalone
+memory image. Before timing, the harness takes a Diff and two
+consecutive Fulls while the same guest remains paused. It reports both sets
+of differing offsets. If the Fulls differ on more than one page, or the Diff
+differs outside that page or at more bytes than the control, the run stops.
+Any difference leaves byte equality unproven. Two simultaneous siblings must
+each verify an 8 MiB random tmpfs file against the original checksum and
+answer a unique request. Only the named test template enables tracking.
+Ordinary builds, retries and captures of restored or forked guests always
+use full snapshots. Never overlay a first Diff on an old file.
+
+Four rounds alternate capture order. Each 512 MiB template boots the delayed
+request/reply service used by the pool gate. Capture rows report total pool
+creation time (including readiness), Firecracker request time, zero-page scan
+time, writes charged to the VMM by Linux and final allocated disk bytes.
+A Diff skips the scan, so it can retain allocated pages containing only zeros.
+
+For each template, one untimed checkout trains the read-ahead experiment.
+The observed cache footprint includes kernel read-ahead. The harness advises
+up to 32 MiB of those ranges in file order, in pieces of at most 128 KiB.
+It checks residency in an untimed pass. Before each timed batch it verifies
+that the snapshot memory file alone is fully cached or fully evicted. The
+root disk and system-wide caches are left alone.
+
+Each batch row reports the requested hint bytes, concurrency, initial cache
+state and one sample per clone. The clock starts before issuing any advice
+and ends at each unique application reply. Name-lock wait includes both
+the template and the fresh member name. The harness samples private dirty,
+private clean and anonymous memory while all siblings are alive. These
+categories overlap. Clean file pages can become shared between siblings.
+Compare like widths and cache states, using the last reply for batch latency.
+Only use complete runs with 8 captures, 64 timed batches and 96 replies.
+
+### December 2026 measurements
+
+On 2026-12-28 the experiment ran on nested KVM with four Ryzen 5 2400G
+vCPUs, 5.8 GiB of RAM, ext4 and Firecracker 1.16.2. The root disk required
+a full copy per checkout. The guest used one vCPU. These medians describe
+four fresh templates per capture mode.
+
+| Metric | Full with zero-page scan | First Diff |
+| --- | ---: | ---: |
+| Firecracker capture | 1,711 ms | 177 ms |
+| Zero-page scan | 261 ms | Skipped |
+| Capture plus scan, measured per trial | 1,922 ms | 177 ms |
+| Total pool creation | 10.05 s | 7.98 s |
+| VMM writes | 512.0 MiB | 65.4 MiB |
+| Final disk allocation | 56.9 MiB | 65.3 MiB |
+
+Both restored siblings verified the payload. The Diff and subsequent Full
+differed at three bytes on one page. Two successive Fulls also differed at
+three bytes on that page. This leaves the page unresolved. Keep first Diff
+experimental. The saved writes came with a larger final allocation.
+
+All 96 timed requests succeeded. The table pools the two capture modes.
+Each row compares eight paired batches. Times are median last replies,
+including the cost of issuing 32 MiB of hints.
+
+| Snapshot cache | Concurrent requests | No hints | Read-ahead | Faster with hints |
+| --- | ---: | ---: | ---: | ---: |
+| Cold | 1 | 784 ms | 613 ms | 8 of 8 |
+| Cold | 2 | 1,078 ms | 903 ms | 7 of 8 |
+| Warm | 1 | 670 ms | 595 ms | 5 of 8 |
+| Warm | 2 | 1,270 ms | 1,222 ms | 4 of 8 |
+
+At width two the second warm batch won every pair regardless of hints.
+There is no consistent warm-cache benefit here. Across all width-two
+batches, the median longer wait for the name locks was 359 ms. Median
+private dirty memory per clone ranged from 3.1 to 3.7 MiB across the
+settings. Recheck on reflink storage and a representative application
+before considering automatic read-ahead.
+
 ## Runtime observability
 
 - `/v1/metrics` exposes:
