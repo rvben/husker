@@ -14,12 +14,14 @@ use std::ffi::OsStr;
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 
+const TEMPLATE: &str = "4ac31fce-3194-4a63-bb37-64a8a6e84aca";
 const GUEST_PNG: &str = "/run/husker-desktop/shot.abc123.png";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\xff\xfe binary";
 
 struct Stub {
     requests: Mutex<Vec<(String, String, Value)>>,
     exec: Value,
+    schema: Mutex<Value>,
 }
 
 async fn handle(State(stub): State<Arc<Stub>>, request: Request<Body>) -> axum::response::Response {
@@ -32,8 +34,38 @@ async fn handle(State(stub): State<Arc<Stub>>, request: Request<Body>) -> axum::
     stub.requests
         .lock()
         .unwrap()
-        .push((method.clone(), path.clone(), body));
-    let (status, value) = if path.starts_with("/v1/images/") {
+        .push((method.clone(), path.clone(), body.clone()));
+    let (status, value) = if path == "/api-docs/openapi.json" {
+        (StatusCode::OK, stub.schema.lock().unwrap().clone())
+    } else if path == "/v1/pools" {
+        (
+            StatusCode::CREATED,
+            json!({"name":"browsers","template_vm_id":TEMPLATE}),
+        )
+    } else if let Some(pool) = path.strip_prefix("/v1/pools/") {
+        if pool.ends_with("/checkout-restricted") {
+            let network = body["network"].as_str().unwrap_or("nat");
+            (
+                StatusCode::CREATED,
+                json!({"name":"web","state":"running","network":network}),
+            )
+        } else {
+            let mut info = json!({
+                "id":"7bd0f97f-0563-44cd-ac47-4694cafb75db", "name":pool,
+                "template_vm_id":TEMPLATE, "rootfs_path":"desk", "kernel_path":"vmlinux",
+                "created_at":"2026-01-01T00:00:00Z", "updated_at":"2026-01-01T00:00:00Z"
+            });
+            if pool != "plain" {
+                let argv = match pool {
+                    "browsers" => vec!["husker-desktop", "start", "1024x768"],
+                    "legacy" => vec!["husker-desktop", "start"],
+                    _ => vec!["husker-desktop", "status"],
+                };
+                info["readiness"] = json!({"argv":argv,"timeout_secs":120});
+            }
+            (StatusCode::OK, info)
+        }
+    } else if path.starts_with("/v1/images/") {
         (
             StatusCode::NOT_FOUND,
             json!({"kind":"image_not_found", "message":"missing"}),
@@ -73,6 +105,10 @@ impl Fixture {
     async fn new(exit_code: i32, stdout: &str, stderr: &str) -> Self {
         let stub = Arc::new(Stub {
             requests: Mutex::default(),
+            schema: Mutex::new(json!({"components":{"schemas":{
+                "CreatePoolRequest":{"properties":{"readiness":{}}},
+                "RestrictedCheckoutPoolRequest":{"properties":{"expected_template_vm_id":{}}}
+            }}})),
             exec: json!({"exit_code":exit_code, "stdout":stdout, "stderr":stderr}),
         });
         let app = Router::new().fallback(handle).with_state(stub.clone());
@@ -345,6 +381,131 @@ async fn helper_failures_become_typed_errors() {
 }
 
 #[tokio::test]
+async fn warm_creates_a_sized_browser_pool_with_a_readiness_deadline() {
+    for (flags, image, cpus, memory, size, timeout) in [
+        (vec![], "husker-desktop", 2, 2048, "1280x800", 120),
+        (
+            vec![
+                "--image",
+                "desk",
+                "--cpus",
+                "1",
+                "--memory",
+                "1536",
+                "--size",
+                "1024x768",
+                "--ready-timeout",
+                "90",
+            ],
+            "desk",
+            1,
+            1536,
+            "1024x768",
+            90,
+        ),
+    ] {
+        let f = Fixture::new(0, "", "").await;
+        let mut args = vec!["desktop", "warm", "browsers"];
+        args.extend(flags);
+        let result = f.ok(&args).await;
+        assert_eq!(result["action"], "desktop-warm");
+        assert_eq!(result["pool"]["name"], "browsers");
+        let requests = f.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].1, "/api-docs/openapi.json");
+        assert_eq!(
+            requests[1],
+            (
+                "POST".into(),
+                "/v1/pools".into(),
+                json!({
+                    "name":"browsers", "rootfs_path":image, "kernel_path":null, "initrd_path":null, "vcpu_count":cpus, "mem_size_mib":memory,
+                    "readiness":{"argv":["husker-desktop","start",size],"timeout_secs":timeout}
+                })
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn warm_refuses_a_daemon_without_template_checks_before_creating_a_pool() {
+    let f = Fixture::new(0, "", "").await;
+    f.stub.schema.lock().unwrap()["components"]["schemas"]["RestrictedCheckoutPoolRequest"] =
+        json!({});
+    let error = f.error(&["desktop", "warm", "browsers"]).await;
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("upgrade the daemon")
+    );
+    assert_eq!(
+        f.requests(),
+        vec![("GET".into(), "/api-docs/openapi.json".into(), Value::Null)]
+    );
+}
+
+#[tokio::test]
+async fn new_from_pool_pins_the_template_and_uses_its_existing_browser() {
+    for (pool, isolated) in [("browsers", false), ("browsers", true), ("legacy", false)] {
+        let f = Fixture::new(0, "", "").await;
+        let mut args = vec!["desktop", "new", "web", "--pool", pool];
+        let mut expected = json!({"vm_name":"web","expected_template_vm_id":TEMPLATE});
+        if isolated {
+            args.extend(["--net", "none"]);
+            expected["network"] = "none".into();
+        }
+        let result = f.ok(&args).await;
+        assert_eq!(result["action"], "desktop-new");
+        assert_eq!(result["vm"], "web");
+        assert_eq!(result["result"]["name"], "web");
+        assert_eq!(
+            f.requests(),
+            vec![
+                ("GET".into(), format!("/v1/pools/{pool}"), Value::Null),
+                (
+                    "POST".into(),
+                    format!("/v1/pools/{pool}/checkout-restricted"),
+                    expected
+                )
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn new_refuses_non_desktop_pools_and_explicit_overrides_before_creating_a_vm() {
+    let f = Fixture::new(0, "", "").await;
+    for (flag, value) in [
+        ("--size", "1280x800"),
+        ("--image", "desk"),
+        ("--cpus", "2"),
+        ("--memory", "2048"),
+        ("--disk-size", "10G"),
+    ] {
+        assert!(
+            !f.run(&["desktop", "new", "web", "--pool", "browsers", flag, value])
+                .await
+                .status
+                .success()
+        );
+    }
+    assert!(f.requests().is_empty());
+    assert!(
+        !f.run(&["desktop", "new", "web", "--net", "none"])
+            .await
+            .status
+            .success()
+    );
+    for name in ["other", "plain"] {
+        let error = f.error(&["desktop", "new", "web", "--pool", name]).await;
+        assert_eq!(error["kind"], "invalid_usage");
+        assert!(error["hint"].as_str().unwrap().contains("desktop warm"));
+    }
+    assert!(f.requests().iter().all(|(method, _, _)| method == "GET"));
+}
+
+#[tokio::test]
 async fn new_starts_the_desktop_and_keeps_a_vm_that_fails_to() {
     let f = Fixture::new(0, "", "").await;
     f.ok(&["desktop", "new", "web", "--size", "1024x768"]).await;
@@ -382,6 +543,17 @@ async fn prepare_installs_the_helper_then_commits_a_stopped_builder() {
         execs[0]["env"]["HUSKER_DESKTOP_HELPER"],
         include_str!("../../../guest/desktop/husker-desktop")
     );
+    let check = execs[1]["args"][1].as_str().unwrap();
+    let cleanup = check
+        .split(';')
+        .find(|step| step.trim_start().starts_with("rm -rf "))
+        .unwrap();
+    for path in ["/home/desktop/.mozilla", "/home/desktop/.config/mozilla"] {
+        assert!(
+            cleanup.split_whitespace().any(|arg| arg == path),
+            "builder keeps {path}"
+        );
+    }
     let requests = f.requests();
     let position = |suffix: &str| {
         requests

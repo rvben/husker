@@ -71,6 +71,11 @@ browser_visible() {
     xdotool search --onlyvisible --class firefox >/dev/null 2>&1
 }
 
+blank_ready() {
+    [ -f "$RUN/starting" ] || return 0
+    xdotool getactivewindow getwindowname 2>/dev/null | grep -q '^Husker ready'
+}
+
 require_desktop() {
     geometry || fail 3 "the desktop is not running"
 }
@@ -119,7 +124,22 @@ start() {
         wait_for 15 manager_ready ||
             fail 1 "the window manager did not start: $(tail -n 5 "$RUN/session.log")"
     fi
-    browser_visible || start_browser about:blank
+    # Firefox maps a window before the content process can paint. Wait for
+    # a local blank page to run across two frames before taking a snapshot.
+    if ! browser_visible; then
+        cat >"$RUN/blank.html" <<'HTML'
+<!doctype html><meta charset="utf-8"><script>
+requestAnimationFrame(() => requestAnimationFrame(() => document.title = "Husker ready"))
+</script>
+HTML
+        touch "$RUN/starting"
+        start_browser "file://$RUN/blank.html"
+    fi
+    # A readiness retry can find the window from an unfinished start.
+    if [ -f "$RUN/starting" ]; then
+        wait_for 30 blank_ready || fail 1 "Firefox did not render the blank page"
+        rm -f "$RUN/starting"
+    fi
 }
 
 status() {
@@ -142,11 +162,15 @@ open_url() {
     esac
     if browser_visible; then
         # Hands the URL to the running browser as a new tab and returns.
-        timeout 20 firefox-esr "$1" >>"$RUN/session.log" 2>&1 9>&- ||
+        # Bound resolver waits in the local launcher on an offline fork.
+        # The running browser keeps its own resolver settings.
+        RES_OPTIONS="attempts:1 timeout:1" timeout 20 firefox-esr "$1" >>"$RUN/session.log" 2>&1 9>&- ||
             fail 1 "Firefox did not accept the URL"
     else
         start_browser "$1"
     fi
+    # A successful open supersedes a pending blank page after a failed start.
+    rm -f "$RUN/starting"
 }
 
 capture() {

@@ -391,6 +391,7 @@ fn schema_effects_are_declared_per_command() {
         ("dev prepare", "non_idempotent"),
         ("dev new", "non_idempotent"),
         ("desktop prepare", "non_idempotent"),
+        ("desktop warm", "non_idempotent"),
         ("desktop new", "non_idempotent"),
         ("desktop click", "non_idempotent"),
         ("desktop type", "non_idempotent"),

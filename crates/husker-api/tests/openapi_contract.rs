@@ -380,6 +380,17 @@ async fn openapi_ports_tag_is_cross_platform() {
 async fn openapi_keeps_the_plain_fork_and_checkout_schemas_and_puts_restrictions_on_the_restricted_ones()
  {
     let doc = fetch_openapi().await;
+    let schemas = &doc["components"]["schemas"];
+    assert!(
+        schemas["CheckoutPoolRequest"]["properties"]
+            .get("expected_template_vm_id")
+            .is_none()
+    );
+    assert!(
+        schemas["RestrictedCheckoutPoolRequest"]["properties"]
+            .get("expected_template_vm_id")
+            .is_some()
+    );
     let restriction_fields = ["expires_after_secs", "owner", "network", "egress"];
     for (plain, restricted) in [
         ("ForkRequest", "RestrictedForkRequest"),

@@ -102,9 +102,13 @@ def check_screenshot(husker, vm, folder, name, *options):
 
 
 def check_input(husker, vm, folder):
+    # Simulate a start interrupted between rendering and clearing its marker.
+    husker("exec", vm, "--", "touch", "/run/husker-desktop/starting")
     husker("cp", str(Path(folder) / "page.html"), f"{vm}:/srv/proof.html", "--mode", "0644")
     husker.desktop("open", vm, "file:///srv/proof.html")
     state = wait_state(husker, vm, lambda s: True, "the page did not open")
+    # An explicit open supersedes the pending blank page.
+    husker.desktop("start", vm)
     left, top = state["left"], state["top"]
     pad = (left + 60, top + 180)
 
@@ -198,6 +202,28 @@ def check_restart(husker, vm):
     require(husker.desktop("status", vm)["running"] is True, "the desktop did not restart")
 
 
+def check_pool(husker, pool, created, folder):
+    for suffix, options in [("web", []), ("offline", ["--net", "none"])]:
+        vm = f"{pool}-{suffix}"
+        result = husker.desktop("new", vm, "--pool", pool, *options)
+        created.append(vm)
+        if options:
+            require(result["result"]["network"] == "none", "offline checkout has a network")
+        status = husker.desktop("status", vm)
+        require(status["running"] is True, "a checkout must be warm")
+        require((status["active_window"] or "").startswith("Husker ready"),
+                "the blank page must have rendered before checkout")
+        shot, _ = check_screenshot(husker, vm, folder, f"{suffix}.png")
+        require((shot["width"], shot["height"]) == (1024, 768), "pool screen size changed")
+        husker("cp", str(Path(folder) / "page.html"), f"{vm}:/srv/proof.html", "--mode", "0644")
+        husker.desktop("open", vm, "file:///srv/proof.html")
+        state = wait_state(husker, vm, lambda s: True, "the page did not open")
+        husker.desktop("click", vm, state["left"] + 100, state["top"] + 60)
+        husker.desktop("type", vm, vm)
+    for vm in created:
+        wait_state(husker, vm, lambda s: s["text"] == vm, "pool desktops are not independent")
+
+
 def main():
     if os.environ.get("HUSKER_RUN_DESKTOP_E2E") != "1":
         print("SKIPPED: set HUSKER_RUN_DESKTOP_E2E=1, HUSKER_DESKTOP_E2E_URL and HUSKER_DESKTOP_E2E_IMAGE")
@@ -220,13 +246,11 @@ def main():
                 husker("destroy", name, "--yes")
             created.clear()
 
-            pool = source + "-pool"
-            husker("pool", "create", pool, image, "--memory", "1536", "--ready-timeout", "60",
-                   "--ready-command", "husker-desktop", "start")
-            created.append(source + "-checkout")
-            husker("pool", "checkout", pool, "--name", created[0])
-            require(husker.desktop("status", created[0])["running"] is True, "a checkout must be warm")
-            check_screenshot(husker, created[0], folder, "checkout.png")
+            name = source + "-pool"
+            husker("desktop", "warm", name, "--image", image, "--memory", "1536",
+                   "--size", "1024x768", "--ready-timeout", "60")
+            pool = name
+            check_pool(husker, pool, created, folder)
     finally:
         leftovers = []
         for name in reversed(created):

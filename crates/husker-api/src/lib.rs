@@ -2096,6 +2096,29 @@ mod tests {
         (status, response_json(response).await)
     }
 
+    #[tokio::test]
+    async fn checkout_rejects_a_replaced_template_before_forking() {
+        let app = router_with_pool("tpl");
+        let response = app
+            .clone()
+            .oneshot(Request::get("/v1/pools/tpl").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let pool = response_json(response).await;
+        let current = pool["template_vm_id"].as_str().unwrap();
+        let path = "/v1/pools/tpl/checkout-restricted";
+        // An invalid lifetime reaches the core only with a matching template.
+        let mut body =
+            serde_json::json!({"expected_template_vm_id":current, "expires_after_secs":0});
+        let (status, result) = post_json(&app, path, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+        assert_eq!(result["kind"], "invalid_argument");
+        body["expected_template_vm_id"] = uuid::Uuid::new_v4().to_string().into();
+        let (status, result) = post_json(&app, path, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{result}");
+        assert_eq!(result["kind"], "pool_template_unavailable");
+    }
+
     /// Both restricted endpoints must hand the request's lifetime to the core. An invalid
     /// lifetime is rejected there before the source is looked up, so a handler
     /// that drops the field answers 404 or a state error instead of 400.

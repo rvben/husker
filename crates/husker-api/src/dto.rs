@@ -179,7 +179,7 @@ pub struct CheckoutPoolRequest {
 }
 
 /// Body for `POST /v1/pools/{name}/checkout-restricted`: a checkout that
-/// carries a restriction (a lifetime, an owner, a network mode or egress rules).
+/// carries a restriction such as a template identity, lifetime or network mode.
 ///
 /// Only a daemon that enforces these fields has the route, so a client
 /// talking to an older daemon is refused before anything is created instead of
@@ -187,6 +187,9 @@ pub struct CheckoutPoolRequest {
 #[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RestrictedCheckoutPoolRequest {
+    /// Refuse checkout if the named pool no longer has the inspected template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_template_vm_id: Option<uuid::Uuid>,
     /// Name for the checked-out VM. Generated from the pool name if omitted.
     #[serde(default)]
     pub vm_name: Option<String>,

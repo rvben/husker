@@ -44,8 +44,9 @@ boundary.
 For the prepared-image, agent, and private-preview workflow, see
 [Development computers](docs/development-computers.md).
 
-To give an agent a browser it can see and control, see
-[Virtual desktops](docs/desktops.md).
+For a browser an agent can see and control, [prepare a desktop](docs/desktops.md).
+On Firecracker, run `husker desktop warm browsers` once, then
+`husker desktop new web --pool browsers` to get a VM with Firefox already open.
 
 ### Install
 

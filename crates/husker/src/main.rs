@@ -2633,6 +2633,24 @@ async fn host_group_command(
     Ok(())
 }
 
+// Older daemons accept unknown creation fields. Check support before they
+// can create a template without running its workload readiness command.
+async fn pool_readiness_schema(client: &DaemonClient) -> Result<serde_json::Value> {
+    let schema: serde_json::Value = client
+        .execute_json(
+            client.get("/api-docs/openapi.json"),
+            "pool readiness support",
+        )
+        .await?;
+    anyhow::ensure!(
+        schema
+            .pointer("/components/schemas/CreatePoolRequest/properties/readiness")
+            .is_some(),
+        "the daemon does not support pool readiness checks, upgrade the daemon"
+    );
+    Ok(schema)
+}
+
 async fn pool_command(
     client: &DaemonClient,
     action: PoolAction,
@@ -2652,20 +2670,7 @@ async fn pool_command(
         } => {
             let mut body = serde_json::json!({ "name": &name });
             if !ready_command.is_empty() {
-                // Older daemons accept unknown create fields, so confirm support before
-                // sending a request that would otherwise create an unchecked template.
-                let schema: serde_json::Value = client
-                    .execute_json(
-                        client.get("/api-docs/openapi.json"),
-                        "pool readiness support",
-                    )
-                    .await?;
-                anyhow::ensure!(
-                    schema
-                        .pointer("/components/schemas/CreatePoolRequest/properties/readiness")
-                        .is_some(),
-                    "the daemon does not support pool readiness checks; upgrade the daemon"
-                );
+                pool_readiness_schema(client).await?;
                 body["readiness"] = serde_json::json!({"argv": ready_command, "timeout_secs": ready_timeout.unwrap_or(30)});
             }
             if let Some(path) = rootfs {
@@ -5263,8 +5268,7 @@ fn network_mismatch(requested: Option<&str>, record: &serde_json::Value) -> Opti
 /// A network mode other than the default NAT is a restriction the daemon must
 /// apply before the guest runs. The same goes for every other field an older
 /// daemon would drop from a fork or checkout body (a lifetime, an owner, egress
-/// rules); the CLI sends only `network`, and `nat` is what the plain route
-/// already does, so the plain body carries no network field at all.
+/// rules). The plain route already provides `nat` without a network field.
 fn is_restricted_network(net: Option<&str>) -> bool {
     net.is_some_and(|n| n != "nat")
 }

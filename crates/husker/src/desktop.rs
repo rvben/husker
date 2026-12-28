@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::cli::{DesktopAction, OutputFormat};
+use crate::cli::{DesktopAction, DesktopSettings, OutputFormat, screen_size};
 use crate::cli_contract::CliErrorKind;
 use crate::daemon_client::{ApiFailure, DaemonClient};
 use crate::daemon_target::DaemonTarget;
@@ -21,7 +21,7 @@ const PROVISION: &str = include_str!("../../../guest/desktop/provision.sh");
 const HELPER: &str = include_str!("../../../guest/desktop/husker-desktop");
 /// Prove that the desktop starts, then drop the browser profile: it holds
 /// identifiers that every VM created from the image would otherwise share.
-const CHECK: &str = "set -eu; husker-desktop start; husker-desktop screenshot >/dev/null; pkill -u desktop; n=0; while pgrep -u desktop >/dev/null; do n=$((n+1)); test $n -lt 100; sleep .1; done; rm -rf /home/desktop/.mozilla /home/desktop/.cache /run/husker-desktop /tmp/.X0-lock /tmp/.X11-unix/X0 /var/lib/husker/sessions; sync";
+const CHECK: &str = "set -eu; husker-desktop start; husker-desktop screenshot >/dev/null; pkill -u desktop; n=0; while pgrep -u desktop >/dev/null; do n=$((n+1)); test $n -lt 100; sleep .1; done; rm -rf /home/desktop/.mozilla /home/desktop/.config/mozilla /home/desktop/.cache /run/husker-desktop /tmp/.X0-lock /tmp/.X11-unix/X0 /var/lib/husker/sessions; sync";
 /// Tells an image without the helper apart from a helper that failed.
 const INVOKE: &str = "command -v husker-desktop >/dev/null || exit 127; exec husker-desktop \"$@\"";
 
@@ -163,6 +163,89 @@ async fn screenshot(
     }))
 }
 
+async fn warm(
+    daemon: &DaemonClient,
+    name: String,
+    settings: DesktopSettings,
+    timeout_secs: u32,
+) -> Result<Value> {
+    segment(&name)?;
+    segment(&settings.image)?;
+    let schema = crate::pool_readiness_schema(daemon).await?;
+    anyhow::ensure!(
+        schema.pointer("/components/schemas/RestrictedCheckoutPoolRequest/properties/expected_template_vm_id").is_some(),
+        "upgrade the daemon to support template checks before creating a desktop pool"
+    );
+    let request = husker_core::CreatePoolRequest {
+        name,
+        rootfs_path: Some(settings.image.into()),
+        kernel_path: None,
+        initrd_path: None,
+        vcpu_count: Some(settings.cpus),
+        mem_size_mib: Some(settings.memory),
+        readiness: Some(husker_core::PoolReadiness {
+            argv: vec!["husker-desktop".into(), "start".into(), settings.size],
+            timeout_secs,
+        }),
+    };
+    daemon
+        .execute_json(daemon.post("/v1/pools").json(&request), "desktop pool")
+        .await
+}
+
+async fn checkout(
+    daemon: &DaemonClient,
+    name: &str,
+    pool: &str,
+    net: Option<String>,
+) -> Result<Value> {
+    segment(name)?;
+    segment(pool)?;
+    let path = format!("/v1/pools/{pool}");
+    let info: husker_api::PoolResponse = daemon
+        .execute_json(daemon.get(&path), "desktop pool")
+        .await?;
+    // Generic pools created with the documented ready command omit the size.
+    let desktop = info
+        .readiness
+        .is_some_and(|check| match check.argv.as_slice() {
+            [cmd, action, rest @ ..] if cmd == "husker-desktop" && action == "start" => {
+                rest.is_empty() || matches!(rest, [size] if screen_size(size).is_ok())
+            }
+            _ => false,
+        });
+    if !desktop {
+        return Err(ApiFailure::with_kind(
+            CliErrorKind::InvalidUsage,
+            format!("pool '{pool}' does not start a desktop"),
+            Some("create a browser pool with `husker desktop warm <pool>`".into()),
+        )
+        .into());
+    }
+    // Readiness runs on the template and again inside the fork. Never issue
+    // a separate start by VM name or retry an unguarded checkout.
+    let request = husker_api::RestrictedCheckoutPoolRequest {
+        vm_name: Some(name.into()),
+        expected_template_vm_id: Some(
+            info.template_vm_id
+                .parse()
+                .context("invalid desktop template id")?,
+        ),
+        network: net,
+        ..Default::default()
+    };
+    let vm = daemon
+        .execute_json(
+            daemon
+                .post(format!("{path}/checkout-restricted"))
+                .json(&request),
+            "desktop pool checkout",
+        )
+        .await?;
+    crate::verify_requested_network(daemon, request.network.as_deref(), &vm, name).await?;
+    Ok(vm)
+}
+
 pub(crate) async fn desktop(
     target: &DaemonTarget,
     config_path: Option<&Path>,
@@ -202,22 +285,49 @@ pub(crate) async fn desktop(
             .await?;
             display(output, "desktop prepare", &builder, "result", result);
         }
+        DesktopAction::Warm {
+            name,
+            settings,
+            ready_timeout,
+        } => {
+            let text =
+                format!("Created desktop pool {name}. Run `husker desktop new <vm> --pool {name}`");
+            let pool = warm(daemon, name, settings, ready_timeout).await?;
+            crate::print_output(
+                output,
+                &json!({"status":"ok","action":"desktop-warm","pool":pool}),
+                text,
+            );
+        }
         DesktopAction::New {
             name,
-            image,
-            cpus,
-            memory,
+            pool,
+            net,
+            settings,
             disk_size,
-            size,
         } => {
-            let vm = create(target, config_path, &name, &image, cpus, memory, disk_size).await?;
-            invoke(daemon, &name, &["start", &size])
-                .await
-                .map_err(|error| {
-                    let mut failure = ApiFailure::from_error(&error);
-                    failure.add_hint(format!("VM '{name}' is retained for inspection"));
-                    failure
-                })?;
+            let vm = if let Some(pool) = pool {
+                checkout(daemon, &name, &pool, net).await?
+            } else {
+                let vm = create(
+                    target,
+                    config_path,
+                    &name,
+                    &settings.image,
+                    settings.cpus,
+                    settings.memory,
+                    disk_size,
+                )
+                .await?;
+                invoke(daemon, &name, &["start", &settings.size])
+                    .await
+                    .map_err(|error| {
+                        let mut failure = ApiFailure::from_error(&error);
+                        failure.add_hint(format!("VM '{name}' is retained for inspection"));
+                        failure
+                    })?;
+                vm
+            };
             display(output, "desktop new", &name, "result", vm);
         }
         DesktopAction::Start { name, size } => {

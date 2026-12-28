@@ -833,6 +833,20 @@ pub(crate) enum DevAction {
     Check { name: String },
 }
 
+#[derive(clap::Args)]
+pub(crate) struct DesktopSettings {
+    /// Catalog image built by desktop prepare
+    #[arg(long, default_value = "husker-desktop")]
+    pub image: String,
+    #[arg(long, default_value_t = 2)]
+    pub cpus: u32,
+    #[arg(long, default_value_t = 2048)]
+    pub memory: u32,
+    /// Screen size in pixels
+    #[arg(long, value_parser = screen_size, default_value = "1280x800")]
+    pub size: String,
+}
+
 #[derive(Subcommand)]
 pub(crate) enum DesktopAction {
     /// Build a credential-free desktop image once on the daemon host
@@ -849,20 +863,32 @@ pub(crate) enum DesktopAction {
         #[arg(long, default_value = "10G")]
         disk_size: String,
     },
-    /// Create a VM from a prepared image and start its desktop
+    /// Create a Firecracker pool with a blank Firefox window already open
+    ///
+    /// Checkouts copy the same browser memory and profile. Use a fresh,
+    /// signed-out image prepared by the current CLI.
+    Warm {
+        /// Pool name for desktop new --pool
+        name: String,
+        #[command(flatten)]
+        settings: DesktopSettings,
+        /// Seconds to wait for the template desktop to start
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u32).range(1..=300))]
+        ready_timeout: u32,
+    },
+    /// Create a desktop from a prepared image or check one out of a warm pool
     New {
         name: String,
-        #[arg(long, default_value = "husker-desktop")]
-        image: String,
-        #[arg(long, default_value_t = 2)]
-        cpus: u32,
-        #[arg(long, default_value_t = 2048)]
-        memory: u32,
+        /// Use the running browser, screen size and VM settings from this pool
+        #[arg(long, conflicts_with_all = ["image", "cpus", "memory", "disk_size", "size"])]
+        pool: Option<String>,
+        /// Network mode for a pool checkout (default nat)
+        #[arg(long, requires = "pool", value_parser = ["nat", "none"])]
+        net: Option<String>,
+        #[command(flatten)]
+        settings: DesktopSettings,
         #[arg(long, default_value = "10G")]
         disk_size: String,
-        /// Screen size in pixels
-        #[arg(long, value_parser = screen_size, default_value = "1280x800")]
-        size: String,
     },
     /// Start whatever part of the desktop is not running, for example after a cold boot
     Start {
@@ -936,7 +962,7 @@ pub(crate) enum DesktopAction {
 }
 
 /// A `WIDTHxHEIGHT` screen size the virtual display can serve.
-fn screen_size(value: &str) -> Result<String, String> {
+pub(crate) fn screen_size(value: &str) -> Result<String, String> {
     let side = |text: &str| {
         text.parse::<u32>()
             .ok()
@@ -1913,6 +1939,7 @@ pub(crate) const COMMAND_CONTRACTS: &[CommandContract] = &[
     CommandContract::object("dev new", Effects::NonIdempotent, DEV_OUTPUT),
     CommandContract::object("dev check", Effects::Idempotent, DEV_OUTPUT),
     CommandContract::object("desktop prepare", Effects::NonIdempotent, DEV_OUTPUT),
+    CommandContract::object("desktop warm", Effects::NonIdempotent, POOL_ACTION),
     CommandContract::object("desktop new", Effects::NonIdempotent, DEV_OUTPUT),
     CommandContract::object("desktop start", Effects::Idempotent, VM_ACTION),
     CommandContract::object("desktop status", Effects::ReadOnly, DESKTOP_STATUS_OUTPUT),

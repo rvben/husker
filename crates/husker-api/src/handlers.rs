@@ -3132,13 +3132,13 @@ pub(crate) async fn delete_pool<B: VmmBackend + 'static>(
     responses(
         (status = 201, description = "Fresh VM forked from the pool", body = VmResponse),
         (status = 403, description = "Readiness command denied", body = ErrorResponse),
+        (status = 409, description = "Pool template changed", body = ErrorResponse),
         (status = 429, description = "VM capacity reached", body = ErrorResponse),
         (status = 503, description = "Workload readiness deadline elapsed", body = ErrorResponse),
         (status = 404, description = "Pool not found", body = ErrorResponse)
     )
 )]
-/// A checkout with a lifetime, an owner, a network mode or egress rules; see
-/// `fork_vm_restricted` for why it is a separate path.
+/// A checkout with restrictions. See `fork_vm_restricted` for route selection.
 pub(crate) async fn checkout_pool_restricted<B: VmmBackend + 'static>(
     State(core): State<SharedCore<B>>,
     State(policy): State<Arc<ApiPolicy>>,
@@ -3151,7 +3151,15 @@ pub(crate) async fn checkout_pool_restricted<B: VmmBackend + 'static>(
         network: req.network,
         egress: req.egress,
     };
-    checkout_with_options(&core, &policy, &name, req.vm_name.as_deref(), options).await
+    checkout_with_options(
+        &core,
+        &policy,
+        &name,
+        req.vm_name.as_deref(),
+        req.expected_template_vm_id,
+        options,
+    )
+    .await
 }
 
 #[utoipa::path(
@@ -3179,6 +3187,7 @@ pub(crate) async fn checkout_pool<B: VmmBackend + 'static>(
         &policy,
         &name,
         req.vm_name.as_deref(),
+        None,
         husker_core::ForkOptions::default(),
     )
     .await
@@ -3189,9 +3198,18 @@ async fn checkout_with_options<B: VmmBackend + 'static>(
     policy: &Arc<ApiPolicy>,
     pool_name: &str,
     vm_name: Option<&str>,
+    expected_template: Option<uuid::Uuid>,
     options: husker_core::ForkOptions,
 ) -> Result<(StatusCode, Json<VmResponse>), (StatusCode, Json<ErrorResponse>)> {
     let pool = core.get_pool(pool_name).map_err(map_error)?;
+    if let Some(template) = expected_template
+        && template != pool.template_vm_id
+    {
+        return Err(map_error(CoreError::PoolTemplateUnavailable {
+            pool: pool_name.into(),
+            template,
+        }));
+    }
     authorize_pool_readiness(pool.readiness.as_ref(), policy).map_err(|e| *e)?;
     let vm = core
         .checkout_pool_record(pool, vm_name, options)

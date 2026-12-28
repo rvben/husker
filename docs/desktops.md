@@ -81,14 +81,38 @@ receives it, and a screenshot shows it when the field does.
 
 ## Warm pools and forks
 
-A pool captures the desktop with its browser already running:
+`desktop warm` starts Firefox from a prepared image and suspends the VM.
+The current guest helper waits for a local blank page to render and show
+`Husker ready` in the window title. Each checkout gets its own running VM.
+
+If you prepared an image with an older CLI, run
+`husker desktop prepare --image desk-v2` and pass `--image desk-v2` to
+`desktop warm`. The updated helper and Firefox profile cleanup are part of
+the image. Upgrading the CLI alone leaves existing images and pools unchanged.
 
 ```sh
-husker pool create browsers husker-desktop --cpus 2 --memory 2048 \
-  --ready-timeout 60 --ready-command husker-desktop start
-husker pool checkout browsers --name job-1
+husker desktop warm browsers --size 1280x800
+husker desktop new job-1 --pool browsers
+husker desktop new job-2 --pool browsers --net none
 husker desktop open job-1 https://example.com
+husker desktop screenshot job-2 offline.png
+
+husker destroy job-1 --yes
+husker destroy job-2 --yes
+husker pool delete browsers --yes
 ```
+
+Set `--image`, `--cpus`, `--memory` and `--size` on `warm`. The pool fixes these
+settings and the disk size. The browser check runs both on the template and on
+each checkout. Use `--ready-timeout` on `warm` to change the template deadline
+(default 120 seconds). The checkout check uses the same limit capped at 30 seconds.
+Checkouts use NAT by default. With `--net none` the guest is offline and desktop
+controls still work.
+
+`desktop new --pool` also accepts pools created with
+`husker pool create ... --ready-command husker-desktop start`. It refuses
+unrelated pools and fails if the template changes during checkout. Both desktop
+pool commands require a daemon with template checks.
 
 A desktop can also be prepared by hand, suspended and forked:
 
@@ -98,9 +122,11 @@ husker fork web web-a
 husker fork web web-b
 ```
 
-Every fork starts from the same browser memory and profile. Sign in before
-forking and all forks are signed in to the same session; a site sees them as one
-browser. Sign in after forking, or check out from a pool, to keep them apart.
+Forks and pool checkouts copy the browser memory and profile, including any
+cookies, identifiers and in-process random state in the template. Keep
+templates signed out. Sign in separately after checkout. When jobs require
+independent browser identities or fresh process state, use `desktop new`
+without `--pool` from a freshly prepared image.
 
 ## Use it from other programs
 
@@ -130,9 +156,10 @@ desktop image.
 
 ## Validation
 
-The live check needs a test daemon with Firecracker and a prepared image. It
-creates its own VMs and one pool, drives a page that reports every event it
-receives, and removes what it created:
+The live check needs a test daemon with Firecracker and an image prepared by
+the CLI under test. It creates its own VMs and one pool, drives a page that
+reports every event it receives, and checks for independent input in two
+checkouts. It removes the VMs and pool when it finishes.
 
 ```sh
 HUSKER_RUN_DESKTOP_E2E=1 HUSKER_DESKTOP_E2E_URL=http://127.0.0.1:7777 \
