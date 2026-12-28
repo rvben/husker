@@ -302,8 +302,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         // persist. The guest's internal vsock CID stays the source's (baked in
         // the snapshot), which is harmless because host->guest agent connections
         // are Unix-socket-path based, not CID-addressed.
-        // PERF-1 measurement: split the source-lock-serialized disk work
-        // (allocate/clone/restore) from the fork-only tail (reconfigure/attach).
+        // Measure allocation and restore separately from the fork-only tail.
         let t_start = std::time::Instant::now();
         // An isolated fork keeps the address baked into its snapshot, which no
         // bridge ever sees, so it takes none from the pool.
@@ -332,26 +331,6 @@ impl<B: VmmBackend> HuskerCore<B> {
             guest_ip.map(|ip| ip.to_string()).as_deref(),
         )?;
 
-        // Create the TAP (Firecracker binds it during restore) but do NOT attach it
-        // to the bridge yet: the fork resumes with the source's IP and MAC, so
-        // bridging it before the guest is re-homed would put a duplicate identity on
-        // the shared L2. It joins the bridge only after ReconfigureNetwork below.
-        resources.tap_name = Some(tap_name.clone());
-        // An isolated fork's TAP is dropped on the host before it exists, so no
-        // address the link might later acquire can ever reach a host service.
-        // The rule is keyed by name and stays until the TAP is deleted.
-        if let ForkNetwork::Isolated = network {
-            self.host_network.isolate_tap(&tap_name).await?;
-        }
-        self.host_network.create_tap(&tap_name).await?;
-        if self.guest_source_binding
-            && let Some(ip) = guest_ip
-        {
-            self.host_network
-                .bind_guest_source(&tap_name, ip, &mac, gateway)
-                .await?;
-        }
-
         // Clone the source's live rootfs into the fork's dir (reflink CoW).
         let fork_dir = self.storage.vm_dir(fork_name);
         if fork_dir.exists() {
@@ -363,9 +342,38 @@ impl<B: VmmBackend> HuskerCore<B> {
         resources.vm_dir = Some(fork_dir.clone());
         let source_rootfs = self.storage.vm_dir(&source.name).join("rootfs.ext4");
         let fork_rootfs = fork_dir.join("rootfs.ext4");
-        self.storage_driver
-            .clone_rootfs(&source_rootfs, &fork_rootfs)
-            .await?;
+
+        // Create the TAP (Firecracker binds it during restore) but do NOT attach it
+        // to the bridge yet: the fork resumes with the source's IP and MAC, so
+        // bridging it before the guest is re-homed would put a duplicate identity on
+        // the shared L2. It joins the bridge only after ReconfigureNetwork below.
+        resources.tap_name = Some(tap_name.clone());
+        let prepare_tap = async {
+            // An isolated fork's TAP is dropped on the host before it exists, so no
+            // address the link might later acquire can ever reach a host service.
+            // The rule is keyed by name and stays until the TAP is deleted.
+            if let ForkNetwork::Isolated = network {
+                self.host_network.isolate_tap(&tap_name).await?;
+            }
+            self.host_network.create_tap(&tap_name).await?;
+            if self.guest_source_binding
+                && let Some(ip) = guest_ip
+            {
+                self.host_network
+                    .bind_guest_source(&tap_name, ip, &mac, gateway)
+                    .await?;
+            }
+            Ok::<_, CoreError>(())
+        };
+        // Both operations own resources tracked above. Wait for both even on
+        // failure so a blocking copy or host command cannot race rollback.
+        let (tap, disk) = tokio::join!(
+            prepare_tap,
+            self.storage_driver
+                .clone_rootfs(&source_rootfs, &fork_rootfs)
+        );
+        tap?;
+        disk?;
 
         // A filtered fork's policy goes in before the guest can run: the
         // restore resumes the workload, and the TAP is still unbridged, so a
@@ -523,7 +531,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             disk_phase_ms = disk_phase.as_millis() as u64,
             tail_ms = (total - disk_phase).as_millis() as u64,
             total_ms = total.as_millis() as u64,
-            "fork phase timing (disk_phase holds the source lock; tail is fork-only)"
+            "fork phase timing (disk_phase includes restore; tail is fork-only)"
         );
         Ok(record)
     }

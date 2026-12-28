@@ -22,6 +22,7 @@ static RESTORE_HOSTNAMES: std::sync::Mutex<Vec<Option<String>>> = std::sync::Mut
 #[cfg(feature = "linux-net")]
 #[derive(Default)]
 struct TestHostNetwork {
+    tap_gate: Option<Arc<CreateGate>>,
     taps: Mutex<HashSet<String>>,
     operations: Mutex<Vec<String>>,
     forwards: Mutex<HashSet<(u16, String)>>,
@@ -137,6 +138,9 @@ impl husker_net::HostNetwork for TestHostNetwork {
     fn create_tap<'a>(&'a self, name: &'a str) -> husker_net::NetworkFuture<'a, ()> {
         Box::pin(async move {
             self.taps.lock().await.insert(name.to_string());
+            if let Some(gate) = &self.tap_gate {
+                gate.hold().await;
+            }
             if self
                 .fail_next_create_tap
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -1558,6 +1562,43 @@ async fn egress_policy_failure_rolls_back_before_vm_boot_or_persistence() {
     assert!(core.list_vms().unwrap().is_empty());
     assert!(!network.has_tap("husker3").await);
     assert!(network.egress.lock().await.is_empty());
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn fork_clones_during_tap_setup_and_rolls_back_both_on_tap_failure() {
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state = husker_state::StateStore::open_memory().unwrap();
+    let source = core_with_vm("source", "suspended", &[])
+        .get_vm("source")
+        .unwrap();
+    state.insert_vm(&source).unwrap();
+    let gate = Arc::new(CreateGate::default());
+    let network = Arc::new(TestHostNetwork {
+        tap_gate: Some(gate.clone()),
+        ..Default::default()
+    });
+    network.fail_next_create_tap();
+    let core = fresh_linux_core_with_state(tmp.path(), state, network.clone());
+    let source = tmp.path().join("vms/source/rootfs.ext4");
+    let child = tmp.path().join("vms/clone/rootfs.ext4");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, b"source disk").unwrap();
+    let task = tokio::spawn(async move { core.fork_vm("source", "clone").await });
+    let overlap = tokio::time::timeout(Duration::from_secs(3), async {
+        while !gate.reached() || std::fs::read(&child).ok().as_deref() != Some(b"source disk") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    gate.release();
+    assert!(matches!(task.await.unwrap(), Err(CoreError::Network(_))));
+    assert!(network.taps.lock().await.is_empty());
+    assert!(!child.parent().unwrap().exists());
+    assert_eq!(std::fs::read(source).unwrap(), b"source disk");
+    overlap.expect("fork disk must be ready while TAP creation is pending");
 }
 
 #[cfg(feature = "linux-net")]

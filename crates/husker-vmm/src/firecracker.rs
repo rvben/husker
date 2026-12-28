@@ -1723,7 +1723,11 @@ impl VmmBackend for FirecrackerBackend {
                 .persist(dir)?;
             }
             drop(instances);
-            if fork.is_some() || private_rootfs.is_some() {
+            // The alias is restored and recovery owns the private disk. Release
+            // the remaining source guard before waiting for the child's vCPUs.
+            let resume = fork.is_some() || private_rootfs.is_some();
+            drop(fork);
+            if resume {
                 Self::fc_patch(
                     &socket_path,
                     "/vm",
@@ -2562,6 +2566,10 @@ mod tests {
                     let resume_request = String::from_utf8_lossy(&request[..n]);
                     assert!(resume_request.starts_with("PATCH /vm "));
                     assert!(resume_request.contains(r#""state":"Resumed""#));
+                    assert!(
+                        source_lock.try_lock().is_ok(),
+                        "the fork's resume no longer needs the restored source"
+                    );
                     assert_eq!(std::fs::read(&source).unwrap(), b"original source");
                     if outcome == "reject-resume" {
                         resume
