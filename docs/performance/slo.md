@@ -87,23 +87,35 @@ counters so other hosts and workloads can be compared on their own terms.
 
 ## Pool snapshot and read-ahead experiment
 
-Run `make bench-pool` as root on an idle x86-64 Linux KVM host with Firecracker
-1.16 or later, Python 3.10+, debugfs, iproute2, nftables and unshare. Use a
-disk-backed temporary directory with several GiB free. The target builds the
-optimized deploy profile with `husker-vmm/pool-bench`, verifies the pinned
-guest images and runs a disposable daemon in private PID, mount and network
-namespaces. `make test-pool-bench` checks the measurement helpers separately.
+Run `make bench-pool` as root on an idle x86-64 Linux KVM host with
+Firecracker 1.16.2, its matching `snapshot-editor`, Python 3.10+, debugfs,
+iproute2, nftables and unshare. Set `HUSKER_SNAPSHOT_EDITOR` to the editor's
+absolute path if it is outside PATH or has a versioned filename. Set
+`TMPDIR` to disk-backed storage on the filesystem being evaluated. The
+target builds the optimized deploy profile with `husker-vmm/pool-bench`,
+verifies the pinned guest images and runs a disposable daemon in private
+PID, mount and network namespaces. Run `make test-pool-bench` to check the
+measurement helpers separately.
 
-A fresh tracked template can use its first Firecracker `Diff` as a standalone
-memory image. Before timing, the harness takes a Diff and two
-consecutive Fulls while the same guest remains paused. It reports both sets
-of differing offsets. If the Fulls differ on more than one page, or the Diff
-differs outside that page or at more bytes than the control, the run stops.
-Any difference leaves byte equality unproven. Two simultaneous siblings must
-each verify an 8 MiB random tmpfs file against the original checksum and
-answer a unique request. Only the named test template enables tracking.
-Ordinary builds, retries and captures of restored or forked guests always
-use full snapshots. Never overlay a first Diff on an old file.
+Before timing, the harness takes the first tracked Diff and two consecutive
+Full snapshots while the guest remains paused. Firecracker's
+[vsock save path](https://github.com/firecracker-microvm/firecracker/blob/v1.16.2/src/vmm/src/devices/virtio/vsock/device.rs#L458-L466)
+consumes one event descriptor per save. The harness decodes the event queue
+from each VM state and predicts the reset payload, used index, descriptor ID
+and length from the earlier guest memory. It applies those writes to a private
+mapping, compares every byte with the next capture and rejects any other
+difference. It reports the original changed offsets separately. This check
+assumes a contiguous x86 guest below the MMIO gap.
+
+Two concurrent siblings must verify an 8 MiB random tmpfs file against the
+original checksum and answer unique requests after a cold restore. Set
+`HUSKER_BENCH_STRESS=1` for an additional 1,536 MiB guest with a 256 MiB
+payload and three successive pairs of cold restores. The same option adds a
+512 MiB guest with a 384 MiB payload. Each restored sibling must report
+at most 128 MiB available in `/proc/meminfo`. Allow at least 8 GiB
+of temporary disk space for this run. Only the named test template enables
+tracking. Ordinary builds, retries and captures of restored or forked guests
+always use full snapshots. Never overlay a first Diff on an old file.
 
 Four rounds alternate capture order. Each 512 MiB template boots the delayed
 request/reply service used by the pool gate. Capture rows report total pool
@@ -143,10 +155,10 @@ four fresh templates per capture mode.
 | VMM writes | 512.0 MiB | 65.4 MiB |
 | Final disk allocation | 56.9 MiB | 65.3 MiB |
 
-Both restored siblings verified the payload. The Diff and subsequent Full
-differed at three bytes on one page. Two successive Fulls also differed at
-three bytes on that page. This leaves the page unresolved. Keep first Diff
-experimental. The saved writes came with a larger final allocation.
+Both restored siblings verified the payload. Each comparison found three
+changed bytes on the same page. The offsets match the vsock used-ring writes
+verified on bare metal below. First Diff remains experimental. It reduced
+writes but left a larger final allocation.
 
 All 96 timed requests succeeded. The table pools the two capture modes.
 Each row compares eight paired batches. Times are median last replies,
@@ -163,8 +175,112 @@ At width two the second warm batch won every pair regardless of hints.
 There is no consistent warm-cache benefit here. Across all width-two
 batches, the median longer wait for the name locks was 359 ms. Median
 private dirty memory per clone ranged from 3.1 to 3.7 MiB across the
-settings. Recheck on reflink storage and a representative application
-before considering automatic read-ahead.
+settings.
+
+### Bare-metal checks on 2026-12-28
+
+The same fixture ran on an Intel N100 with four cores, 15.4 GiB of RAM,
+Firecracker 1.16.2 and reflink-enabled XFS on a loop device. These are
+observations from a shared host. The baseline completed 96 timed requests.
+Host I/O varied enough that the four Diff capture times ranged from 169 ms
+to 2.60 s. Median writes were 512.0 MiB for Full and 65.4 MiB for Diff.
+Final allocations were 57.0 MiB and 65.4 MiB, respectively.
+
+| Snapshot cache | Concurrent requests | No hints | Read-ahead | Faster with hints |
+| --- | ---: | ---: | ---: | ---: |
+| Cold | 1 | 112 ms | 107 ms | 6 of 8 |
+| Cold | 2 | 143 ms | 156 ms | 1 of 8 |
+| Warm | 1 | 95 ms | 97 ms | 3 of 8 |
+| Warm | 2 | 137 ms | 151 ms | 4 of 8 |
+
+Cache temperature alone is a poor trigger for automatic read-ahead.
+Even cold concurrent requests usually took longer with hints. The median
+longer lock wait for a pair was about 38 ms on this host.
+
+For both guest sizes, the only differing bytes were the low bytes of the
+used index, descriptor ID and four-byte length. Two successive Fulls
+advanced to the next slot. In a separate control without vsock, both
+comparisons were byte-identical. All six cold restores of the larger
+guest verified their checksums. Both 512 MiB siblings holding a 384 MiB
+payload verified it with about 58 MiB of guest memory available.
+
+In a separate recovery drill, a 1,536 MiB guest held a 512 MiB random file
+in tmpfs. The daemon was killed while Firecracker was writing its first
+Diff, before the suspend manifest existed. On restart the slot was gone,
+the guest was stopped and resume returned HTTP 409. A new guest with the
+same name completed a suspend, resume and command round trip.
+
+### Comparing fork preparation
+
+Two runs alternated the optimized binaries against one persisted 512 MiB
+Full template per run. Each of eight blocks ran both binaries, reversing
+their order every block. After an untimed pair, each binary handled three
+cold pairs and three warm pairs with no hints. The table shows medians of
+the longer lock wait and the later application reply in each pair.
+
+| Run | Cache | Lock wait before | Lock wait after | Last reply before | Last reply after | Faster replies after |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Shared | Cold | 61.1 ms | 61.1 ms | 200.3 ms | 202.2 ms | 10 of 24 |
+| Shared | Warm | 62.3 ms | 58.0 ms | 194.1 ms | 185.5 ms | 21 of 24 |
+| Quieter | Cold | 41.1 ms | 40.5 ms | 149.3 ms | 148.3 ms | 14 of 24 |
+| Quieter | Warm | 40.4 ms | 38.9 ms | 143.5 ms | 142.9 ms | 13 of 24 |
+
+The repeat began with no other Firecracker guests. The larger warm gain
+did not repeat. Across both cache states in the quieter run, median lock
+wait fell from 41.0 to 39.6 ms and the last reply from 147.0 to 146.2 ms.
+Expect a small reduction in contention on this filesystem.
+
+Disk cloning overlaps TAP preparation. The source stays locked during
+cloning and snapshot load because its disk path can temporarily point at
+another fork's clone. Successful forks release it after restoring the
+alias and saving recovery state, before vCPU resume. An ambiguous load
+retains the lock until the backend confirms cleanup.
+
+### Workload trials
+
+Four rounds per workload alternated cold and warm starts of a single clone,
+with and without the same trained hints. Each used a fresh Full template
+and one vCPU. The timer covered advice, checkout and execution through a
+verified result. The root disk remained under normal Linux caching. These
+are small offline tasks, and concurrent disk activity varied.
+
+- Python serialized and parsed 10,000 integers and checked their sum.
+- A detached session wrote a Python module and two tests, ran the tests
+  and returned a success marker through the session events endpoint. This
+  exercises the execution part of a coding session without a model call.
+- Cargo built a dependency-free Rust project offline. The guest ran the
+  binary and checked its output.
+- Firefox opened a local page on an Xvfb desktop. The test read the
+  framebuffer until it saw both colors produced by the page's timer.
+
+The following medians measure time to verified completion in milliseconds
+on the optimized build. Each cell represents four runs. Firefox used
+1,536 MiB of guest RAM and the other workloads used 768 MiB.
+
+| Workload | Cold | Cold with hints | Warm | Warm with hints |
+| --- | ---: | ---: | ---: | ---: |
+| Python | 356 | 347 | 316 | 325 |
+| Detached session | 729 | 770 | 694 | 673 |
+| Cargo | 1,154 | 1,235 | 1,077 | 1,094 |
+| Firefox launched after checkout | 15,854 | 15,784 | 15,541 | 15,551 |
+| Firefox running at capture | 1,226 | 1,237 | 840 | 872 |
+
+Read-ahead lost all four cold Cargo comparisons and three of the four cold
+detached sessions. The default checkout path does not issue these hints.
+
+For the second Firefox run the pool readiness command launched Xvfb and
+Firefox once, waited for both colors and saved the browser PID and template
+MAC. Readiness on a clone checked that the process and framebuffer still
+existed. The measured command required a new guest MAC and both colors
+from the live display, with no relaunch. All 16 timed clones passed.
+Template creation took 10.6 seconds in this run.
+
+For a reusable desktop, prepare an empty profile and a local page before
+capture. Keep per-job data and authentication out of the template. The
+cold median checkout itself rose from 133 to 282 ms without hints, but
+the time to a working page fell from 15.85 to 1.23 seconds. These were
+separate runs on a shared host, so the exact difference depends on load
+and browser startup behavior.
 
 ## Runtime observability
 

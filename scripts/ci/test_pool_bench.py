@@ -3,10 +3,12 @@
 import contextlib
 import io
 import json
+import struct
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from pool_bench import (
     PAGE,
@@ -29,25 +31,64 @@ class PoolBenchTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             ranges(bytes([0, 0, 0]))
 
-    def test_comparison_reports_motion_and_rejects_unrelated_mismatch(self):
+    def test_only_the_expected_descriptor_can_advance_the_event_ring(self):
         with tempfile.TemporaryDirectory() as directory:
             memory = Path(directory) / "memory"
-            first = memory.parent / "reference/memory"
-            second = memory.parent / "control/memory"
-            for path in (memory, first, second):
+            paths = [
+                memory,
+                memory.parent / "reference/memory",
+                memory.parent / "control/memory",
+            ]
+            buf = bytearray(PAGE)
+            struct.pack_into("<HHH", buf, 130, 2, 1, 0)
+            for i in range(2):
+                struct.pack_into("<QIHH", buf, i * 16, 512 + 4 * i, 4, 2, 0)
+            states = []
+            for n, path in enumerate(paths):
                 path.parent.mkdir(exist_ok=True)
-                path.write_bytes(bytes(PAGE * 2))
-            with contextlib.redirect_stdout(io.StringIO()) as out:
-                compare_memory(memory)
-                first.write_bytes(b"a" + bytes(PAGE * 2 - 1))
-                compare_memory(memory)
-                memory.write_bytes(bytes(PAGE) + b"x" + bytes(PAGE - 1))
+                if n:
+                    struct.pack_into("<H", buf, 258, n)
+                    struct.pack_into("<II", buf, 260 + (n - 1) * 8, 2 - n, 4)
+                path.write_bytes(buf)
+                queue = f"""QueueState {{
+                    size: 2, ready: true, desc_table: 0, avail_ring: 128,
+                    used_ring: 256, next_avail: {n}, next_used: {n},
+                }},"""
+                states.append(
+                    "vsock_device: Some( device_type: Vsock, queues: ["
+                    + queue * 3
+                    + "]"
+                )
+            with patch("pool_bench.subprocess.check_output", side_effect=states * 5):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    compare_memory(memory)
+                row = json.loads(out.getvalue())
+                self.assertFalse(row["byte_identical"])
+                self.assertEqual(row["diff_vs_full"], [258, 260, 264])
+                with memory.open("r+b") as file:
+                    file.seek(300)
+                    file.write(b"x")
+                    file.flush()
+                    with self.assertRaisesRegex(RuntimeError, "unexplained"):
+                        compare_memory(memory)
+                    file.seek(300)
+                    file.write(bytes(1))
+                # Corruption in the Diff must not disappear under a predicted
+                # write to the unused slot or its zero-initialized payload.
+                for location in (260, 516):
+                    with memory.open("r+b") as file:
+                        file.seek(location)
+                        file.write(b"x")
+                        file.flush()
+                        with self.assertRaisesRegex(RuntimeError, "nonzero"):
+                            compare_memory(memory)
+                        file.seek(location)
+                        file.write(bytes(1))
+                with paths[1].open("r+b") as file:
+                    file.seek(260)
+                    file.write(b"\x02")
                 with self.assertRaises(RuntimeError):
                     compare_memory(memory)
-            rows = [json.loads(line) for line in out.getvalue().splitlines()]
-            self.assertTrue(rows[0]["byte_identical"])
-            self.assertFalse(rows[1]["byte_identical"])
-            self.assertEqual(rows[1]["full_vs_full"], [0])
 
     def test_trial_order_is_balanced(self):
         pairs = [paired(("Full", "Diff"), index) for index in range(4)]

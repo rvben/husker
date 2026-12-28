@@ -5,8 +5,10 @@ import ctypes
 import json
 import mmap
 import os
+import re
 import shlex
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -135,7 +137,14 @@ def trial(api, pool, log, file, width, prefetch, *, verify=False):
         vm = api("POST", f"pools/{pool}/checkout", {"vm_name": name})
         args = ["/pool-request", name]
         if verify:
-            args = ["-c", 'sh /pool-request "$1" && sha256sum -c /expected', "sh", name]
+            args = [
+                "-ec",
+                """sh /pool-request "$1"
+sha256sum -c /expected >/dev/null
+awk '/^MemAvailable:/ {print $2}' /proc/meminfo""",
+                "sh",
+                name,
+            ]
         result = api(
             "POST",
             f"vms/{name}/exec",
@@ -149,14 +158,14 @@ def trial(api, pool, log, file, width, prefetch, *, verify=False):
         elapsed = time.monotonic_ns() - start
         if result["exit_code"] != 0:
             raise RuntimeError(f"invalid response for {name}: {result}")
-        return elapsed // 1000, vm["pid"]
+        return elapsed // 1000, vm["pid"], result["stdout"]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=width) as workers:
         start = time.monotonic_ns()
         advise(file, prefetch)
         replies = list(workers.map(checkout, names))
     samples = []
-    for name, (elapsed, pid) in zip(names, replies, strict=True):
+    for name, (elapsed, pid, output) in zip(names, replies, strict=True):
         locks = fields(log, "fork name locks acquired", "fork", name)
         samples.append(
             {
@@ -165,6 +174,8 @@ def trial(api, pool, log, file, width, prefetch, *, verify=False):
                 "lock_wait_us": int(locks["lock_wait_us"]),
             }
         )
+        if verify:
+            samples[-1]["guest_available_kib"] = int(output.strip())
     for name in names:
         api("DELETE", "vms/" + name)
     return samples
@@ -176,41 +187,106 @@ VERIFY = """set -e
 sh /pool-request ready
 if cmp -s /tmp/template-mac /sys/class/net/eth0/address; then
     mkdir /payload
-    mount -t tmpfs -o size=12m tmpfs /payload
-    dd if=/dev/urandom of=/payload/data bs=1M count=8
-    test "$(wc -c </payload/data)" -eq 8388608
+    mount -t tmpfs -o size="$(( $1 + 4 ))m" tmpfs /payload
+    dd if=/dev/urandom of=/payload/data bs=1M count="$1"
+    test "$(wc -c </payload/data)" -eq "$(( $1 * 1048576 ))"
     sha256sum /payload/data >/expected
 fi
 sha256sum -c /expected
 """
 
 
+def event_queue(path):
+    """Decode only the pinned Firecracker editor's vsock event queue."""
+    editor = os.environ.get("HUSKER_SNAPSHOT_EDITOR", "snapshot-editor")
+    state = subprocess.check_output(
+        [
+            editor,
+            "info-vmstate",
+            "vm-state",
+            "--vmstate-path",
+            path.with_name("vmstate"),
+        ],
+        text=True,
+        timeout=10,
+    )
+    match = re.search(
+        r"vsock_device: Some\(.*?device_type: Vsock,.*?queues: \[([^]]+)\]",
+        state,
+        re.DOTALL,
+    )
+    queues = re.findall(r"QueueState \{([^}]+)\}", match[1]) if match else []
+    if len(queues) != 3 or "ready: true," not in queues[2]:
+        raise RuntimeError("expected an active Firecracker vsock event queue")
+    return {k: int(v) for k, v in re.findall(r"(\w+): (\d+),", queues[2])}
+
+
+def reset_writes(file, before, after):
+    """Predict one TRANSPORT_RESET from the earlier guest's available descriptor."""
+
+    # The benchmark uses x86 guests below the MMIO gap, so GPA = file offset.
+    def read(fmt, offset):
+        return struct.unpack(fmt, os.pread(file.fileno(), struct.calcsize(fmt), offset))
+
+    for key in ("size", "desc_table", "avail_ring", "used_ring"):
+        if before[key] != after[key]:
+            raise RuntimeError("event queue moved")
+    for key in ("next_avail", "next_used"):
+        if after[key] != (before[key] + 1) % 65536:
+            raise RuntimeError("expected one vsock reset per capture")
+    size = before["size"]
+    avail, used = before["avail_ring"], before["used_ring"]
+    if not size or read("<H", used + 2)[0] != before["next_used"]:
+        raise RuntimeError("inconsistent used ring")
+    if not 0 < (read("<H", avail + 2)[0] - before["next_avail"]) % 65536 <= size:
+        raise RuntimeError("missing available event descriptor")
+    head = read("<H", avail + 4 + 2 * (before["next_avail"] % size))[0]
+    if head >= size:
+        raise RuntimeError("invalid event descriptor index")
+    address, length, flags = read("<QIH", before["desc_table"] + 16 * head)
+    if length != 4 or flags != 2:
+        raise RuntimeError("expected a writable four-byte vsock event")
+    slot = used + 4 + 8 * (before["next_used"] % size)
+    # This fresh Linux guest has never reused a descriptor. Reject unexpected
+    # bytes in the earlier image before the reset can overwrite the evidence.
+    if read("<I", address)[0] or read("<Q", slot)[0]:
+        raise RuntimeError("nonzero unused vsock event or used-ring entry")
+    return [
+        (used + 2, struct.pack("<H", after["next_used"])),
+        (slot, struct.pack("<II", head, length)),
+    ]
+
+
 def compare_memory(memory):
-    """Report exact equality separately from changes between successive Fulls."""
-    reference = memory.parent / "reference/memory"
-    control = memory.parent / "control/memory"
+    """Check all bytes, including those on the vsock used-ring page."""
+    paths = [
+        memory,
+        memory.parent / "reference/memory",
+        memory.parent / "control/memory",
+    ]
     size = memory.stat().st_size
-    if not size or reference.stat().st_size != size or control.stat().st_size != size:
-        raise RuntimeError("snapshot sizes differ or are empty")
+    if not 0 < size < 3 << 30 or any(p.stat().st_size != size for p in paths):
+        raise RuntimeError("expected equal snapshot sizes below the x86 MMIO gap")
+    queues = [event_queue(path) for path in paths]
     changes = [[], []]
-    with memory.open("rb") as a, reference.open("rb") as b, control.open("rb") as c:
-        for start in range(0, size, 1 << 20):
-            length = min(1 << 20, size - start)
-            first, second, third = (f.read(length) for f in (a, b, c))
-            if any(len(block) != length for block in (first, second, third)):
-                raise RuntimeError("short read comparing snapshots")
-            for offsets, left, right in (
-                (changes[0], first, second),
-                (changes[1], second, third),
-            ):
-                if left != right:
-                    for i, x in enumerate(left):
-                        if x != right[i]:
-                            offsets.append(start + i)
-                            if len(offsets) > PAGE:
-                                raise RuntimeError(
-                                    "more than one page of differing bytes"
-                                )
+    for i, offsets in enumerate(changes):
+        # Patch a private mapping only. No page is excluded from comparison.
+        left, right = paths[i : i + 2]
+        with left.open("rb") as a, right.open("rb") as b, mmap.mmap(
+            a.fileno(), 0, access=mmap.ACCESS_COPY
+        ) as expected:
+            for offset, value in reset_writes(a, queues[i], queues[i + 1]):
+                old = expected[offset : offset + len(value)]
+                offsets.extend(
+                    offset + j for j, byte in enumerate(old) if byte != value[j]
+                )
+                expected[offset : offset + len(value)] = value
+            for start in range(0, size, 1 << 20):
+                block = expected[start : start + (1 << 20)]
+                if block != b.read(len(block)):
+                    raise RuntimeError(
+                        f"unexplained snapshot change in {paths[i + 1]} at block {start}"
+                    )
     diff, full = changes
     print(
         json.dumps(
@@ -219,25 +295,23 @@ def compare_memory(memory):
                 "diff_vs_full": diff,
                 "full_vs_full": full,
                 "byte_identical": not diff,
+                "vsock_used_ring": queues[0]["used_ring"],
             }
         ),
         flush=True,
     )
-    # A moving page is inconclusive, never proof of byte equality. Only
-    # continue isolated trials if all other pages agree with the reference.
-    moving = {i // PAGE for i in full}
-    if (
-        len(moving) > 1
-        or any(i // PAGE not in moving for i in diff)
-        or len(diff) > len(full)
-    ):
-        raise RuntimeError("first Diff differs beyond the Full control")
 
 
-def measure(api, data, log, spec, kind, index, verify):
+def measure(api, data, log, spec, kind, index, *, payload_mib=None, repeats=1):
     name = "bench-" + kind.lower()
-    if verify:
-        spec = dict(spec, readiness={"argv": ["sh", "-c", VERIFY], "timeout_secs": 20})
+    if payload_mib:
+        spec = dict(
+            spec,
+            readiness={
+                "argv": ["sh", "-c", VERIFY, "sh", str(payload_mib)],
+                "timeout_secs": 45,
+            },
+        )
     start = time.monotonic_ns()
     template = api("POST", "pools", dict(spec, name=name))
     create_us = (time.monotonic_ns() - start) // 1000
@@ -247,12 +321,29 @@ def measure(api, data, log, spec, kind, index, verify):
     phases = fields(log, "snapshot phases", "id", vm_id)
     if phases["kind"] != kind or stats.st_size != spec["mem_size_mib"] << 20:
         raise RuntimeError(f"unexpected capture: {phases}, {stats.st_size} bytes")
-    if verify:
+    if payload_mib:
         compare_memory(memory)
+        available = []
         with memory.open("rb") as file:
-            trial(api, name, log, file, 2, [], verify=True)
+            for _ in range(repeats):
+                condition(file, False)
+                siblings = trial(api, name, log, file, 2, [], verify=True)
+                available.extend(row["guest_available_kib"] for row in siblings)
+        if (
+            payload_mib * 4 >= spec["mem_size_mib"] * 3
+            and max(available) > spec["mem_size_mib"] * 256
+        ):
+            raise RuntimeError("guest pressure trial left over 25% of memory available")
         print(
-            json.dumps({"restored_payload_bytes": 8 << 20, "siblings": 2}), flush=True
+            json.dumps(
+                {
+                    "restored_payload_bytes": payload_mib << 20,
+                    "siblings": 2,
+                    "repeats": repeats,
+                    "guest_available_kib": available,
+                }
+            ),
+            flush=True,
         )
     else:
         label = {"round": index, "kind": kind}
@@ -352,11 +443,23 @@ def run(binary, images, work):
             try:
                 wait_for(healthy, "benchmark daemon")
                 if verify:
-                    measure(api, data, log, spec, "Diff", 0, True)
+                    measure(api, data, log, spec, "Diff", 0, payload_mib=8)
+                    if os.environ.get("HUSKER_BENCH_STRESS") == "1":
+                        measure(
+                            api,
+                            data,
+                            log,
+                            dict(spec, mem_size_mib=1536),
+                            "Diff",
+                            0,
+                            payload_mib=256,
+                            repeats=3,
+                        )
+                        measure(api, data, log, spec, "Diff", 0, payload_mib=384)
                 else:
                     for index in range(ROUNDS):
                         for kind in paired(("Full", "Diff"), index):
-                            measure(api, data, log, spec, kind, index, False)
+                            measure(api, data, log, spec, kind, index)
             except Exception:
                 print("\n".join(log.read_text().splitlines()[-24:]), file=sys.stderr)
                 raise
