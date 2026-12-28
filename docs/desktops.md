@@ -82,8 +82,14 @@ receives it, and a screenshot shows it when the field does.
 ## Warm pools and forks
 
 `desktop warm` starts Firefox from a prepared image and suspends the VM.
-The current guest helper waits for a local blank page to render and show
-`Husker ready` in the window title. Each checkout gets its own running VM.
+The guest helper waits for a local blank page to render and show
+`Husker ready` in the window title. Firefox can still be busy starting
+other processes at this point. Before capture, the helper allows up to
+60 seconds for two quiet seconds of guest CPU activity, stopping earlier
+to leave five seconds of the readiness budget. A busy guest can still
+be captured if the blank page is ready. This extra wait needs an updated
+daemon and image and runs only during template creation. Standalone
+desktops and checkouts skip it. Each checkout gets its own running VM.
 
 If you prepared an image with an older CLI, run
 `husker desktop prepare --image desk-v2` and pass `--image desk-v2` to
@@ -180,8 +186,14 @@ HUSKER_RUN_DESKTOP_E2E=1 HUSKER_DESKTOP_E2E_URL=http://127.0.0.1:7777 \
 With the same environment, `make bench-desktop-gated` runs ten rounds of
 one checkout, a concurrent pair, then another single checkout. It reports
 all 20 samples per concurrency level, the median and the nearest-rank p95.
-Checkout time covers the CLI invocation through its successful return.
-The second measurement starts at the same instant and includes verifying
-the window, uploading and opening a local page, clicking a field, typing
-and reading the input back. Warmup and teardown are outside both timings.
+All timings are in milliseconds and exclude pool warmup and teardown.
+
+- `checkout` measures the `desktop new` command.
+- `open` measures the `desktop open` command after the local page is uploaded.
+- `open_to_ready` starts with that same command and includes the time to
+  read the input coordinates from the page's window title.
+- `through_input` runs from the start of checkout through verifying the
+  window, uploading and opening the page, clicking, typing and reading
+  the typed value back.
+
 Use a quiet test host with room for two 1536 MiB guests and the template.

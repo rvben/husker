@@ -1,5 +1,11 @@
 use super::*;
 
+pub(super) enum ReadinessPhase {
+    Template,
+    #[cfg(feature = "linux-net")]
+    Checkout,
+}
+
 impl<B: VmmBackend> HuskerCore<B> {
     /// Create a hot pool: boot a template VM from the base image, wait for its
     /// guest agent and optional workload check, then suspend it to disk.
@@ -102,7 +108,8 @@ impl<B: VmmBackend> HuskerCore<B> {
             self.agent_connect_ready(&req.name, default_ready_timeout(BootKind::DirectKernel))
                 .await?;
             if let Some(check) = &req.readiness {
-                self.wait_pool_workload(template.id, check).await?;
+                self.wait_pool_workload(template.id, check, ReadinessPhase::Template)
+                    .await?;
             }
             self.suspend_vm_locked(&current).await
         };
@@ -173,6 +180,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         &self,
         vm: Uuid,
         check: &PoolReadiness,
+        phase: ReadinessPhase,
     ) -> Result<(), CoreError> {
         use tokio::time::{Duration, Instant, sleep, timeout_at};
         check
@@ -200,10 +208,18 @@ impl<B: VmmBackend> HuskerCore<B> {
                         .saturating_duration_since(Instant::now())
                         .as_secs()
                         .max(1);
+                    // A template can finish startup work once before capture.
+                    // Retries share the deadline. Forks only prove readiness.
+                    let seconds = remaining.to_string();
+                    let env: &[(&str, &str)] = match phase {
+                        ReadinessPhase::Template => &[("HUSKER_POOL_TEMPLATE_SECS", &seconds)],
+                        #[cfg(feature = "linux-net")]
+                        ReadinessPhase::Checkout => &[],
+                    };
                     let result = conn
                         .as_mut()
                         .expect("connection established above")
-                        .exec_with_timeout(&check.argv[0], &args, None, &[], Some(remaining))
+                        .exec_with_timeout(&check.argv[0], &args, None, env, Some(remaining))
                         .await;
                     match result {
                         Ok(res) => Ok::<i32, CoreError>(res.exit_code),

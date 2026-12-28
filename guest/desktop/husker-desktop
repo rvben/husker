@@ -57,6 +57,41 @@ is_number() {
     case $1 in '' | *[!0-9]* | ??????*) return 1 ;; esac
 }
 
+# The daemon supplies the remaining readiness budget only on the template.
+# Keep it out of the processes that live on in every fork.
+warm_until=0
+case ${HUSKER_POOL_TEMPLATE_SECS:-} in
+    [1-9] | [1-9][0-9] | [1-9][0-9][0-9])
+        warm_until=$(($(now) + (HUSKER_POOL_TEMPLATE_SECS - 5) * 100)) ;;
+esac
+unset HUSKER_POOL_TEMPLATE_SECS
+
+# The blank page can paint while Firefox is still busy starting other
+# processes. Look for two quiet seconds before freezing that work into every
+# checkout. Count busy ticks across the guest so extra idle CPUs cannot hide it.
+settle_template() {
+    ticks=$(getconf CLK_TCK) || return 0
+    is_number "$ticks" || return 0
+    limit=$(($(now) + 6000))
+    [ "$limit" -le "$warm_until" ] || limit=$warm_until
+    quiet=0
+    previous=
+    while [ $(($(now) + 100)) -le "$limit" ]; do
+        read -r label user nice system _ _ irq soft steal _ </proc/stat || return 0
+        [ "$label" = cpu ] && [ -n "$steal" ] || return 0
+        # A vCPU waiting for the host to schedule it still has work to do.
+        busy=$((user + nice + system + irq + soft + steal))
+        if [ -n "$previous" ] && [ $(((busy - previous) * 2)) -lt "$ticks" ]; then
+            quiet=$((quiet + 1))
+            [ "$quiet" -lt 2 ] || return 0
+        else
+            quiet=0
+        fi
+        previous=$busy
+        sleep 1
+    done
+}
+
 geometry() {
     size=$(xdotool getdisplaygeometry 2>/dev/null) || return 1
     width=${size% *}
@@ -138,6 +173,10 @@ HTML
     # A readiness retry can find the window from an unfinished start.
     if [ -f "$RUN/starting" ]; then
         wait_for 30 blank_ready || fail 1 "Firefox did not render the blank page"
+        if [ "$warm_until" -gt 0 ]; then
+            settle_template
+            blank_ready || fail 1 "Firefox lost the blank page before capture"
+        fi
         rm -f "$RUN/starting"
     fi
 }

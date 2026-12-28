@@ -465,7 +465,11 @@ impl<B: VmmBackend> HuskerCore<B> {
         if let Some(check) = readiness {
             within_deadline(
                 deadline,
-                self.wait_pool_workload(fork_id, &checkout_readiness(check)),
+                self.wait_pool_workload(
+                    fork_id,
+                    &checkout_readiness(check),
+                    pools::ReadinessPhase::Checkout,
+                ),
             )
             .await?
             .map_err(explain_checkout_not_ready)?;

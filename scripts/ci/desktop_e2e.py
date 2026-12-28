@@ -318,6 +318,36 @@ def cleanup(husker, names):
     return failures
 
 
+def check_template_settling(husker, vm):
+    # Replay an interrupted start on the blank desktop. The first two seconds
+    # look idle only if time waiting for the host CPU is ignored. The next
+    # two are quiet. Count sleeps instead of timing a shared test machine.
+    guest(husker, vm, r"""
+        runuser -u desktop -- sh -ec '
+            cd /run/husker-desktop
+            test ! -f starting
+            touch starting
+            export HUSKER_POOL_TEMPLATE_SECS=120
+            read() {
+                if [ "$#" -gt 3 ]; then command read "$@" <&3
+                else command read "$@"; fi
+            }
+            elapsed=0
+            sleep() { elapsed=$((elapsed + $1)); }
+            . /usr/local/bin/husker-desktop
+            test "$elapsed" = 4
+            test -z "${HUSKER_POOL_TEMPLATE_SECS+x}"
+            test ! -f /run/husker-desktop/starting
+        ' proof start 1024x768 3<<'TRACE'
+cpu 0 0 0 0 0 0 0 0 0 0
+cpu 15 0 10 0 0 0 0 175 0 0
+cpu 30 0 20 0 0 0 0 350 0 0
+cpu 35 0 25 190 0 0 0 350 0 0
+cpu 40 0 30 380 0 0 0 350 0 0
+TRACE
+    """)
+
+
 def check_pool(husker, pool, created, folder):
     (Path(folder) / "serve.pl").write_text(SERVER, encoding="utf-8")
     for suffix, options in [("web", []), ("offline", ["--net", "none"])]:
@@ -330,6 +360,8 @@ def check_pool(husker, pool, created, folder):
         require(status["running"] is True, "a checkout must be warm")
         require((status["active_window"] or "").startswith("Husker ready"),
                 "the blank page must have rendered before checkout")
+        if suffix == "web":
+            check_template_settling(husker, vm)
         shot, _ = check_screenshot(husker, vm, folder, f"{suffix}.png")
         require((shot["width"], shot["height"]) == (1024, 768), "pool screen size changed")
         husker("cp", str(Path(folder) / "page.html"), f"{vm}:/srv/proof.html", "--mode", "0644")

@@ -83,6 +83,33 @@ def client(base):
     return api
 
 
+def check_template_budget(api, spec, name):
+    """Retry once on the template and verify that forks get no warmup budget."""
+    check = """set -eu
+mac=$(cat /sys/class/net/eth0/address)
+test -n "$mac"
+if test ! -f /tmp/first-budget; then
+    echo "$mac" >/tmp/first-mac
+    echo "${HUSKER_POOL_TEMPLATE_SECS:?}" >/tmp/first-budget
+    sleep 1
+    exit 1
+fi
+if test "$(cat /tmp/first-mac)" = "$mac"; then
+    test "$HUSKER_POOL_TEMPLATE_SECS" -gt 0
+    test "$HUSKER_POOL_TEMPLATE_SECS" -lt "$(cat /tmp/first-budget)"
+else
+    test -z "${HUSKER_POOL_TEMPLATE_SECS+x}"
+fi
+"""
+    readiness = {"argv": ["sh", "-c", check], "timeout_secs": 10}
+    api("POST", "pools", dict(spec, name=name, readiness=readiness))
+    try:
+        api("POST", f"pools/{name}/checkout", {"vm_name": name + "-child"})
+        api("DELETE", f"vms/{name}-child")
+    finally:
+        api("DELETE", f"pools/{name}")
+
+
 def main(base, kernel, rootfs, initrd, work, data, binary):
     image = fixture(rootfs, Path(work))
     prefix = "work-" + uuid4().hex[:8]
@@ -96,6 +123,7 @@ def main(base, kernel, rootfs, initrd, work, data, binary):
     request = ["sh", "/pool-request", "ready"]
 
     api = client(base)
+    check_template_budget(api, spec, prefix + "-budget")
 
     def expect_error(status, kind, method, path, body=None):
         try:
@@ -118,7 +146,8 @@ def main(base, kernel, rootfs, initrd, work, data, binary):
     template_only = [
         "sh",
         "-c",
-        "test -s /tmp/template-mac && cmp -s /tmp/template-mac /sys/class/net/eth0/address",
+        # cmp -s can reject a sysfs file based on its reported size.
+        'test -s /tmp/template-mac && test "$(cat /tmp/template-mac)" = "$(cat /sys/class/net/eth0/address)"',
     ]
     api("POST", "pools", create_pool(bad, template_only, 10))
     try:

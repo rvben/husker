@@ -31,12 +31,21 @@ def trial(pool, vm, page, barrier):
     require(status["running"] and (status["active_window"] or "").startswith("Husker ready"),
             f"{vm} was not ready at checkout")
     husker("cp", str(page), f"{vm}:/srv/bench.html", "--mode", "0644")
+    opening = time.monotonic()
     husker.desktop("open", vm, "file:///srv/bench.html")
+    opened = time.monotonic()
     state = wait_state(husker, vm, lambda s: True, "page did not open")
+    ready = time.monotonic()
     husker.desktop("click", vm, state["left"] + 100, state["top"] + 60)
     husker.desktop("type", vm, vm)
     wait_state(husker, vm, lambda s: s["text"] == vm, "browser input differs")
-    return round(1000 * (checkout - start)), round(1000 * (time.monotonic() - start))
+    verified = time.monotonic()
+    return {
+        "checkout": round(1000 * (checkout - start)),
+        "open": round(1000 * (opened - opening)),
+        "open_to_ready": round(1000 * (ready - opening)),
+        "through_input": round(1000 * (verified - start)),
+    }
 
 
 def batch(husker, pool, page, index, width):
@@ -75,8 +84,8 @@ def main():
     report = {"warm_ms": husker.timings["desktop warm"][0]}
     for width, rows in results.items():
         report[f"concurrency_{width}"] = {
-            "checkout": summarize([row[0] for row in rows]),
-            "through_input": summarize([row[1] for row in rows]),
+            metric: summarize([row[metric] for row in rows])
+            for metric in ("checkout", "open", "open_to_ready", "through_input")
         }
     print(json.dumps(report, indent=2))
 
