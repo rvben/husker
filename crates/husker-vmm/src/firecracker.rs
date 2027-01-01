@@ -169,6 +169,7 @@ type CachedFcVersion = ((u64, u64, u64, std::time::SystemTime), (u32, u32, u32))
 /// Communicates with each Firecracker process via its HTTP-over-Unix-socket API.
 pub struct FirecrackerBackend {
     firecracker_bin: PathBuf,
+    free_page_reporting: bool,
     /// Where a Firecracker may still be installed while this backend runs.
     fallback_bin: Option<PathBuf>,
     runtime_dir: PathBuf,
@@ -490,6 +491,7 @@ impl FirecrackerBackend {
     ) -> Self {
         Self {
             firecracker_bin: firecracker_bin.into(),
+            free_page_reporting: false,
             fallback_bin: None,
             runtime_dir: runtime_dir.into(),
             instances: Arc::new(Mutex::new(HashMap::new())),
@@ -498,6 +500,28 @@ impl FirecrackerBackend {
             creation_locks: crate::creation::CreationLocks::default(),
             cgroup,
         }
+    }
+
+    /// Attach a reporting balloon at boot, including on pool templates. The
+    /// VM's manual resize permission remains a separate per-VM choice.
+    pub fn with_free_page_reporting(mut self, enabled: bool) -> Self {
+        self.free_page_reporting = enabled;
+        self
+    }
+
+    fn balloon_config(&self, manual: bool) -> Option<serde_json::Value> {
+        if !manual && !self.free_page_reporting {
+            return None;
+        }
+        let mut device = serde_json::json!({
+            "amount_mib": 0,
+            "deflate_on_oom": true,
+            "stats_polling_interval_s": 0,
+        });
+        if self.free_page_reporting {
+            device["free_page_reporting"] = true.into();
+        }
+        Some(device)
     }
 
     /// Run the binary at `path` instead of the configured one from the moment
@@ -756,6 +780,20 @@ impl FirecrackerBackend {
         .await
     }
 
+    /// Check the process serving this socket, including any binary installed
+    /// after daemon startup. A snapshot can retain the reporting balloon.
+    async fn check_reporting_support(&self, socket: &Path) -> Result<(), VmmError> {
+        if self.free_page_reporting {
+            let version = Self::fc_instance_version(socket).await?;
+            if parse_firecracker_version(&version).is_none_or(|v| v < RESTORE_SAFE_FIRECRACKER) {
+                return Err(VmmError::Unsupported(format!(
+                    "free page reporting requires Firecracker 1.16.2 or newer, got {version:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Read the running Firecracker's reported version via `GET /`.
     async fn fc_instance_version(socket_path: &Path) -> Result<String, VmmError> {
         let bytes = Self::fc_request(UnixStream::connect(socket_path), "GET", "/", None).await?;
@@ -906,6 +944,7 @@ impl FirecrackerBackend {
         }
 
         let api = Self::connect_starting_api(socket_path).await?;
+        self.check_reporting_support(socket_path).await?;
 
         // Configure the VM via the Firecracker API
         let kernel_args = config
@@ -1000,17 +1039,8 @@ impl FirecrackerBackend {
             .await?;
 
         // Balloon device (must be configured before InstanceStart)
-        if config.balloon {
-            fc_conn
-                .put(
-                    "/balloon",
-                    &serde_json::json!({
-                        "amount_mib": 0,
-                        "deflate_on_oom": true,
-                        "stats_polling_interval_s": 0,
-                    }),
-                )
-                .await?;
+        if let Some(device) = self.balloon_config(config.balloon) {
+            fc_conn.put("/balloon", &device).await?;
         }
 
         // Start the VM
@@ -1650,6 +1680,7 @@ impl VmmBackend for FirecrackerBackend {
 
         let result = async {
             let api = Self::connect_starting_api(&socket_path).await?;
+            self.check_reporting_support(&socket_path).await?;
 
             // `vsock_override` rebinds the vsock to this VM's own socket path: a resumed
             // VM rebinds its own, a fork gets a fresh one (so concurrent forks of one
@@ -2084,6 +2115,47 @@ mod tests {
             dir,
             std::sync::Arc::new(crate::cgroup::CgroupSupervisor::disabled()),
         )
+    }
+
+    #[test]
+    fn reporting_is_opt_in_and_shares_the_manual_balloon() {
+        let backend = test_backend("firecracker", "/tmp");
+        assert_eq!(backend.balloon_config(false), None);
+        let mut manual = serde_json::json!({
+            "amount_mib": 0, "deflate_on_oom": true, "stats_polling_interval_s": 0,
+        });
+        assert_eq!(backend.balloon_config(true).unwrap(), manual);
+        let backend = backend.with_free_page_reporting(true);
+        manual["free_page_reporting"] = true.into();
+        assert_eq!(backend.balloon_config(false).unwrap(), manual);
+        assert_eq!(backend.balloon_config(true).unwrap(), manual);
+    }
+
+    #[tokio::test]
+    async fn reporting_requires_a_known_compatible_running_version() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("api.sock");
+        let backend = test_backend("firecracker", dir.path());
+        backend.check_reporting_support(&path).await.unwrap();
+        let backend = backend.with_free_page_reporting(true);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        for (version, allowed) in [("1.16.1", false), ("unknown", false), ("1.16.2", true)] {
+            let reply = async {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                let mut request = [0; 1024];
+                let n = peer.read(&mut request).await.unwrap();
+                assert!(request[..n].starts_with(b"GET / HTTP/1.1"));
+                let body = serde_json::json!({"vmm_version": version}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                peer.write_all(response.as_bytes()).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(backend.check_reporting_support(&path), reply);
+            assert_eq!(result.is_ok(), allowed, "{version}: {result:?}");
+        }
     }
 
     /// A daemon running one backend answers every selection with that backend

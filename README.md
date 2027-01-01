@@ -205,6 +205,27 @@ husker job --pool web -- make test
 husker run --pool web --name preview
 ```
 
+### Return unused guest memory to the host
+
+On Linux with Firecracker 1.16.2 or newer, set the following at the top
+level of the daemon's TOML file and restart the daemon.
+
+```toml
+firecracker_free_page_reporting = true
+```
+
+New Firecracker guests can then return unused pages after a memory burst
+and reuse the RAM on demand. The guest keeps its configured RAM size.
+Host admission still reserves the full limit, and manual resizing still
+requires `--balloon`. Reporting is off by default. QEMU and Apple VZ are
+unaffected.
+
+Snapshots retain the device configuration from boot. Recreate existing
+pools to change the setting in either direction. Custom Linux guests need
+`CONFIG_VIRTIO_BALLOON` and `CONFIG_PAGE_REPORTING` and must load the driver.
+See the [pool memory benchmark](docs/performance/slo.md#pool-memory-reclamation)
+to check how much memory returns to the host.
+
 ## Configuration
 
 Copy `config.example.toml` to one of the discovery paths:

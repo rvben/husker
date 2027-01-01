@@ -282,6 +282,39 @@ the time to a working page fell from 15.85 to 1.23 seconds. These were
 separate runs on a shared host, so the exact difference depends on load
 and browser startup behavior.
 
+### Pool memory reclamation
+
+Run `make bench-pool-reclaim` on an idle Linux KVM host with the prerequisites
+for `make bench-pool` above. This target uses the ordinary optimized deploy
+build, pinned guest images and full snapshots. It does not need
+`snapshot-editor`. Each trial starts a private daemon and captures a fresh
+512 MiB template. Reporting runs in the order off, on, on, off.
+
+Each of two concurrent checkouts must return its own application reply.
+`checkout_us` and `first_response_us` measure from the same batch start.
+The host samples proportional set size (PSS) for each Firecracker process
+with both siblings alive. The four samples cover the first reply, a
+128 MiB random file in guest tmpfs, eight seconds after deletion and a
+second allocation of the same size. Both files must pass a checksum check.
+
+Use only a complete run with four batches and eight replies. Each guest's
+PSS must grow by at least 64 MiB on the first allocation. With reporting
+enabled, it must drop by at least 64 MiB and grow again by at least that
+much. A comparable drop in the control invalidates the run. This threshold
+checks the mechanism on the test image. It does not predict savings for
+other workloads or change host admission.
+
+On 2027-01-01 all eight checkouts passed on a shared nested KVM host
+with Firecracker 1.16.2. The table shows median process PSS in MiB across
+four guests per setting. The median drop per guest with reporting was
+121.6 MiB. Host load varied during the run, so these trials establish
+memory reuse only.
+
+| Reporting | First allocation | Eight seconds after deletion | Second allocation |
+| --- | ---: | ---: | ---: |
+| Off | 148.3 | 148.4 | 150.6 |
+| On | 148.3 | 26.6 | 151.9 |
+
 ## Runtime observability
 
 - `/v1/metrics` exposes:

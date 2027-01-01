@@ -678,6 +678,11 @@ pub(crate) async fn start_daemon(
     auth: DaemonAuth,
 ) -> Result<()> {
     tracing::info!("starting husker daemon");
+    if config.firecracker_free_page_reporting
+        && !cfg!(all(target_os = "linux", feature = "linux-net"))
+    {
+        anyhow::bail!("firecracker_free_page_reporting requires Linux with linux-net");
+    }
     if let Some(worker) = &config.apple_vz_worker {
         worker.validate()?;
         #[cfg(not(all(not(feature = "linux-net"), target_os = "macos")))]
@@ -940,7 +945,8 @@ pub(crate) async fn start_daemon(
                     &config.firecracker_bin,
                     &runtime_dir,
                     Arc::clone(&cgroup),
-                );
+                )
+                .with_free_page_reporting(config.firecracker_free_page_reporting);
                 // A bare name is left when startup found no Firecracker. A
                 // client on this host then offers to install one.
                 let firecracker = if is_bare_name(&config.firecracker_bin) {

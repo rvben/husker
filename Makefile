@@ -345,13 +345,17 @@ test-suspend-fork-e2e-gated: ## Gated suspend+fork e2e (Linux/KVM/Firecracker)
 		echo "Skipping suspend+fork e2e (set HUSKER_RUN_SUSPEND_FORK_E2E=1; needs Linux/KVM/Firecracker/root)"; \
 	fi
 
-.PHONY: bench-pool test-pool-bench
+.PHONY: bench-pool bench-pool-reclaim test-pool-bench
 test-pool-bench:
 	python3 -m unittest discover -s scripts/ci -p 'test_*bench.py'
 
 bench-pool: test-pool-bench
 	cargo build --locked --profile deploy -p husker --bin husker --features husker-vmm/pool-bench
 	python3 scripts/ci/pool_bench.py "$${CARGO_TARGET_DIR:-target}/deploy/husker"
+
+bench-pool-reclaim: test-pool-bench ## Compare guest memory reuse with and without free page reporting
+	cargo build --locked --profile deploy -p husker --bin husker
+	HUSKER_BENCH_RECLAIM=1 python3 scripts/ci/pool_bench.py "$${CARGO_TARGET_DIR:-target}/deploy/husker"
 
 test-pool-e2e-gated: ## Gated hot-pool concurrent-checkout e2e (Linux/KVM/Firecracker)
 	@if [ "$${HUSKER_RUN_POOL_E2E:-0}" = "1" ]; then \

@@ -16,13 +16,75 @@ from pool_bench import (
     compare_memory,
     condition,
     fields,
+    memory_kib,
     paired,
     ranges,
     resident,
+    trial,
+    verify_reclaim,
 )
 
 
 class PoolBenchTests(unittest.TestCase):
+    def test_smaps_requires_pss_in_kib(self):
+        memory = "Private_Clean: 1 kB\nPrivate_Dirty: 3 kB\nAnonymous: 2 kB\n"
+        with patch.object(Path, "read_text", return_value=memory + "Pss: 0 kB\n"):
+            self.assertEqual(memory_kib(1)["pss_kib"], 0)
+        with patch.object(Path, "read_text", return_value=memory), self.assertRaises(KeyError):
+            memory_kib(1)
+        with (
+            patch.object(Path, "read_text", return_value=memory + "Pss: 2 MB\n"),
+            self.assertRaises(ValueError),
+        ):
+            memory_kib(1)
+
+    def test_checkout_and_reply_precede_memory_burst_and_deletion(self):
+        events = []
+
+        def api(method, path, body=None):
+            if path.endswith("/checkout"):
+                events.append("checkout")
+                return {"pid": 42}
+            if path.endswith("/exec"):
+                args = body["args"]
+                if args[0] == "/pool-request":
+                    events.append("reply")
+                elif "dd if=" in args[-1]:
+                    events.append("allocate")
+                elif "rm /burst/data" in args[-1]:
+                    events.append("release")
+                return {"exit_code": 0, "stdout": ""}
+            events.append(method)
+
+        def memory(pid):
+            self.assertEqual(pid, 42)
+            events.append("pss")
+            return {"pss_kib": next(readings)}
+
+        readings = iter([1000, 130000, 3000, 131000])
+        with (
+            patch("pool_bench.time.monotonic_ns", side_effect=[1000, 4000, 12000]),
+            patch("pool_bench.fields", return_value={"lock_wait_us": "2"}),
+            patch("pool_bench.memory_kib", side_effect=memory),
+            patch("pool_bench.time.sleep", side_effect=events.append),
+        ):
+            (row,) = trial(api, "pool", None, None, 1, [], burst=True)
+        self.assertEqual(events, [
+            "checkout", "reply", "pss", "allocate", "pss", "release",
+            8, "pss", "allocate", "pss", "release", "DELETE",
+        ])
+        self.assertEqual(row["checkout_us"], 3)
+        self.assertEqual(row["first_response_us"], 11)
+        self.assertEqual(row["idle_pss_kib"], 3000)
+        verify_reclaim([row], True)
+        with self.assertRaisesRegex(RuntimeError, "control"):
+            verify_reclaim([row], False)
+        control = dict(row, idle_pss_kib=129000)
+        verify_reclaim([control], False)
+        for bad in [control, dict(row, reuse_pss_kib=3000), dict(row, burst_pss_kib=1000)]:
+            with self.assertRaises(RuntimeError):
+                verify_reclaim([row, bad], True)
+
     def test_hints_merge_only_adjacent_pages_and_respect_budget(self):
         self.assertEqual(
             ranges(bytes([0, 1, 3, 0, 1, 1]), 3 * PAGE),

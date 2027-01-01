@@ -151,6 +151,7 @@ cfg --enable VIRTIO_MMIO_CMDLINE_DEVICES
 cfg --enable VIRTIO_BLK
 cfg --enable VIRTIO_NET
 cfg --enable VIRTIO_BALLOON
+cfg --enable PAGE_REPORTING
 cfg --enable VIRTIO_CONSOLE
 
 # vsock: the guest agent transport
@@ -218,7 +219,7 @@ fi
 
 # olddefconfig silently drops options with unmet dependencies; fail loudly.
 for opt in VIRTIO VIRTIO_PCI VIRTIO_MMIO VIRTIO_MMIO_CMDLINE_DEVICES \
-           VIRTIO_BLK VIRTIO_NET VIRTIO_BALLOON VIRTIO_CONSOLE \
+           VIRTIO_BLK VIRTIO_NET VIRTIO_BALLOON PAGE_REPORTING VIRTIO_CONSOLE \
            VSOCKETS VIRTIO_VSOCKETS EXT4_FS OVERLAY_FS FUSE_FS VIRTIO_FS \
            PACKET CGROUPS MEMCG TMPFS DEVTMPFS DEVTMPFS_MOUNT; do
   grep -q "^CONFIG_${opt}=y" .config || { echo "FATAL: CONFIG_${opt} is not =y" >&2; exit 1; }

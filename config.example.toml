@@ -136,6 +136,12 @@
 # installed in $PATH.
 # firecracker_bin = "firecracker"
 
+# Return unused guest pages to the host on Linux with Firecracker 1.16.2+.
+# Applies at boot, including pool creation. Recreate pools to change it.
+# Requires guest CONFIG_VIRTIO_BALLOON and CONFIG_PAGE_REPORTING. Admission
+# still reserves the full memory limit. Manual resizing still needs --balloon.
+# firecracker_free_page_reporting = false
+
 # VMM backend: "firecracker" (default) or "qemu" (Linux only, full QEMU/KVM VMs).
 # vmm = "firecracker"
 # Path to the qemu-system binary when vmm = "qemu" (env: HUSKER_QEMU_BIN).

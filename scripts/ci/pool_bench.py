@@ -98,9 +98,13 @@ def memory_kib(pid):
     metrics = {}
     for line in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines():
         key, _, value = line.partition(":")
-        if key in ("Private_Clean", "Private_Dirty", "Anonymous"):
-            metrics[key] = int(value.split()[0])
+        if key in ("Private_Clean", "Private_Dirty", "Anonymous", "Pss"):
+            amount, unit = value.split()
+            if unit != "kB" or not amount.isdecimal():
+                raise ValueError(f"invalid memory sample: {line}")
+            metrics[key] = int(amount)
     return {
+        "pss_kib": metrics["Pss"],
         "private_clean_kib": metrics["Private_Clean"],
         "private_dirty_kib": metrics["Private_Dirty"],
         "anonymous_kib": metrics["Anonymous"],
@@ -129,12 +133,13 @@ def check_hints(file, hints):
     wait_for(loaded, "hinted snapshot ranges to become resident")
 
 
-def trial(api, pool, log, file, width, prefetch, *, verify=False):
+def trial(api, pool, log, file, width, prefetch, *, verify=False, burst=False):
     """Time through a unique response, keeping siblings alive for memory samples."""
     names = [f"child-{uuid4().hex[:12]}" for _ in range(width)]
 
     def checkout(name):
         vm = api("POST", f"pools/{pool}/checkout", {"vm_name": name})
+        checked_out = time.monotonic_ns() - start
         args = ["/pool-request", name]
         if verify:
             args = [
@@ -158,17 +163,19 @@ awk '/^MemAvailable:/ {print $2}' /proc/meminfo""",
         elapsed = time.monotonic_ns() - start
         if result["exit_code"] != 0:
             raise RuntimeError(f"invalid response for {name}: {result}")
-        return elapsed // 1000, vm["pid"], result["stdout"]
+        return checked_out // 1000, elapsed // 1000, vm["pid"], result["stdout"]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=width) as workers:
         start = time.monotonic_ns()
-        advise(file, prefetch)
+        if prefetch:
+            advise(file, prefetch)
         replies = list(workers.map(checkout, names))
     samples = []
-    for name, (elapsed, pid, output) in zip(names, replies, strict=True):
+    for name, (checked_out, elapsed, pid, output) in zip(names, replies, strict=True):
         locks = fields(log, "fork name locks acquired", "fork", name)
         samples.append(
             {
+                "checkout_us": checked_out,
                 "first_response_us": elapsed,
                 **memory_kib(pid),
                 "lock_wait_us": int(locks["lock_wait_us"]),
@@ -176,9 +183,56 @@ awk '/^MemAvailable:/ {print $2}' /proc/meminfo""",
         )
         if verify:
             samples[-1]["guest_available_kib"] = int(output.strip())
+    if burst:
+        measure_burst(api, names, [r[2] for r in replies], samples)
     for name in names:
         api("DELETE", "vms/" + name)
     return samples
+
+
+def measure_burst(api, names, pids, samples):
+    """Keep both siblings alive through allocation, release and reuse."""
+    def execute(name, command):
+        result = api("POST", f"vms/{name}/exec", {
+            "command": "sh", "args": ["-ec", command], "timeout_secs": 25,
+        })
+        if result["exit_code"] != 0:
+            raise RuntimeError(f"memory workload failed for {name}: {result}")
+
+    def sample(key):
+        for pid, row in zip(pids, samples, strict=True):
+            row[key] = memory_kib(pid)["pss_kib"]
+
+    allocate = """dd if=/dev/urandom of=/burst/data bs=1M count=128
+test "$(wc -c </burst/data)" -eq 134217728
+sha256sum /burst/data >/expected"""
+    release = "sha256sum -c /expected && rm /burst/data"
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(names)) as workers:
+        def run(command):
+            list(workers.map(lambda name: execute(name, command), names))
+
+        run("mkdir /burst\nmount -t tmpfs -o size=144m tmpfs /burst\n" + allocate)
+        sample("burst_pss_kib")
+        run(release)
+        time.sleep(8)
+        sample("idle_pss_kib")
+        run(allocate)
+        sample("reuse_pss_kib")
+        run(release)
+
+
+def verify_reclaim(samples, reporting):
+    """Keep an ignored config key or missing guest driver from passing the trial."""
+    for row in samples:
+        peak = row["burst_pss_kib"]
+        idle = row["idle_pss_kib"]
+        if peak - row["pss_kib"] < 64 * 1024:
+            raise RuntimeError(f"burst did not grow the working set: {row}")
+        if reporting:
+            if min(peak, row["reuse_pss_kib"]) - idle < 64 * 1024:
+                raise RuntimeError(f"expected reclaim and reuse of at least 64 MiB: {row}")
+        elif peak - idle >= 64 * 1024:
+            raise RuntimeError(f"unexpected reclaim in control: {row}")
 
 
 # Only the template initializes the tmpfs. The copy on the private root disk
@@ -408,12 +462,16 @@ def run(binary, images, work):
         "readiness": {"argv": ["sh", "/pool-request", "ready"], "timeout_secs": 15},
     }
     api = client("http://" + ADDRESS)
-    for verify in (True, False):
-        data = work / ("verify" if verify else "measure")
+    reclaim = os.environ.get("HUSKER_BENCH_RECLAIM") == "1"
+    modes = ("off", "on", "on", "off") if reclaim else ("verify", "measure")
+    for sequence, mode in enumerate(modes):
+        verify = mode == "verify"
+        data = work / f"{sequence}-{mode}"
         data.mkdir()
         config = data / "config.toml"
         config.write_text(
             f'data_dir = "{data}"\nstate_dir = "{data}"\nresource_limits = false\n'
+            f'firecracker_free_page_reporting = {str(mode == "on").lower()}\n'
             'bridge_subnet = "192.0.2.0/24"\n'
         )
         env = {k: v for k, v in os.environ.items() if not k.startswith("HUSKER_")}
@@ -442,7 +500,14 @@ def run(binary, images, work):
 
             try:
                 wait_for(healthy, "benchmark daemon")
-                if verify:
+                if reclaim:
+                    name = "bench-reclaim"
+                    api("POST", "pools", dict(spec, name=name))
+                    samples = trial(api, name, log, None, 2, [], burst=True)
+                    api("DELETE", "pools/" + name)
+                    print(json.dumps({"reporting": mode == "on", "samples": samples}), flush=True)
+                    verify_reclaim(samples, mode == "on")
+                elif verify:
                     measure(api, data, log, spec, "Diff", 0, payload_mib=8)
                     if os.environ.get("HUSKER_BENCH_STRESS") == "1":
                         measure(

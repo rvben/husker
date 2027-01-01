@@ -13,6 +13,9 @@ pub(crate) struct Config {
     #[cfg(feature = "linux-net")]
     #[serde(default = "default_firecracker_bin")]
     pub(crate) firecracker_bin: PathBuf,
+    /// Ask Linux guests to return unused pages without changing their RAM limit.
+    #[serde(default)]
+    pub(crate) firecracker_free_page_reporting: bool,
     #[cfg(feature = "linux-net")]
     #[serde(default)]
     pub(crate) vmm: husker_vmm::VmmKind,
@@ -439,6 +442,7 @@ impl Default for Config {
         Self {
             #[cfg(feature = "linux-net")]
             firecracker_bin: default_firecracker_bin(),
+            firecracker_free_page_reporting: false,
             #[cfg(feature = "linux-net")]
             vmm: husker_vmm::VmmKind::default(),
             #[cfg(all(feature = "linux-net", target_os = "linux"))]
