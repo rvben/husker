@@ -673,11 +673,43 @@ async fn reconcile_host_resources(
 }
 
 pub(crate) async fn start_daemon(
-    config: Config,
+    mut config: Config,
     listen: SocketAddr,
     auth: DaemonAuth,
 ) -> Result<()> {
     tracing::info!("starting husker daemon");
+    if let Some(shared) = &mut config.shared_host {
+        if !cfg!(all(target_os = "linux", feature = "linux-net"))
+            || !config.resource_limits
+            || config.host_memory_reserve_mib.is_none()
+            || config.max_vms.is_some()
+            || !listen.ip().is_loopback()
+            || auth.api_token.is_some()
+        {
+            anyhow::bail!(
+                "shared_host requires Linux resource_limits, host_memory_reserve_mib and a loopback listener without api_token or max_vms"
+            );
+        }
+        let limits = shared.lifetimes;
+        if limits.default_secs == 0
+            || limits.default_secs > limits.max_secs
+            || limits.max_secs > limits.reserved_max_secs
+        {
+            anyhow::bail!("shared_host requires 0 < default_secs <= max_secs <= reserved_max_secs");
+        }
+        let raw = std::env::var("HUSKER_RESERVED_TOKEN")
+            .context("shared_host requires HUSKER_RESERVED_TOKEN")?;
+        if raw.len() < 32 || !raw.bytes().all(|b| b.is_ascii_graphic()) {
+            anyhow::bail!(
+                "HUSKER_RESERVED_TOKEN must contain at least 32 visible ASCII characters"
+            );
+        }
+        let token = BearerToken::new(raw)?;
+        if auth.metrics_token.as_ref() == Some(&token) {
+            anyhow::bail!("shared_host requires a dedicated token distinct from the metrics token");
+        }
+        shared.token = Some(token);
+    }
     if config.firecracker_free_page_reporting
         && !cfg!(all(target_os = "linux", feature = "linux-net"))
     {
@@ -850,6 +882,7 @@ pub(crate) async fn start_daemon(
                 enabled: config.resource_limits,
                 memory_overhead_mib: config.memory_overhead_mib,
                 host_memory_reserve_mib: config.host_memory_reserve_mib,
+                reserved_guest_mib: config.shared_host.as_ref().map(|s| s.reserved_guest_mib),
                 cpu_limit: config.cpu_limit,
             })
             .context("initializing cgroup resource limits")?,
@@ -980,6 +1013,7 @@ pub(crate) async fn start_daemon(
                     .with_image_store_config(config.image_store.clone())
                     .with_storage_volume(config.storage_volume)
                     .with_resource_limits(config.resource_limits)
+                    .with_vm_lifetimes(config.shared_host.as_ref().map(|s| s.lifetimes))
                     .with_factory_resource_budget(config.factory_resource_budget)
                     .with_host_interface(uplink.effective.clone())
                     .with_uefi_firmware(config.ovmf_code.clone(), config.ovmf_vars.clone())
@@ -1029,6 +1063,7 @@ pub(crate) async fn start_daemon(
                     .with_image_store_config(config.image_store.clone())
                     .with_storage_volume(config.storage_volume)
                     .with_resource_limits(config.resource_limits)
+                    .with_vm_lifetimes(config.shared_host.as_ref().map(|s| s.lifetimes))
                     .with_factory_resource_budget(config.factory_resource_budget)
                     .with_host_interface(uplink.effective.clone())
                     .with_default_images(
@@ -1081,6 +1116,7 @@ pub(crate) async fn start_daemon(
                 .with_image_store_config(config.image_store.clone())
                 .with_storage_volume(config.storage_volume)
                 .with_resource_limits(config.resource_limits)
+                .with_vm_lifetimes(config.shared_host.as_ref().map(|s| s.lifetimes))
                 .with_factory_resource_budget(config.factory_resource_budget)
                 .with_default_images(
                     Some(config.default_kernel.clone()),
@@ -1117,6 +1153,7 @@ fn build_mac_core<B: husker_vmm::VmmBackend + 'static>(
             .with_image_store_config(config.image_store.clone())
             .with_storage_volume(config.storage_volume)
             .with_resource_limits(config.resource_limits)
+            .with_vm_lifetimes(config.shared_host.as_ref().map(|s| s.lifetimes))
             .with_factory_resource_budget(config.factory_resource_budget)
             .with_default_images(
                 Some(config.default_kernel.clone()),
@@ -1229,6 +1266,10 @@ impl DaemonRuntimeConfig {
             listen,
             api_token: auth.api_token,
             api_policy: husker_api::ApiPolicy {
+                reserved_slot: config
+                    .shared_host
+                    .as_ref()
+                    .and_then(|s| s.token.clone().map(|t| (t, s.reserved_guest_mib.get()))),
                 factory_jobs_enabled: config.factory_jobs_enabled,
                 max_request_bytes: config.api_max_request_bytes,
                 max_file_read_bytes: config.api_max_file_read_bytes,

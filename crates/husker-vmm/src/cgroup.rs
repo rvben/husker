@@ -24,6 +24,7 @@ pub struct CgroupConfig {
     pub enabled: bool,
     pub memory_overhead_mib: u32,
     pub host_memory_reserve_mib: Option<NonZeroU32>,
+    pub reserved_guest_mib: Option<NonZeroU32>,
     pub cpu_limit: bool,
 }
 
@@ -119,6 +120,7 @@ struct MemoryAdmission {
     slice: PathBuf,
     meminfo: PathBuf,
     reserve: NonZeroU32,
+    slot: std::sync::Mutex<Option<uuid::Uuid>>,
 }
 
 impl MemoryAdmission {
@@ -164,8 +166,9 @@ impl MemoryAdmission {
 
     /// Existing VM caps reserve memory even before the VMM faults it in. Credit
     /// resident anonymous and shared memory, which MemAvailable already excludes.
-    fn pending(&self) -> Result<u64, CgroupError> {
+    fn pending(&self, slot: Option<uuid::Uuid>) -> Result<(u64, u64), CgroupError> {
         let mut pending = 0_u64;
+        let mut occupied = 0;
         for service in fs::read_dir(&self.slice).map_err(|source| CgroupError::Io {
             path: self.slice.clone(),
             source,
@@ -196,14 +199,14 @@ impl MemoryAdmission {
                         source,
                     })?
                     .path();
-                if group
+                let Some(id) = group
                     .file_name()
                     .and_then(|name| name.to_str())
                     .and_then(|name| name.strip_prefix("vm-"))
-                    .is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
-                {
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                else {
                     continue;
-                }
+                };
                 let reservation = (|| {
                     let cap = Self::read_number(&group.join("memory.max"))?;
                     let stat = group.join("memory.stat");
@@ -213,9 +216,9 @@ impl MemoryAdmission {
                     })?;
                     let anon = Self::field(&contents, &stat, "anon", None)?;
                     let shmem = Self::field(&contents, &stat, "shmem", None)?;
-                    Ok::<_, CgroupError>(cap.saturating_sub(anon).saturating_sub(shmem))
+                    Ok::<_, CgroupError>((cap, cap.saturating_sub(anon).saturating_sub(shmem)))
                 })();
-                let charge = match reservation {
+                let (cap, charge) = match reservation {
                     Err(CgroupError::Io { source, .. })
                         if (source.kind() == io::ErrorKind::NotFound
                             || source.raw_os_error() == Some(libc::ENODEV))
@@ -225,23 +228,53 @@ impl MemoryAdmission {
                     }
                     other => other?,
                 };
+                // A live reservation is already covered by resident pages and
+                // outstanding commitments. Credit only this exact generation.
+                if Some(id) == slot {
+                    occupied = cap;
+                }
                 pending = pending.checked_add(charge).ok_or_else(|| {
                     CgroupError::Unavailable("host VM memory commitments overflow".into())
                 })?;
             }
         }
-        Ok(pending)
+        Ok((pending, occupied))
     }
 
+    #[cfg(test)]
     fn admit(&self, guest_mib: u32, overhead_mib: u32) -> Result<File, CgroupError> {
+        self.admit_with_slot(guest_mib, overhead_mib, None, None)
+    }
+
+    fn admit_with_slot(
+        &self,
+        guest_mib: u32,
+        overhead_mib: u32,
+        reserved_guest: Option<NonZeroU32>,
+        claim: Option<uuid::Uuid>,
+    ) -> Result<File, CgroupError> {
         // The directory inode is shared by every guarded daemon in this slice.
         // The caller holds the lock until its new memory.max is visible.
         let lock = lock_slice(&self.slice)?;
         let before = self.available()?;
-        let pending = self.pending()?;
+        let mut slot = self
+            .slot
+            .lock()
+            .map_err(|_| CgroupError::Unavailable("reservation lock poisoned".into()))?;
+        let (pending, occupied) = self.pending(*slot)?;
+        let reserve_mib = match (reserved_guest, claim) {
+            (Some(guest), None) => {
+                let spare = memory_max_bytes(guest.get(), overhead_mib).saturating_sub(occupied);
+                // Allow for host activity between manual admission and runner boot.
+                const HEADROOM_MIB: u64 = 256;
+                u32::try_from(u64::from(self.reserve.get()) + spare.div_ceil(MIB) + HEADROOM_MIB)
+                    .map_err(|_| CgroupError::Unavailable("shared host reserve overflow".into()))?
+            }
+            _ => self.reserve.get(),
+        };
         let requested = memory_max_bytes(guest_mib, overhead_mib);
         let required = pending
-            .checked_add(u64::from(self.reserve.get()) * MIB + requested)
+            .checked_add(u64::from(reserve_mib) * MIB + requested)
             .ok_or_else(|| {
                 CgroupError::Unavailable("host VM memory requirement overflow".into())
             })?;
@@ -250,12 +283,15 @@ impl MemoryAdmission {
             return Err(CgroupError::MemoryBudget(HostMemoryBudget {
                 guest_mib,
                 overhead_mib,
-                reserve_mib: self.reserve.get(),
+                reserve_mib,
                 pending_mib: pending.div_ceil(MIB),
                 shortfall_mib: (required - available).div_ceil(MIB),
                 available_mib: available / MIB,
                 required_mib: required.div_ceil(MIB),
             }));
+        }
+        if let Some(id) = claim {
+            *slot = Some(id);
         }
         Ok(lock)
     }
@@ -277,6 +313,7 @@ impl CgroupSupervisor {
                 enabled: false,
                 memory_overhead_mib: DEFAULT_MEMORY_OVERHEAD_MIB,
                 host_memory_reserve_mib: None,
+                reserved_guest_mib: None,
                 cpu_limit: false,
             },
         }
@@ -313,6 +350,7 @@ impl CgroupSupervisor {
                     )
                 })?;
                 let admission = MemoryAdmission {
+                    slot: Default::default(),
                     slice: slice.to_path_buf(),
                     meminfo: PathBuf::from("/proc/meminfo"),
                     reserve,
@@ -377,18 +415,63 @@ impl CgroupSupervisor {
             .map(|base| base.join(vm_cgroup_dir_name(id)))
     }
 
+    pub(crate) fn create_for_boot(
+        &self,
+        id: uuid::Uuid,
+        config: &crate::VmConfig,
+    ) -> Result<VmCgroup, CgroupError> {
+        if config.reserved_slot {
+            self.create_reserved_vm_cgroup(id, config.vcpu_count, config.mem_size_mib)
+        } else {
+            self.create_vm_cgroup(id, config.vcpu_count, config.mem_size_mib)
+        }
+    }
+
+    fn create_reserved_vm_cgroup(
+        &self,
+        id: uuid::Uuid,
+        vcpu_count: u32,
+        mem_size_mib: u32,
+    ) -> Result<VmCgroup, CgroupError> {
+        if self
+            .config
+            .reserved_guest_mib
+            .is_none_or(|size| mem_size_mib > size.get())
+        {
+            return Err(CgroupError::Unavailable(
+                "VM exceeds the reserved slot".into(),
+            ));
+        }
+        self.allocate(id, vcpu_count, mem_size_mib, true)
+    }
+
     pub fn create_vm_cgroup(
         &self,
         id: uuid::Uuid,
         vcpu_count: u32,
         mem_size_mib: u32,
     ) -> Result<VmCgroup, CgroupError> {
+        self.allocate(id, vcpu_count, mem_size_mib, false)
+    }
+
+    fn allocate(
+        &self,
+        id: uuid::Uuid,
+        vcpu_count: u32,
+        mem_size_mib: u32,
+        reserved: bool,
+    ) -> Result<VmCgroup, CgroupError> {
         let Some(base) = &self.base else {
             return Ok(VmCgroup { dir: None });
         };
         let memory_max = memory_max_bytes(mem_size_mib, self.config.memory_overhead_mib);
         let _admission = if let Some(admission) = &self.memory_admission {
-            Some(admission.admit(mem_size_mib, self.config.memory_overhead_mib)?)
+            Some(admission.admit_with_slot(
+                mem_size_mib,
+                self.config.memory_overhead_mib,
+                self.config.reserved_guest_mib,
+                reserved.then_some(id),
+            )?)
         } else {
             // Publish the cap atomically to guarded daemons in the same slice.
             service_slice(base).map(lock_slice).transpose()?
@@ -547,6 +630,7 @@ mod tests {
         let slice = temp.path().join("system.slice");
         fs::create_dir(&slice).unwrap();
         let admission = MemoryAdmission {
+            slot: Default::default(),
             slice,
             meminfo,
             reserve: NonZeroU32::new(2048).unwrap(),
@@ -670,10 +754,47 @@ mod tests {
                 enabled: true,
                 memory_overhead_mib: 256,
                 host_memory_reserve_mib: None,
+                reserved_guest_mib: None,
                 cpu_limit: cpu,
             },
         );
         (dir, sup)
+    }
+
+    #[test]
+    fn shared_host_admission_preserves_a_whole_runner() {
+        let (_temp, mut admission) = memory_fixture(4956);
+        admission.reserve = NonZeroU32::new(1024).unwrap();
+        let (_base, mut sup) = temp_supervisor(false);
+        sup.memory_admission = Some(admission);
+        sup.config.reserved_guest_mib = NonZeroU32::new(1536);
+        let id = uuid::Uuid::from_u128(17);
+        assert!(matches!(
+            sup.create_vm_cgroup(id, 3, 3500),
+            Err(CgroupError::MemoryBudget(HostMemoryBudget {
+                reserve_mib: 3072,
+                ..
+            }))
+        ));
+        assert!(sup.create_vm_cgroup(id, 1, 1629).is_err());
+        assert!(sup.create_vm_cgroup(id, 1, 1628).is_ok());
+        let meminfo = &sup.memory_admission.as_ref().unwrap().meminfo;
+        fs::write(meminfo, format!("MemAvailable: {} kB\n", 2816 * 1024)).unwrap();
+        assert!(sup.create_vm_cgroup(id, 1, 1).is_err());
+        assert!(
+            sup.create_reserved_vm_cgroup(uuid::Uuid::from_u128(18), 2, 1536)
+                .is_ok()
+        );
+        fs::write(meminfo, format!("MemAvailable: {} kB\n", 2815 * 1024)).unwrap();
+        assert!(sup.create_reserved_vm_cgroup(id, 2, 1536).is_err());
+        fs::write(meminfo, format!("MemAvailable: {} kB\n", 4956 * 1024)).unwrap();
+        assert!(sup.create_reserved_vm_cgroup(id, 2, 1537).is_err());
+        let admission = sup.memory_admission.as_ref().unwrap();
+        let live = reserve_vm(admission, "husker.service", 18, 1792, 0);
+        assert!(sup.create_vm_cgroup(uuid::Uuid::new_v4(), 1, 1628).is_ok());
+        assert!(sup.create_vm_cgroup(uuid::Uuid::new_v4(), 1, 1629).is_err());
+        fs::remove_dir_all(live).unwrap();
+        assert!(sup.create_vm_cgroup(uuid::Uuid::new_v4(), 1, 1629).is_err());
     }
 
     #[test]

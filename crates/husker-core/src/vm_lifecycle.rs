@@ -103,7 +103,42 @@ impl<B: VmmBackend> HuskerCore<B> {
     where
         B: 'static,
     {
-        self.create_to_completion(req, None, true, None).await
+        let expiration = self.vm_deadline(None, None, req.reserved_slot)?;
+        self.create_to_completion(req, None, true, expiration).await
+    }
+
+    pub(crate) fn vm_deadline(
+        &self,
+        requested: Option<u64>,
+        owner: Option<String>,
+        reserved: bool,
+    ) -> Result<Option<PendingVmExpiration>, CoreError> {
+        if requested.is_none() && owner.is_some() {
+            return Err(CoreError::InvalidArgument(
+                "owner requires expires_after_secs".into(),
+            ));
+        }
+        let seconds = match self.lifetimes {
+            Some(policy) => {
+                let maximum = if reserved {
+                    policy.reserved_max_secs
+                } else {
+                    policy.max_secs
+                };
+                let seconds = requested.unwrap_or(policy.default_secs);
+                if seconds > maximum {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "expires_after_secs exceeds the shared host limit of {maximum} seconds"
+                    )));
+                }
+                seconds
+            }
+            None => match requested {
+                Some(seconds) => seconds,
+                None => return Ok(None),
+            },
+        };
+        PendingVmExpiration::new(seconds, owner).map(Some)
     }
 
     /// Create a VM with a durable hard lifetime.
@@ -120,9 +155,8 @@ impl<B: VmmBackend> HuskerCore<B> {
     where
         B: 'static,
     {
-        let expiration = PendingVmExpiration::new(expires_after_secs, owner)?;
-        self.create_to_completion(req, None, true, Some(expiration))
-            .await
+        let expiration = self.vm_deadline(Some(expires_after_secs), owner, req.reserved_slot)?;
+        self.create_to_completion(req, None, true, expiration).await
     }
 
     /// Resolve a `run`/`job` rootfs argument to a host path. Accepts a literal
@@ -803,6 +837,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             volume_path,
             network_disabled: network_mode == NetworkMode::Isolated,
             factory_recovery: prepared_boot.is_some(),
+            reserved_slot: req.reserved_slot,
             host_shares,
         };
 
@@ -1105,6 +1140,7 @@ impl<B: VmmBackend> HuskerCore<B> {
                 volume_path: None,
                 network_disabled: network_mode == NetworkMode::Isolated,
                 factory_recovery: prepared_boot.is_some(),
+                reserved_slot: req.reserved_slot,
                 host_shares: vec![],
             };
 
@@ -1252,6 +1288,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             volume_path,
             network_disabled: network_mode == NetworkMode::Isolated,
             factory_recovery: prepared_boot.is_some(),
+            reserved_slot: req.reserved_slot,
             host_shares,
         };
 

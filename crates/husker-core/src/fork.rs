@@ -131,7 +131,8 @@ impl<B: VmmBackend> HuskerCore<B> {
         // must too.
         validate_resource_name("vm", fork_name)?;
         self.ensure_accepting_guests(fork_name)?;
-        let expiration = options.pending_expiration()?;
+        let expiration =
+            self.vm_deadline(options.expires_after_secs, options.owner.clone(), false)?;
         crate::validate_egress_network_contract(
             options.network.as_deref(),
             !options.egress.is_empty(),
@@ -691,7 +692,7 @@ impl<B: VmmBackend> HuskerCore<B> {
         fork_name: &str,
         options: ForkOptions,
     ) -> Result<VmRecord, CoreError> {
-        options.pending_expiration()?;
+        self.vm_deadline(options.expires_after_secs, options.owner.clone(), false)?;
         // Reject unsafe fork names identically to the Linux path, so the
         // name-validation contract does not depend on the build feature set.
         validate_resource_name("vm", fork_name)?;

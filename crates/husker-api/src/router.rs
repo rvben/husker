@@ -104,6 +104,15 @@ impl BearerToken {
     fn header_value(&self) -> String {
         format!("Bearer {}", self.0)
     }
+
+    pub(crate) fn matches(&self, headers: &axum::http::HeaderMap) -> bool {
+        let mut values = headers.get_all(axum::http::header::AUTHORIZATION).iter();
+        let Some(value) = values.next() else {
+            return false;
+        };
+        values.next().is_none()
+            && bool::from(value.as_bytes().ct_eq(self.header_value().as_bytes()))
+    }
 }
 
 /// The secret never reaches a log line through a `Debug` rendering of a

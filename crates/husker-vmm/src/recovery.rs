@@ -573,6 +573,7 @@ mod privileged_tests {
             enabled: true,
             memory_overhead_mib: 128,
             host_memory_reserve_mib: None,
+            reserved_guest_mib: None,
             cpu_limit: true,
         })
         .unwrap();

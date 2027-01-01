@@ -466,6 +466,7 @@ mod tests {
             volume_path: None,
             network_disabled: true,
             factory_recovery: false,
+            reserved_slot: false,
             host_shares: vec![],
         };
         let now = SystemTime::now()

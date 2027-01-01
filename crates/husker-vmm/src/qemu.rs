@@ -369,9 +369,7 @@ impl QemuKvmBackend {
             ));
         }
         let args = self.build_args(id, &config)?;
-        let cgroup = self
-            .cgroup
-            .create_vm_cgroup(id, config.vcpu_count, config.mem_size_mib)?;
+        let cgroup = self.cgroup.create_for_boot(id, &config)?;
 
         // Register before any per-VM file or child is created. A cancelled boot
         // and every post-registration error leave a retryable resource owner.
@@ -823,6 +821,7 @@ mod tests {
             volume_path: None,
             network_disabled: false,
             factory_recovery: false,
+            reserved_slot: false,
             host_shares: Vec::new(),
         }
     }

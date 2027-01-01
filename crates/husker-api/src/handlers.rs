@@ -1190,7 +1190,11 @@ pub(crate) async fn restore_snapshot<B: VmmBackend + 'static>(
     Json(req): Json<RestoreSnapshotRequest>,
 ) -> Result<(StatusCode, Json<VmResponse>), (StatusCode, Json<ErrorResponse>)> {
     let vm = core.restore_snapshot(&name, req).await.map_err(map_error)?;
-    Ok((StatusCode::CREATED, Json(record_to_response(vm, None))))
+    let expiration = core.get_vm_expiration(vm.id).map_err(map_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(record_to_response(vm, expiration)),
+    ))
 }
 
 #[utoipa::path(
@@ -1254,6 +1258,7 @@ pub(crate) async fn list_vms<B: VmmBackend + 'static>(
 pub(crate) async fn create_vm<B: VmmBackend + 'static>(
     State(core): State<SharedCore<B>>,
     State(policy): State<Arc<ApiPolicy>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<CreateVmApiRequest>,
 ) -> Result<(StatusCode, Json<VmResponse>), crate::image_store::VmCreateError> {
     let CreateVmApiRequest {
@@ -1263,6 +1268,18 @@ pub(crate) async fn create_vm<B: VmmBackend + 'static>(
     } = req;
 
     vm.admission_limit = policy.max_vms;
+    if let Some((token, limit)) = &policy.reserved_slot
+        && token.matches(&headers)
+    {
+        if expires_after_secs.is_none() || vm.mem_size_mib.is_none_or(|m| m > *limit) {
+            return Err(crate::image_store::map_vm_create_error(
+                CoreError::InvalidArgument(format!(
+                    "reserved VMs require expires_after_secs and mem_size_mib no greater than {limit}"
+                )),
+            ));
+        }
+        vm.reserved_slot = true;
+    }
     // Admission control: cap the number of VMs a client can create so a single
     // caller cannot exhaust host CPU/memory by creating VMs without bound.
     if let Some(max) = policy.max_vms {

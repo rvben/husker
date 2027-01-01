@@ -224,6 +224,7 @@ async fn create_vm_missing_binary() {
         volume_path: None,
         network_disabled: false,
         factory_recovery: false,
+        reserved_slot: false,
         host_shares: Vec::new(),
     };
 
@@ -269,6 +270,7 @@ async fn create_vm_failure_cleans_up_serial_log() {
         volume_path: None,
         network_disabled: false,
         factory_recovery: false,
+        reserved_slot: false,
         host_shares: Vec::new(),
     };
 
@@ -356,6 +358,7 @@ async fn create_vm_api_failure_retains_child_and_files_until_confirmed_destroy()
         volume_path: None,
         network_disabled: false,
         factory_recovery: false,
+        reserved_slot: false,
         host_shares: Vec::new(),
     };
 
@@ -429,6 +432,7 @@ async fn cancelled_boot_retains_spawned_child_for_confirmed_destroy() {
         volume_path: None,
         network_disabled: false,
         factory_recovery: false,
+        reserved_slot: false,
         host_shares: Vec::new(),
     };
     let worker_backend = backend.clone();

@@ -201,6 +201,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             volume_path: None,
             network_disabled: network_mode == NetworkMode::Isolated,
             factory_recovery: false,
+            reserved_slot: false,
             host_shares: vec![],
         };
 

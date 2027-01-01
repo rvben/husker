@@ -92,6 +92,9 @@ use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ApiPolicy {
+    /// Dedicated credential for the reserved slot on a shared loopback API.
+    #[serde(skip)]
+    pub reserved_slot: Option<(BearerToken, u32)>,
     /// Opt-in factory execution; retained evidence remains inspectable when disabled.
     #[serde(default)]
     pub factory_jobs_enabled: bool,
@@ -120,6 +123,7 @@ pub struct ApiPolicy {
 impl Default for ApiPolicy {
     fn default() -> Self {
         Self {
+            reserved_slot: None,
             factory_jobs_enabled: false,
             max_request_bytes: 2 * 1024 * 1024,
             max_file_read_bytes: 1024 * 1024,
@@ -647,6 +651,51 @@ mod tests {
             },
             std::path::PathBuf::from("/tmp/husker-test/run"),
         )
+    }
+
+    #[tokio::test]
+    async fn shared_host_requires_one_authorized_header_and_bounded_guest() {
+        let core = Arc::into_inner(test_core())
+            .unwrap()
+            .with_vm_lifetimes(Some(husker_core::VmLifetimes {
+                default_secs: 1800,
+                max_secs: 3600,
+                reserved_max_secs: 10800,
+            }));
+        let token = "Bearer scheduler";
+        let app = router_with_policy(
+            Arc::new(core),
+            ApiPolicy {
+                reserved_slot: Some((BearerToken::new("scheduler").unwrap(), 1536)),
+                ..ApiPolicy::default()
+            },
+        );
+        for (headers, seconds, memory, expected) in [
+            (vec![], Some(3601), 1536, "limit of 3600"),
+            (vec!["Bearer unknown"], Some(3601), 1536, "limit of 3600"),
+            (vec![token, token], Some(3601), 1536, "limit of 3600"),
+            (vec![token], Some(10801), 1536, "limit of 10800"),
+            (vec![token], None, 1536, "reserved VMs require"),
+            (vec![token], Some(60), 1537, "reserved VMs require"),
+        ] {
+            let body = serde_json::json!({
+                "name":"runner", "kernel_path":"/kernel", "rootfs_path":"/rootfs",
+                "expires_after_secs":seconds, "mem_size_mib":memory, "reserved_slot":true
+            });
+            let mut request = Request::post("/v1/vms").header("content-type", "application/json");
+            for value in headers {
+                request = request.header("authorization", value);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let text = response_text(response).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+            assert!(text.contains(expected), "{text}");
+        }
     }
 
     #[tokio::test]

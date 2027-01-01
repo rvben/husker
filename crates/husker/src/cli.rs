@@ -1559,6 +1559,8 @@ const VM_ITEM: &[F] = &[
     F::optional("suspend_ttl_secs", T::NullableInteger),
     F::optional("auto_resume", T::NullableBoolean),
     F::optional("suspended_at", T::NullableString),
+    F::optional("expires_at", T::String),
+    F::optional("owner", T::String),
 ];
 const VM_LIST: &[F] = &[
     F::required("items", T::Array),
@@ -1716,6 +1718,7 @@ const CAPABILITIES_OUTPUT: &[F] = &[
     F::required("output", T::Array),
     F::required("features", T::Array),
     F::required("embedded_agent", T::Boolean),
+    F::required("shared_host", T::Boolean),
 ];
 const PF_ADD: &[F] = &[
     F::required("status", T::String),

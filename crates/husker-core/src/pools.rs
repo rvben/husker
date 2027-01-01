@@ -48,26 +48,31 @@ impl<B: VmmBackend> HuskerCore<B> {
             Err(error) => return Err(error),
         }
 
+        // The pool owns its suspended template. Each checkout gets its own deadline.
         let template = self
-            .create_vm(CreateVmRequest {
-                name: req.name.clone(),
-                kernel_path: req.kernel_path.clone(),
-                rootfs_path: req.rootfs_path.clone(),
-                vcpu_count: req.vcpu_count,
-                mem_size_mib: req.mem_size_mib,
-                initrd_path: req.initrd_path.clone(),
-                userdata: None,
-                env: Vec::new(),
-                vmm: None,
-                cloud_image: None,
-                disk_size: None,
-                ssh_authorized_keys: Vec::new(),
-                balloon: false,
-                volume: None,
-                network: None,
-                mounts: Vec::new(),
-                ..Default::default()
-            })
+            .create_vm_record(
+                CreateVmRequest {
+                    name: req.name.clone(),
+                    kernel_path: req.kernel_path.clone(),
+                    rootfs_path: req.rootfs_path.clone(),
+                    vcpu_count: req.vcpu_count,
+                    mem_size_mib: req.mem_size_mib,
+                    initrd_path: req.initrd_path.clone(),
+                    userdata: None,
+                    env: Vec::new(),
+                    vmm: None,
+                    cloud_image: None,
+                    disk_size: None,
+                    ssh_authorized_keys: Vec::new(),
+                    balloon: false,
+                    volume: None,
+                    network: None,
+                    mounts: Vec::new(),
+                    ..Default::default()
+                },
+                None,
+                true,
+            )
             .await
             .map_err(|e| match e {
                 CoreError::VmAlreadyExists(_) => CoreError::PoolAlreadyExists(req.name.clone()),

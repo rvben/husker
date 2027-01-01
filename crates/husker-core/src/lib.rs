@@ -264,10 +264,22 @@ fn default_egress_protocol() -> String {
     "tcp".into()
 }
 
+/// Hard deadlines for shared hosts, in seconds from admission.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmLifetimes {
+    pub default_secs: u64,
+    pub max_secs: u64,
+    pub reserved_max_secs: u64,
+}
+
 /// Parameters for creating a new VM.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CreateVmRequest {
+    /// Granted by the server after checking the reservation credential.
+    #[serde(skip)]
+    pub reserved_slot: bool,
     /// Additional admission ceiling imposed by the calling router.
     #[serde(skip)]
     pub admission_limit: Option<usize>,
@@ -410,18 +422,6 @@ pub struct ForkOptions {
     pub expires_after_secs: Option<u64>,
     /// Label stored with the expiration; requires `expires_after_secs`.
     pub owner: Option<String>,
-}
-
-impl ForkOptions {
-    fn pending_expiration(&self) -> Result<Option<PendingVmExpiration>, CoreError> {
-        match (self.expires_after_secs, self.owner.as_ref()) {
-            (Some(secs), _) => PendingVmExpiration::new(secs, self.owner.clone()).map(Some),
-            (None, Some(_)) => Err(CoreError::InvalidArgument(
-                "owner requires expires_after_secs".into(),
-            )),
-            (None, None) => Ok(None),
-        }
-    }
 }
 
 /// Parameters for creating a host group.
@@ -1125,6 +1125,7 @@ pub fn reap_orphaned_vmms(state: &husker_state::StateStore) -> usize {
 
 /// Core orchestrator that ties together all subsystems.
 pub struct HuskerCore<B: VmmBackend> {
+    lifetimes: Option<VmLifetimes>,
     vmm: B,
     state: husker_state::StateStore,
     #[cfg(feature = "linux-net")]
@@ -1456,6 +1457,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             oci_materializer: Arc::new(LocalOciImageMaterializer),
             storage_volume: false,
             resource_limits: false,
+            lifetimes: None,
             diagnostics_cache: parking_lot::Mutex::new(None),
             guest_protocol_versions: Arc::new(parking_lot::Mutex::new(
                 std::collections::HashMap::new(),
@@ -1535,6 +1537,7 @@ impl<B: VmmBackend> HuskerCore<B> {
             image_store,
             storage_volume: false,
             resource_limits: false,
+            lifetimes: None,
             diagnostics_cache: parking_lot::Mutex::new(None),
             guest_protocol_versions: Arc::new(parking_lot::Mutex::new(
                 std::collections::HashMap::new(),
@@ -1630,6 +1633,11 @@ impl<B: VmmBackend> HuskerCore<B> {
     /// by diagnostics so the cgroup readiness check is shown only when relevant.
     pub fn with_resource_limits(mut self, resource_limits: bool) -> Self {
         self.resource_limits = resource_limits;
+        self
+    }
+
+    pub fn with_vm_lifetimes(mut self, lifetimes: Option<VmLifetimes>) -> Self {
+        self.lifetimes = lifetimes;
         self
     }
 

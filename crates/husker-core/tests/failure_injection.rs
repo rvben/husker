@@ -2971,6 +2971,87 @@ fn suspended_fork_source(
 
 #[cfg(feature = "linux-net")]
 #[tokio::test]
+async fn shared_host_bounds_manual_lifetimes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (kernel, rootfs) = boot_fixture(tmp.path());
+    let core = fresh_linux_core_with_state(
+        tmp.path(),
+        husker_state::StateStore::open_memory().unwrap(),
+        Arc::new(TestHostNetwork::default()),
+    );
+    let core = Arc::new(
+        Arc::into_inner(core)
+            .unwrap()
+            .with_storage_driver(Arc::new(PreparingStorage::default()))
+            .with_vm_lifetimes(Some(husker_core::VmLifetimes {
+                default_secs: 1800,
+                max_secs: 3600,
+                reserved_max_secs: 10800,
+            })),
+    );
+    let req = create_request("manual", &kernel, &rootfs);
+    let before = jiff::Timestamp::now().as_second();
+    let vm = core.create_vm(req.clone()).await.unwrap();
+    let deadline = core
+        .get_vm_expiration(vm.id)
+        .unwrap()
+        .expect("manual VM must expire");
+    assert!(
+        (before + 1800..=jiff::Timestamp::now().as_second() + 1800)
+            .contains(&deadline.expires_at.as_second())
+    );
+    let err = core
+        .create_ephemeral_vm(req, 3601, Some("fleet/pretend".into()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::InvalidArgument(_)), "{err}");
+    let mut runner = create_request("runner", &kernel, &rootfs);
+    runner.reserved_slot = true;
+    assert!(matches!(
+        core.create_ephemeral_vm(runner.clone(), 10801, None).await,
+        Err(CoreError::InvalidArgument(_))
+    ));
+    let before = jiff::Timestamp::now().as_second();
+    let vm = core.create_ephemeral_vm(runner, 10800, None).await.unwrap();
+    let deadline = core.get_vm_expiration(vm.id).unwrap().unwrap();
+    assert!(
+        (before + 10800..=jiff::Timestamp::now().as_second() + 10800)
+            .contains(&deadline.expires_at.as_second())
+    );
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
+async fn shared_host_bounds_forks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = husker_state::StateStore::open_memory().unwrap();
+    suspended_fork_source(tmp.path(), &state);
+    let core = fresh_linux_core_with_state(tmp.path(), state, Arc::new(TestHostNetwork::default()));
+    let core = Arc::new(Arc::into_inner(core).unwrap().with_vm_lifetimes(Some(
+        husker_core::VmLifetimes {
+            default_secs: 1800,
+            max_secs: 3600,
+            reserved_max_secs: 10800,
+        },
+    )));
+    let vm = core.fork_vm("source", "bounded").await.unwrap();
+    assert!(core.get_vm_expiration(vm.id).unwrap().is_some());
+    let err = core
+        .fork_vm_with(
+            "source",
+            "too-long",
+            husker_core::ForkOptions {
+                expires_after_secs: Some(3601),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("3600"), "{err}");
+}
+
+#[cfg(feature = "linux-net")]
+#[tokio::test]
 async fn fork_honours_expiration_and_owner_like_create() {
     let tmp = tempfile::tempdir().unwrap();
     let state = husker_state::StateStore::open_memory().unwrap();

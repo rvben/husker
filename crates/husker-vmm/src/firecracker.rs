@@ -1128,9 +1128,7 @@ impl VmmBackend for FirecrackerBackend {
                 "requested VM UUID is already allocated".into(),
             ));
         }
-        let vm_cgroup = self
-            .cgroup
-            .create_vm_cgroup(id, config.vcpu_count, config.mem_size_mib)?;
+        let vm_cgroup = self.cgroup.create_for_boot(id, &config)?;
         let socket_path = self.runtime_dir.join(format!("{id}.sock"));
         let boot_log_path = self.runtime_dir.join(format!("{id}.boot.log"));
         let vsock_path = self.runtime_dir.join(format!("{id}.vsock"));
@@ -2781,6 +2779,7 @@ mod tests {
             volume_path: None,
             network_disabled: false,
             factory_recovery: false,
+            reserved_slot: false,
             host_shares: Vec::new(),
         };
         let json = serde_json::to_value(&config).unwrap();
@@ -2995,6 +2994,7 @@ mod tests {
             volume_path: None,
             network_disabled: false,
             factory_recovery: false,
+            reserved_slot: false,
             host_shares: Vec::new(),
         };
 
@@ -3033,6 +3033,7 @@ mod tests {
             volume_path: None,
             network_disabled: false,
             factory_recovery: false,
+            reserved_slot: false,
             host_shares: Vec::new(),
         };
 
@@ -3471,6 +3472,7 @@ mod tests {
             volume_path: None,
             network_disabled: false,
             factory_recovery: false,
+            reserved_slot: false,
             host_shares: Vec::new(),
         };
         config.host_shares = vec![crate::HostShare {

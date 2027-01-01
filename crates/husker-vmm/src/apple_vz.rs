@@ -1685,6 +1685,7 @@ mod tests {
             volume_path: None,
             network_disabled: false,
             factory_recovery: false,
+            reserved_slot: false,
             host_shares: Vec::new(),
         }
     }
@@ -2248,6 +2249,7 @@ mod tests {
             volume_path: None,
             network_disabled: false,
             factory_recovery: false,
+            reserved_slot: false,
             host_shares: Vec::new(),
         }
     }

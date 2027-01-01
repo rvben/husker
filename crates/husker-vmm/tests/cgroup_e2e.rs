@@ -40,6 +40,7 @@ async fn cgroup_enforces_memory_max_and_removes_on_drop() {
         enabled: true,
         memory_overhead_mib: 256,
         host_memory_reserve_mib: std::num::NonZeroU32::new(512),
+        reserved_guest_mib: None,
         cpu_limit: true,
     })
     .unwrap_or_else(|e| {
@@ -75,6 +76,7 @@ async fn cgroup_enforces_memory_max_and_removes_on_drop() {
         volume_path: None,
         network_disabled: true,
         factory_recovery: false,
+        reserved_slot: false,
         host_shares: Vec::new(),
     };
     let selection = firecracker.select_backend_for_config(&config).unwrap();

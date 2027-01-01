@@ -987,6 +987,7 @@ async fn run(cli: Cli) -> Result<()> {
             "output": ["text", "json"],
             "features": ["schema", "pagination", "field selection", "read-only introspection"],
             "embedded_agent": husker::agent_embedded(),
+            "shared_host": cfg!(all(target_os = "linux", feature = "linux-net")),
         });
         if output == OutputFormat::Json {
             println!(
@@ -1227,6 +1228,9 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("  State: {}", vm["state"].as_str().unwrap_or("-"));
                 println!("  CPUs:  {}", vm["vcpu_count"]);
                 println!("  RAM:   {} MiB", vm["mem_size_mib"]);
+                if let Some(deadline) = vm["expires_at"].as_str() {
+                    println!("  Expires: {deadline}");
+                }
 
                 if userdata_queued {
                     println!("  Userdata script queued (check status with `husker info {name}`)");
@@ -1394,6 +1398,9 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("State:     {}", vm.state);
                 println!("vCPUs:     {}", vm.vcpu_count);
                 println!("Memory:    {} MiB", vm.mem_size_mib);
+                if let Some(deadline) = &vm.expires_at {
+                    println!("Expires:   {deadline}");
+                }
                 println!("Backend:   {}", vm.vmm);
                 println!("Boot:      {}", vm.boot_mode);
                 println!("Network:   {}", vm.network);

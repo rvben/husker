@@ -404,6 +404,43 @@ activity, appears as `expires_at`/`owner` in VM responses, and is reaped by the
 daemon even if the orchestrator disappears. See [Werkt integration](docs/werkt.md)
 for the intended execution-plane boundary.
 
+### Shared Linux hosts
+
+On a loopback-only Linux daemon with a single runner, set the following in
+`config.toml`. Leave `api_token` and `max_vms` unset. Supply a dedicated
+random `HUSKER_RESERVED_TOKEN` (at least 32 visible ASCII characters) to
+the daemon and the scheduler alone. Check `husker -o json capabilities`
+for `shared_host: true` before installing the binary.
+
+```toml
+resource_limits = true
+host_memory_reserve_mib = 1024
+
+[shared_host]
+reserved_guest_mib = 1536
+
+[shared_host.lifetimes]
+default_secs = 1800
+max_secs = 3600
+reserved_max_secs = 10800
+```
+
+New manual VMs, restores, forks and pool checkouts expire after 30 minutes
+by default. The API accepts shorter deadlines and up to one hour. Check
+`expires_at` on creation or use `husker info NAME`. Activity never renews
+the deadline. Move durable files outside the guest before it expires.
+Drain existing guests before enabling the policy. It leaves existing
+records, service instances and suspended pool templates alone.
+
+An ordinary boot must leave room for the host, one runner including its
+VMM overhead, and 256 MiB for changes in host usage. With these settings
+and default overhead that totals 3072 MiB while the runner is absent.
+The scheduler sends `Authorization: Bearer <token>` to `POST /v1/vms`
+with explicit `mem_size_mib` and `expires_after_secs`. It can use the
+reserved memory for up to three hours, subject to the host reserve.
+Names and owner labels grant no priority. This policy controls VM memory
+admission on one daemon. Other host workloads can still consume RAM.
+
 Linux API clients can request a default-deny egress boundary with
 `network: "filtered"` and explicit hostname/protocol/port entries. Husker
 resolves and pins those entries before boot, then restores the concrete policy

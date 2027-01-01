@@ -188,6 +188,9 @@ pub struct VmConfig {
     /// Core-owned factory allocation, eligible for durable crash recovery.
     #[serde(default)]
     pub factory_recovery: bool,
+    /// A server-authorized allocation against a reserved guest slot.
+    #[serde(skip)]
+    pub reserved_slot: bool,
     /// Host directories to share into the guest over virtiofs. Empty by default;
     /// each entry becomes a virtiofs device with the entry's `tag`.
     #[serde(default)]
@@ -1051,6 +1054,7 @@ mod tests {
             volume_path: None,
             network_disabled: false,
             factory_recovery: false,
+            reserved_slot: false,
             host_shares: Vec::new(),
         }
     }
@@ -1320,6 +1324,7 @@ mod tests {
             volume_path: None,
             network_disabled: false,
             factory_recovery: false,
+            reserved_slot: false,
             host_shares: Vec::new(),
         };
         assert!(c.host_shares.is_empty());

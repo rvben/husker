@@ -9,6 +9,15 @@ use husker::{
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SharedHost {
+    pub(crate) lifetimes: husker_core::VmLifetimes,
+    pub(crate) reserved_guest_mib: std::num::NonZeroU32,
+    #[serde(skip)]
+    pub(crate) token: Option<husker_api::BearerToken>,
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct Config {
     #[cfg(feature = "linux-net")]
     #[serde(default = "default_firecracker_bin")]
@@ -86,6 +95,8 @@ pub(crate) struct Config {
     /// Minimum shared Linux host memory, in MiB, kept free at VM admission.
     #[serde(default)]
     pub(crate) host_memory_reserve_mib: Option<std::num::NonZeroU32>,
+    #[serde(default)]
+    pub(crate) shared_host: Option<SharedHost>,
     /// Also cap host CPU per VM (cpu.max). Off by default.
     #[serde(default)]
     pub(crate) cpu_limit: bool,
@@ -468,6 +479,7 @@ impl Default for Config {
             resource_limits: false,
             memory_overhead_mib: default_memory_overhead_mib(),
             host_memory_reserve_mib: None,
+            shared_host: None,
             cpu_limit: false,
             api_max_request_bytes: default_api_max_request_bytes(),
             api_max_file_read_bytes: default_api_max_file_read_bytes(),
