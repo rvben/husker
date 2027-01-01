@@ -248,6 +248,12 @@ test-vz-host-mounts:
 	cargo build --locked -p husker --bin husker --no-default-features
 	python3 scripts/ci/test-vz-host-mounts.py "$(CARGO_TARGET_DIR_ABS)/debug/husker" "$(HUSKER_VZ_MOUNT_ASSETS)"
 
+# Run the local smoke test with a separately installed Firecracker macOS binary.
+.PHONY: test-firecracker-macos
+FIRECRACKER_MACOS_ASSETS ?= $(HOME)/.local/share/husker
+test-firecracker-macos: ## Local ARM64 Firecracker boot, vsock and snapshot smoke test
+	python3 scripts/ci/test-firecracker-macos.py --binary "$(FIRECRACKER_MACOS_BIN)" --assets "$(FIRECRACKER_MACOS_ASSETS)"
+
 # Gated Apple VZ cloud-image e2e (macOS only; needs qemu-img + a local Ubuntu arm64 image).
 # Usage: HUSKER_VZ_CLOUD_IMAGE=/tmp/noble-arm64.img HUSKER_RUN_VZ_CLOUD_E2E=1 make test-vz-cloud-e2e-gated
 test-vz-cloud-e2e-gated: ## Gated VZ cloud-image e2e (macOS only)
