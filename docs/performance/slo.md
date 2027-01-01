@@ -315,17 +315,56 @@ memory reuse only.
 | Off | 148.3 | 148.4 | 150.6 |
 | On | 148.3 | 26.6 | 151.9 |
 
+### Sustained pool workload
+
+Run `make -s bench-pool-sustained >trials.jsonl` as root on a drained Linux
+KVM host. This exercises the **running daemon** on loopback port 7777.
+It needs the systemd journal for `husker.service`, per-VM cgroup limits,
+memory and I/O pressure counters, `debugfs`, and the default Alpine image,
+kernel and initramfs under `/var/lib/husker`. Keep the host reserved until
+the benchmark exits. The largest batch uses four one-vCPU, 512 MiB guests.
+
+Eight rounds alternate increasing and decreasing concurrency (1, 2, 4).
+Each checkout has a two-minute lifetime and must answer a unique request
+through the service captured in the template. Each child then archives
+64 MiB of random data in tmpfs, restores it and checks the SHA-256 digest.
+All siblings remain alive for measurements after the reply, with both
+copies resident, and eight seconds after unmounting tmpfs. The guest
+reports `MemAvailable` and `SReclaimable` from its own `/proc/meminfo`.
+
+Each JSON line records one batch. Checkout and first-reply times start
+immediately before submitting each request. Lock waits come from the
+daemon journal, matched by child name. Host memory availability is the
+minimum **sampled** at stage boundaries. Full memory and I/O stall times
+are host-wide pressure counter deltas including cleanup.
+
 ## Runtime observability
 
-- `/v1/metrics` exposes:
-  - request/error/rate-limit counters
-  - exec/file/shell counters
-  - VM gauges and API uptime
+`/v1/metrics` exposes API uptime, VM counts, request and error counters,
+rate limits, and exec, file and shell activity. Linux also exposes the
+following gauges for running and paused VMs, labeled by `vm_id`.
+
+| Gauge | Meaning |
+| --- | --- |
+| `husker_vm_memory_configured_bytes` | Guest RAM configured at creation |
+| `husker_vm_vmm_rss_bytes` | Resident VMM pages, counting shared pages in full |
+| `husker_vm_vmm_pss_bytes` | Resident VMM pages with shared pages divided among mappings |
+| `husker_vm_cgroup_memory_current_bytes` | Total memory charged to the VM's own cgroup |
+| `husker_vm_cgroup_inactive_file_bytes` | File pages on the inactive list in that cgroup |
+| `husker_vm_cgroup_slab_reclaimable_bytes` | Reclaimable kernel slab in that cgroup |
+
+These are overlapping views. Do not add them together or infer guest
+free space from the difference between configured memory and PSS. The
+scraper never contacts a guest. An unavailable observation (for example
+when per-VM cgroups are disabled) is `NaN`, which also propagates through
+a sum. Check completeness before aggregating. A failed inventory read or
+two-second sampling timeout sets `husker_vm_memory_scrape_success` to 0
+and omits the per-VM gauges for that scrape. A successful scrape with no
+live VMs sets it to 1.
 
 ## Expansion backlog
 
 - Automate the boot-latency sample above (currently measured by hand).
-- Extend the short pool concurrency benchmark to sustained load on larger hosts.
 - Investigate the remaining ~0.56s of kernel boot: the guest kernel still compiles
   in `CONFIG_SERIO_I8042`, `e100`, `e1000`, `e1000e`, `sky2`, `agpgart` and 9p,
   none of which a Firecracker guest can use.

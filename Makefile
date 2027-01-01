@@ -345,9 +345,12 @@ test-suspend-fork-e2e-gated: ## Gated suspend+fork e2e (Linux/KVM/Firecracker)
 		echo "Skipping suspend+fork e2e (set HUSKER_RUN_SUSPEND_FORK_E2E=1; needs Linux/KVM/Firecracker/root)"; \
 	fi
 
-.PHONY: bench-pool bench-pool-reclaim test-pool-bench
+.PHONY: bench-pool bench-pool-reclaim bench-pool-sustained test-pool-bench
 test-pool-bench:
 	python3 -m unittest discover -s scripts/ci -p 'test_*bench.py'
+
+bench-pool-sustained: test-pool-bench ## Exercise a drained local Linux daemon with repeated parallel pool checkouts
+	python3 scripts/ci/pool_sustained_bench.py
 
 bench-pool: test-pool-bench
 	cargo build --locked --profile deploy -p husker --bin husker --features husker-vmm/pool-bench

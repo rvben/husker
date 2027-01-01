@@ -28,6 +28,10 @@ mod image_store;
 mod images;
 mod long_ops;
 pub mod macos_guest;
+#[cfg(target_os = "linux")]
+mod memory;
+#[cfg(target_os = "linux")]
+pub use memory::VmMemory;
 mod named_locks;
 mod network;
 #[cfg(feature = "linux-net")]

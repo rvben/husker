@@ -350,8 +350,7 @@ pub(crate) async fn diagnostics<B: VmmBackend + 'static>(
 pub(crate) async fn metrics_handler<B: VmmBackend + 'static>(
     State(core): State<SharedCore<B>>,
 ) -> String {
-    // Cheap SQL aggregation - metrics deliberately mirrors the /health path
-    // and does not load VM records or trigger per-VM liveness checks.
+    // Keep fleet totals independent of host sampling and guest liveness checks.
     let stats = core.vm_fleet_stats().unwrap_or_default();
     let services = core.list_services().unwrap_or_default();
 
@@ -434,6 +433,9 @@ husker_vms_failed {}\n",
         }
     }
 
+    #[cfg(target_os = "linux")]
+    append_vm_memory(&mut out, core.clone()).await;
+
     // Host diagnostics as severity gauges (0=ok, 1=warn, 2=fail), served from the
     // TTL cache shared with /v1/diagnostics so frequent scrapes never re-probe the
     // filesystem. Run off the async executor under a timeout: a wedged filesystem
@@ -475,6 +477,51 @@ husker_vm_auto_resumed_total{{trigger=\"connect\"}} {}\n\
     ));
 
     out
+}
+
+#[cfg(target_os = "linux")]
+async fn append_vm_memory<B: VmmBackend + 'static>(out: &mut String, core: SharedCore<B>) {
+    use std::fmt::Write;
+    // A timed-out blocking read retains the permit until the worker exits.
+    // Concurrent scrapes cannot accumulate unbounded page table walks.
+    static PROBE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let result = tokio::time::timeout(Duration::from_secs(2), async move {
+        let guard = PROBE.lock().await;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            core.vm_memory()
+        })
+        .await
+    })
+    .await;
+    out.push_str("# TYPE husker_vm_memory_scrape_success gauge\n");
+    let Ok(Ok(Ok(rows))) = result else {
+        warn!(?result, "VM memory sampling failed");
+        out.push_str("husker_vm_memory_scrape_success 0\n");
+        return;
+    };
+    out.push_str("husker_vm_memory_scrape_success 1\n");
+    if rows.is_empty() {
+        return;
+    }
+    let mut gauge = |name: &str, value: fn(&husker_core::VmMemory) -> Option<u64>| {
+        writeln!(out, "# TYPE husker_vm_{name}_bytes gauge").unwrap();
+        for row in &rows {
+            let bytes = value(row).map_or_else(|| "NaN".to_owned(), |v| v.to_string());
+            writeln!(
+                out,
+                "husker_vm_{name}_bytes{{vm_id=\"{}\"}} {bytes}",
+                row.id
+            )
+            .unwrap();
+        }
+    };
+    gauge("memory_configured", |r| Some(r.configured));
+    gauge("vmm_rss", |r| r.rss);
+    gauge("vmm_pss", |r| r.pss);
+    gauge("cgroup_memory_current", |r| r.charged);
+    gauge("cgroup_inactive_file", |r| r.inactive_file);
+    gauge("cgroup_slab_reclaimable", |r| r.reclaimable_slab);
 }
 
 /// Escape a string for use as a Prometheus label value (backslash, double-quote,

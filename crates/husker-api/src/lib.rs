@@ -3387,6 +3387,30 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let text = response_text(response).await;
+        #[cfg(target_os = "linux")]
+        {
+            assert!(text.contains("husker_vm_memory_scrape_success 1\n"));
+            let mut configured = text
+                .lines()
+                .filter(|l| l.starts_with("husker_vm_memory_configured_bytes{"));
+            let line = configured.next().unwrap();
+            assert!(line.ends_with("} 134217728"), "{line}");
+            assert!(configured.next().is_none(), "stopped VM emitted");
+            let labels = line.split_once('{').unwrap().1.split_once('}').unwrap().0;
+            // The seeded PID belongs to init, so its memory must never be attributed to this VM.
+            for name in [
+                "vmm_rss",
+                "vmm_pss",
+                "cgroup_memory_current",
+                "cgroup_inactive_file",
+                "cgroup_slab_reclaimable",
+            ] {
+                assert!(
+                    text.contains(&format!("husker_vm_{name}_bytes{{{labels}}} NaN\n")),
+                    "{text}"
+                );
+            }
+        }
         assert!(
             text.contains(&format!(
                 "husker_build_info{{version=\"{}\"}} 1",

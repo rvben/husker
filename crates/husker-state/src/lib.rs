@@ -312,6 +312,14 @@ pub struct VmCounts {
     pub running: u64,
 }
 
+/// The live generation and its configured memory, without guest data.
+#[derive(Debug)]
+pub struct LiveVmMemory {
+    pub id: Uuid,
+    pub pid: Option<u32>,
+    pub mem_size_mib: u32,
+}
+
 /// Aggregated VM state and per-service instance counts computed in SQL.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VmFleetStats {
@@ -1618,6 +1626,28 @@ impl StateStore {
                 Ok((count(row, 0)?, count(row, 1)?))
             })?;
         Ok(VmCounts { total, running })
+    }
+
+    /// Release the database connection before reading any host counters.
+    pub fn live_vm_memory(&self) -> Result<Vec<LiveVmMemory>, StateError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, pid, mem_size_mib FROM vms WHERE state IN (?1, ?2) ORDER BY id",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                VmLifecycleState::Running.as_str(),
+                VmLifecycleState::Paused.as_str()
+            ],
+            |row| {
+                Ok(LiveVmMemory {
+                    id: parse_uuid(row.get_ref(0)?.as_str()?)?,
+                    pid: row.get(1)?,
+                    mem_size_mib: row.get(2)?,
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Aggregate VM counts by lifecycle state and by owning service directly in
@@ -4051,6 +4081,27 @@ mod tests {
 
         let list = store.list_vms().unwrap();
         assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn memory_targets_only_include_live_generations_and_keep_missing_pids() {
+        let store = StateStore::open_memory().unwrap();
+        for state in VmLifecycleState::ALL {
+            let mut record = make_record(state.as_str());
+            record.state = state;
+            if state == VmLifecycleState::Paused {
+                record.pid = None;
+            }
+            store.insert_vm(&record).unwrap();
+        }
+        let targets = store.live_vm_memory().unwrap();
+        assert_eq!(targets.len(), 2);
+        for (name, pid) in [("running", Some(1234)), ("paused", None)] {
+            let id = store.get_vm_by_name(name).unwrap().id;
+            let target = targets.iter().find(|t| t.id == id).unwrap();
+            assert_eq!(target.pid, pid);
+            assert_eq!(target.mem_size_mib, 256);
+        }
     }
 
     #[test]
